@@ -1,0 +1,130 @@
+import { AsyncShutdown } from "resource://gre/modules/AsyncShutdown.sys.mjs";
+import {
+  BrandBackendAdapter,
+  BrandCatalog,
+} from "resource:///modules/brandbrowser/BrandCatalog.sys.mjs";
+import { BrandActivityStore } from "resource:///modules/brandbrowser/BrandActivityStore.sys.mjs";
+import { BrandDeletionService } from "resource:///modules/brandbrowser/BrandDeletionService.sys.mjs";
+import { BrandFileGuard } from "resource:///modules/brandbrowser/BrandFileGuard.sys.mjs";
+import { BrandRouter } from "resource:///modules/brandbrowser/BrandRouter.sys.mjs";
+import { BrandTabUnloader } from "resource:///modules/brandbrowser/BrandTabUnloader.sys.mjs";
+import { BrandTunnelManager } from "resource:///modules/brandbrowser/BrandTunnelManager.sys.mjs";
+
+const lazy = {};
+ChromeUtils.defineESModuleGetters(lazy, {
+  BrandUrlbarProvider:
+    "resource:///modules/brandbrowser/BrandUrlbarProvider.sys.mjs",
+  BrandWindowController:
+    "resource:///modules/brandbrowser/BrandWindowController.sys.mjs",
+});
+const windowTopic = "browser-delayed-startup-finished";
+const locks = {
+  "brandbrowser.guard_containers": true,
+  "privacy.userContext.enabled": true,
+  "privacy.userContext.ui.enabled": true,
+  "permissions.isolateBy.userContext": true,
+  "places.history.enabled": false,
+  "layout.css.visited_links_enabled": false,
+  "browser.zoom.siteSpecific": false,
+  "signon.autofillForms": false,
+  "signon.rememberSignons": false,
+  "network.proxy.failover_direct": false,
+  "network.proxy.allow_hijacking_localhost": false,
+  "network.proxy.socks_remote_dns": true,
+  "network.trr.mode": 5,
+  "network.http.http3.enable": false,
+  "network.dns.disablePrefetch": true,
+  "network.prefetch-next": false,
+  "network.predictor.enabled": false,
+  "network.http.speculative-parallel-limit": 0,
+  "media.peerconnection.ice.proxy_only": true,
+  "media.peerconnection.ice.no_host": true,
+  "browser.urlbar.suggest.openpage": false,
+  "browser.urlbar.suggest.bookmark": false,
+  "browser.urlbar.suggest.history": false,
+  "browser.urlbar.suggest.topsites": false,
+};
+
+export const BrandBrowserGlue = {
+  _ready: null,
+  _windows: new WeakMap(),
+  init() {
+    if (!this._ready) {
+      this._ready = this._init();
+    }
+    return this._ready;
+  },
+  async _init() {
+    const branch = Services.prefs.getDefaultBranch("");
+    for (const [name, value] of Object.entries(locks)) {
+      if (typeof value === "boolean") {
+        branch.setBoolPref(name, value);
+      } else {
+        branch.setIntPref(name, value);
+      }
+      Services.prefs.lockPref(name);
+    }
+    BrandTunnelManager.registerFilter();
+    BrandCatalog.primeRetiredContexts();
+    Services.obs.addObserver(this, windowTopic);
+    AsyncShutdown.profileChangeTeardown.addBlocker(
+      "Brand Browser services",
+      () => this.shutdown(),
+    );
+    const attempt = async (label, operation) => {
+      try {
+        await operation();
+      } catch (ex) {
+        console.error(`BrandBrowserGlue: ${label} initialization failed`, ex);
+      }
+    };
+    await attempt("BrandCatalog", () => BrandCatalog.init());
+    await attempt("BrandRouter", () => BrandRouter.init());
+    await attempt("BrandDeletionService", () => BrandDeletionService.init());
+    await attempt("BrandFileGuard", () => BrandFileGuard.init());
+    await attempt("BrandActivityStore", () => BrandActivityStore.init());
+    await attempt("BrandTunnelManager", () => BrandTunnelManager.init());
+    await attempt("BrandTabUnloader", () => BrandTabUnloader.init());
+    await attempt("BrandUrlbarProvider", () => {
+      this._provider = lazy.BrandUrlbarProvider;
+      this._provider.register();
+    });
+  },
+  observe(win, topic) {
+    if (topic === windowTopic) {
+      this.onWindowDelayedStartup(win).catch(console.error);
+    }
+  },
+  onWindowDelayedStartup(win) {
+    if (!this._windows.has(win)) {
+      this._windows.set(
+        win,
+        this.init().then(async () => {
+          if (win.closed) {
+            return null;
+          }
+          BrandRouter.attachWindow(win);
+          BrandActivityStore.attachWindow(win);
+          BrandTabUnloader.attachWindow(win);
+          return lazy.BrandWindowController.attach(win, BrandBackendAdapter);
+        }),
+      );
+    }
+    return this._windows.get(win);
+  },
+  shutdown() {
+    return (this._shutdownPromise ??= this._shutdown());
+  },
+  async _shutdown() {
+    Services.obs.removeObserver(this, windowTopic);
+    await this._ready?.catch(console.error);
+    BrandFileGuard.shutdown();
+    BrandRouter.shutdown();
+    BrandTabUnloader.shutdown();
+    this._provider?.unregister();
+    await BrandDeletionService.shutdown();
+    await BrandTunnelManager.shutdown();
+    await BrandActivityStore.shutdown();
+    await BrandCatalog.shutdown();
+  },
+};

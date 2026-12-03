@@ -1,0 +1,8 @@
+browser.jar:
+    content/browser/brandbrowser/brandbrowser.css (content/brandbrowser.css)
+    content/browser/brandbrowser/brand-rail.js (content/brand-rail.js)
+    content/browser/brandbrowser/brand-dialogs.js (content/brand-dialogs.js)
+    content/browser/brandbrowser/brand-drawer.js (content/brand-drawer.js)
+
+[localization] @AB_CD@.jar:
+    browser/brandbrowser.ftl (locales/en-US/brandbrowser.ftl)

@@ -1,0 +1,986 @@
+import { Sqlite } from "resource://gre/modules/Sqlite.sys.mjs";
+const lazy = {};
+ChromeUtils.defineESModuleGetters(lazy, {
+  ContextualIdentityService:
+    "resource://gre/modules/ContextualIdentityService.sys.mjs",
+  BrandActivityStore:
+    "resource:///modules/brandbrowser/BrandActivityStore.sys.mjs",
+  BrandDeletionService:
+    "resource:///modules/brandbrowser/BrandDeletionService.sys.mjs",
+});
+import {
+  CATALOG_DDL,
+  allocateNextUserContextId,
+} from "resource:///modules/brandbrowser/core/BrandSchema.mjs";
+
+const DATABASE_FILE = "brands.sqlite";
+// An unavailable catalog cannot distinguish a native container from one whose
+// route is mandatory. Publish a small recovery index independent of SQLite.
+const RECOVERY_PREF = "brandbrowser.catalog.recoveryContexts";
+const AVATAR_DIRECTORY = "avatars";
+const ROUTE_DIRECTORY = "routes";
+const BRAND_FILES_DIRECTORY = "brand-files";
+const DEFAULT_BRAND_NAME = "Default Brand";
+const CONTAINER_COLORS = [
+  "blue",
+  "turquoise",
+  "green",
+  "yellow",
+  "orange",
+  "red",
+  "pink",
+  "purple",
+];
+const CONTAINER_ICONS = new Set([
+  "circle",
+  "briefcase",
+  "dollar",
+  "fence",
+  "gift",
+  "vacation",
+  "food",
+  "fruit",
+  "pet",
+  "tree",
+  "chill",
+  "cart",
+  "travel",
+]);
+function newBrandUuid() {
+  return Services.uuid
+    .generateUUID()
+    .toString()
+    .replace(/[{}]/g, "")
+    .toLowerCase();
+}
+
+function sha256Hex(bytes) {
+  let hasher = Cc["@mozilla.org/security/hash;1"].createInstance(
+    Ci.nsICryptoHash,
+  );
+  hasher.init(Ci.nsICryptoHash.SHA256);
+  hasher.update(bytes, bytes.length);
+  let binary = hasher.finish(false);
+  return Array.from(binary, (char) =>
+    char.charCodeAt(0).toString(16).padStart(2, "0"),
+  ).join("");
+}
+
+function containerColorForBrand(name, accent) {
+  if (CONTAINER_COLORS.includes(String(accent ?? "").toLowerCase())) {
+    return String(accent).toLowerCase();
+  }
+  let source = String(name ?? DEFAULT_BRAND_NAME);
+  let hash = 0;
+  for (let index = 0; index < source.length; index++) {
+    hash = (hash * 31 + source.charCodeAt(index)) >>> 0;
+  }
+  return CONTAINER_COLORS[hash % CONTAINER_COLORS.length];
+}
+
+function containerIconForBrand(icon) {
+  let candidate = String(icon ?? "circle").toLowerCase();
+  return CONTAINER_ICONS.has(candidate) ? candidate : "circle";
+}
+
+function numericUserContextId(value) {
+  if (value && typeof value === "object") {
+    value =
+      value.userContextId ??
+      value.user_context_id ??
+      value.contextualIdentityUserContextId ??
+      value.id;
+  }
+  const numeric = Number(value);
+  return Number.isSafeInteger(numeric) && numeric > 0 && numeric < 0x7fffffff
+    ? numeric
+    : null;
+}
+
+function numericUserContextIds(values) {
+  return [
+    ...new Set(
+      Array.from(values ?? [], numericUserContextId).filter(
+        (value) => value !== null,
+      ),
+    ),
+  ];
+}
+
+function dataUrlPngBytes(source) {
+  const base64 = source.slice("data:image/png;base64,".length);
+  return Uint8Array.from(atob(base64), (char) => char.charCodeAt(0));
+}
+
+async function readAvatarBytes(source) {
+  if (typeof source === "string") {
+    if (source.startsWith("data:image/png;base64,")) {
+      return dataUrlPngBytes(source);
+    }
+    if (!source.trim()) {
+      throw new Error("Avatar path is empty");
+    }
+    return IOUtils.read(source);
+  }
+  if (source instanceof Uint8Array) {
+    return source;
+  }
+  if (source instanceof ArrayBuffer) {
+    return new Uint8Array(source);
+  }
+  if (ArrayBuffer.isView(source)) {
+    return new Uint8Array(source.buffer, source.byteOffset, source.byteLength);
+  }
+  if (typeof source?.path === "string" && source.path) {
+    return IOUtils.read(source.path);
+  }
+  throw new Error("Avatar must be a PNG data URL, byte buffer, nsIFile, or path");
+}
+
+function isStoredAvatarPath(value) {
+  return (
+    typeof value === "string" && /^avatars\/[a-f0-9]{64}\.png$/.test(value)
+  );
+}
+
+function defaultUploadRoot(uuid) {
+  return PathUtils.join(
+    PathUtils.profileDir,
+    BRAND_FILES_DIRECTORY,
+    uuid,
+    "upload_root",
+  );
+}
+
+function defaultDownloadRoot(uuid) {
+  return PathUtils.join(
+    PathUtils.profileDir,
+    BRAND_FILES_DIRECTORY,
+    uuid,
+    "download_root",
+  );
+}
+
+function rowBrand(row) {
+  const field = (key) => row.getResultByName(key);
+  return {
+    ...JSON.parse(field("presentation") ?? "{}"),
+    uuid: field("id"),
+    name: field("name"),
+    userContextId: field("user_context_id"),
+    group: field("group_id") ?? "",
+    position: field("position") ?? 0,
+    archived: field("state") === "archived",
+    deletionState: field("state") === "deleting" ? "deleting" : null,
+    uploadDir: field("upload_root"),
+    downloadDir: field("download_root"),
+    uploadLastDir: field("last_dir"),
+    route: field("config_json") ? JSON.parse(field("config_json")) : null,
+  };
+}
+
+async function storeBlob(directory, extension, bytes) {
+  const hash = sha256Hex(bytes);
+  const dir = PathUtils.join(PathUtils.profileDir, directory);
+  await IOUtils.makeDirectory(dir, { permissions: 0o700 });
+  const name = hash + extension;
+  const path = PathUtils.join(dir, name);
+  if (!(await IOUtils.exists(path))) {
+    await IOUtils.write(path, bytes, {
+      tmpPath: path + "." + newBrandUuid(),
+      flush: true,
+    });
+  }
+  return { hash, path: directory + "/" + name };
+}
+
+async function persistRoute(route) {
+  if (!route) {
+    return null;
+  }
+  const { configFile, ...saved } = route;
+  if (configFile) {
+    const extension = { wireguard: ".conf", openvpn: ".ovpn" }[route.type];
+    if (!extension || !configFile.leafName.toLowerCase().endsWith(extension)) {
+      throw new Error("Tunnel configuration type and extension must match");
+    }
+    saved.configId = (
+      await storeBlob(
+        ROUTE_DIRECTORY,
+        extension,
+        await IOUtils.read(configFile.path),
+      )
+    ).hash;
+  }
+  return saved;
+}
+
+export const BrandCatalog = {
+  _db: null,
+  _initPromise: null,
+  _queue: Promise.resolve(),
+  _brandCache: new Map(),
+  _retiredContextIds: new Set(),
+  _recovery: null,
+  _listeners: new Set(),
+  _statusProviders: new Set(),
+
+  get databasePath() {
+    return PathUtils.join(PathUtils.profileDir, DATABASE_FILE);
+  },
+
+  init() {
+    return (this._initPromise ??= this._init());
+  },
+
+  _publishRecovery(retired, routed) {
+    const sorted = ids => [...ids].sort((a, b) => a - b);
+    const value = JSON.stringify({ retired: sorted(retired), routed: sorted(routed) });
+    if (value !== Services.prefs.getStringPref(RECOVERY_PREF, "")) {
+      Services.prefs.setStringPref(RECOVERY_PREF, value);
+      Services.prefs.savePrefFile(null);
+    }
+    this._recovery = { retired, routed };
+  },
+
+  // Publish restrictions before the owning transaction can commit. A crash
+  // can leave a stale denial, which the next successful catalog read repairs.
+  _protectForRecovery(kind, id) {
+    if (!this._recovery[kind].has(id)) {
+      const recovery = {
+        ...this._recovery,
+        [kind]: new Set(this._recovery[kind]).add(id),
+      };
+      this._publishRecovery(recovery.retired, recovery.routed);
+    }
+  },
+
+  canUseNativeRouteDuringRecovery(id) {
+    return !!this._recovery &&
+      !this._recovery.retired.has(id) && !this._recovery.routed.has(id);
+  },
+
+  // BrowserGlue begins SessionStartup synchronously. Load just the durable
+  // deny-list before returning control to it, even on a slow profile disk.
+  primeRetiredContexts() {
+    let connection = null;
+    try {
+      const saved = Services.prefs.getStringPref(RECOVERY_PREF, "");
+      if (saved) {
+        const { retired, routed } = JSON.parse(saved);
+        const validIds = ids => Array.isArray(ids) &&
+          ids.every(id => numericUserContextId(id) === id);
+        if (validIds(retired) && validIds(routed)) {
+          this._recovery = { retired: new Set(retired), routed: new Set(routed) };
+          for (const id of retired) {
+            this._retiredContextIds.add(id);
+          }
+        }
+      }
+    } catch (error) {
+      console.error("BrandCatalog: invalid recovery index", error);
+    }
+    try {
+      const file = Services.dirsvc.get("ProfD", Ci.nsIFile);
+      file.append(DATABASE_FILE);
+      if (!file.exists()) {
+        return;
+      }
+      connection = Services.storage.openUnsharedDatabase(file);
+      if (!connection.tableExists("tombstones")) {
+        return;
+      }
+      const query = connection.createStatement(
+        "SELECT user_context_id FROM tombstones WHERE user_context_id IS NOT NULL",
+      );
+      try {
+        while (query.executeStep()) {
+          this._retiredContextIds.add(query.row.user_context_id);
+        }
+      } finally {
+        query.finalize();
+      }
+    } catch (ex) {
+      console.error(
+        "BrandCatalog: unable to prime retired brand contexts",
+        ex,
+      );
+    } finally {
+      try {
+        connection?.close();
+      } catch (ex) {}
+    }
+  },
+
+  async _init() {
+    // ensureDataReady treats a missing or corrupt containers.json as permission
+    // to purge all container origin data. Suppress only that catastrophic
+    // side effect while the service loads; valid files still parse normally.
+    this._prepareIdentityService();
+    this._db = await Sqlite.openConnection({ path: this.databasePath });
+    await this._db.execute("PRAGMA journal_mode=WAL");
+    await this._db.execute("PRAGMA foreign_keys=ON");
+    await this._db.execute("PRAGMA synchronous=FULL");
+    await this._db.executeTransaction(async () => {
+      for (const sql of CATALOG_DDL.split(";")
+        .map((s) => s.trim())
+        .filter(Boolean)) {
+        await this._db.execute(sql);
+      }
+      await this._db.execute(`CREATE TABLE IF NOT EXISTS brand_rail (
+        brand_id TEXT PRIMARY KEY REFERENCES brands(id) ON DELETE CASCADE,
+        position INTEGER NOT NULL, presentation TEXT NOT NULL)`);
+      await this._db.execute(`CREATE TABLE IF NOT EXISTS retirement_jobs (
+        uuid TEXT PRIMARY KEY, state TEXT NOT NULL, snapshot TEXT NOT NULL,
+        failed_flags INTEGER NOT NULL DEFAULT 0, last_error TEXT, attempts INTEGER NOT NULL DEFAULT 0)`);
+    });
+    const retired = await this._db.execute(
+      "SELECT user_context_id FROM tombstones WHERE user_context_id IS NOT NULL",
+    );
+    this._retiredContextIds = new Set(numericUserContextIds(
+      retired.map(row => row.getResultByName("user_context_id")),
+    ));
+    await this._refresh();
+    // Rebuild only catalog-owned identities using their original numeric IDs.
+    for (const brand of this._brandCache.values()) {
+      if (!this.isContextIdRetiredCached(brand.userContextId)) {
+        this._ensureIdentity(brand);
+      }
+    }
+    if (!this._brandCache.size) {
+      await this._save({ name: DEFAULT_BRAND_NAME, pinned: true });
+    } else {
+      await this._flushIdentityService(lazy.ContextualIdentityService);
+    }
+  },
+
+  _prepareIdentityService() {
+    const service = lazy.ContextualIdentityService;
+    if (service._dataReady) {
+      return service;
+    }
+    const deleteContainerData = service.deleteContainerData;
+    if (typeof deleteContainerData != "function") {
+      service.ensureDataReady();
+      return service;
+    }
+    service.deleteContainerData = () => {};
+    try {
+      service.ensureDataReady();
+    } finally {
+      service.deleteContainerData = deleteContainerData;
+    }
+    return service;
+  },
+
+  async _flushIdentityService(service) {
+    if (typeof service.flushNow == "function") {
+      await service.flushNow();
+      return;
+    }
+    service._saver?.disarm?.();
+    if (typeof service.save == "function") {
+      await service.save();
+    }
+  },
+
+  _ensureIdentity(brand) {
+    const service = this._prepareIdentityService();
+    const userContextId = Number(brand.userContextId);
+    const name = brand.name;
+    const icon = containerIconForBrand(brand.icon);
+    const color = containerColorForBrand(brand.name, brand.accent);
+    if (typeof service.ensureBrandIdentity == "function") {
+      service.ensureBrandIdentity(userContextId, name, icon, color);
+      return;
+    }
+
+    // Stock Firefox cannot create an identity with a caller-selected numeric
+    // ID. Keep this fallback inside the catalog so recovery still works if the
+    // small ContextualIdentityService patch is absent.
+    const identities = Array.isArray(service._identities)
+      ? service._identities
+      : (service._identities = []);
+    const existing = identities.find(
+      (identity) => Number(identity.userContextId) === userContextId,
+    );
+    let created = false;
+    if (existing) {
+      Object.assign(existing, {
+        public: true,
+        name,
+        icon,
+        color,
+      });
+      delete existing.l10nId;
+    } else {
+      identities.push({ userContextId, public: true, name, icon, color });
+      created = true;
+    }
+    service._lastUserContextId = Math.max(
+      Number(service._lastUserContextId) || 0,
+      userContextId,
+    );
+    service.saveSoon?.();
+    try {
+      const output = service.getIdentityObserverOutput(existing ?? identities.at(-1));
+      Services.obs.notifyObservers(
+        output,
+        created ? "contextual-identity-created" : "contextual-identity-updated",
+      );
+    } catch (ex) {}
+  },
+
+  async _refresh() {
+    const rows = await this._db
+      .execute(`SELECT b.*, r.position, r.presentation, routes.config_json
+      FROM brands b LEFT JOIN brand_rail r ON r.brand_id=b.id LEFT JOIN routes ON routes.id=b.route_id
+      ORDER BY r.position, b.created_at, b.id`);
+    this._brandCache = new Map(
+      rows.map((row) => {
+        const brand = rowBrand(row);
+        return [brand.uuid, brand];
+      }),
+    );
+    this._publishRecovery(
+      new Set(this._retiredContextIds),
+      new Set(this.getCachedBrands()
+        .filter(brand => brand.route && brand.route.type !== "direct")
+        .map(brand => brand.userContextId)),
+    );
+  },
+
+  // Serialize checks, external identity writes, transactions and cache publication.
+  _run(operation) {
+    const result = this._queue.then(() => this.init()).then(operation);
+    this._queue = result.catch(() => {});
+    return result;
+  },
+
+  getCachedBrands() {
+    return Array.from(this._brandCache.values());
+  },
+  getCachedBrand(uuid) {
+    return this._brandCache.get(uuid) ?? null;
+  },
+  getCachedBrandByContextId(id) {
+    return (
+      this.getCachedBrands().find((b) => b.userContextId === Number(id)) ?? null
+    );
+  },
+  isContextIdRetiredCached(id) {
+    return this._retiredContextIds.has(Number(id));
+  },
+  isDeletionPendingCached(id) {
+    const brand = this.getCachedBrand(id) ?? this.getCachedBrandByContextId(id);
+    return (
+      !!brand?.deletionState ||
+      this.isContextIdRetiredCached(brand?.userContextId ?? id)
+    );
+  },
+  async assertBrandWritable(uuid) {
+    await this.init();
+    const brand =
+      this.getCachedBrand(uuid) ?? this.getCachedBrandByContextId(uuid);
+    if (!brand || this.isDeletionPendingCached(uuid)) {
+      throw new Error("Unknown or retired brand");
+    }
+    return brand;
+  },
+  async listBrands() {
+    await this.init();
+    return this.getCachedBrands().filter(
+      (b) => !this.isDeletionPendingCached(b.uuid),
+    );
+  },
+  async getBrand(uuid) {
+    await this.init();
+    return this.getCachedBrand(uuid);
+  },
+  async getByContextId(id) {
+    await this.init();
+    return this.getCachedBrandByContextId(id);
+  },
+
+  createBrand(draft) {
+    return this.saveBrand(draft);
+  },
+  updateBrand(uuid, draft) {
+    return this.saveBrand(draft, uuid);
+  },
+  saveBrand(draft, uuid = null) {
+    return this._run(() => this._save(draft, uuid));
+  },
+
+  async _save(draft, uuid = null) {
+    const old = uuid ? await this.assertBrandWritable(uuid) : null;
+    const brand = { ...old, ...draft };
+    brand.uuid = old?.uuid ?? newBrandUuid();
+    brand.name = String(brand.name ?? "").trim();
+    if (!brand.name) {
+      throw new Error("A brand needs a name");
+    }
+    const service = this._prepareIdentityService();
+    const identities = numericUserContextIds([
+      ...service.getPublicIdentities(),
+      ...service.getPrivateUserContextIds(),
+      ...this.getCachedBrands(),
+    ]);
+    brand.userContextId =
+      old?.userContextId ??
+      allocateNextUserContextId(identities, this._retiredContextIds);
+    brand.route = await persistRoute(brand.route);
+    if (brand.avatar != null && !isStoredAvatarPath(brand.avatar)) {
+      brand.avatar = brand.avatar === "" ? null : await this.saveAvatar(brand.avatar);
+    }
+    const position =
+      old?.position ??
+      Math.max(-1, ...this.getCachedBrands().map((b) => b.position)) + 1;
+    const presentation = JSON.stringify({
+      icon: brand.icon ?? "circle",
+      accent: brand.accent ?? "#0060df",
+      avatar: brand.avatar || null,
+      socialTemplates: brand.socialTemplates ?? [],
+      pinned: !!brand.pinned,
+    });
+    const db = this._db;
+    const id = brand.uuid;
+    const time = Date.now();
+    let identityChanged = false;
+    if (brand.route && brand.route.type !== "direct") {
+      this._protectForRecovery("routed", brand.userContextId);
+    }
+    try {
+      await db.executeTransaction(async () => {
+        if (brand.group) {
+          await db.execute(
+            'INSERT OR IGNORE INTO "groups"(id,name,created_at,updated_at) VALUES(:group,:group,:time,:time)',
+            { group: brand.group, time },
+          );
+        }
+        if (brand.route) {
+          await db.execute(
+            `INSERT INTO routes(id,type,config_json,mandatory,created_at,updated_at)
+          VALUES(:id,:type,:json,:mandatory,:time,:time) ON CONFLICT(id) DO UPDATE SET
+          type=excluded.type,config_json=excluded.config_json,mandatory=excluded.mandatory,updated_at=excluded.updated_at`,
+            {
+              id,
+              type: brand.route.type,
+              json: JSON.stringify(brand.route),
+              mandatory: Number(brand.route.failClosed !== false),
+              time,
+            },
+          );
+        }
+        await db.execute(
+          `INSERT INTO brands(id,name,slug,user_context_id,group_id,route_id,state,upload_root,download_root,last_dir,created_at,updated_at)
+        VALUES(:id,:name,:id,:context,:group,:route,:state,:upload,:download,:last,:time,:time)
+        ON CONFLICT(id) DO UPDATE SET name=excluded.name,group_id=excluded.group_id,route_id=excluded.route_id,
+        state=excluded.state,upload_root=excluded.upload_root,download_root=excluded.download_root,last_dir=excluded.last_dir,updated_at=excluded.updated_at`,
+          {
+            id,
+            name: brand.name,
+            context: brand.userContextId,
+            group: brand.group || null,
+            route: brand.route ? id : null,
+            state: brand.archived ? "archived" : "active",
+            upload: brand.uploadDir || defaultUploadRoot(id),
+            download: brand.downloadDir || defaultDownloadRoot(id),
+            last: brand.uploadLastDir ?? null,
+            time,
+          },
+        );
+        if (!brand.route) {
+          await db.execute("DELETE FROM routes WHERE id=:id", { id });
+        }
+        await db.execute(
+          "INSERT OR REPLACE INTO brand_rail VALUES(:id,:position,:presentation)",
+          { id, position, presentation },
+        );
+        for (const template of brand.socialTemplates ?? []) {
+          if (
+            template.url &&
+            !old?.socialTemplates?.some(
+              (t) => t.id === template.id && t.url === template.url,
+            )
+          ) {
+            await this._putItem(
+              id,
+              {
+                ...template,
+                title: template.title ?? template.name ?? template.id,
+                type: "pin",
+              },
+              template.id,
+            );
+          }
+        }
+        this._ensureIdentity(brand);
+        identityChanged = true;
+        await this._flushIdentityService(service);
+      });
+    } catch (error) {
+      if (identityChanged) {
+        if (old) {
+          this._ensureIdentity(old);
+        } else {
+          service.remove(brand.userContextId);
+        }
+        await this._flushIdentityService(service);
+      }
+      throw error;
+    }
+    await this._refresh();
+    this.notifyListeners("brands");
+    return this.getCachedBrand(id);
+  },
+
+  archiveBrand(uuid) {
+    return this.updateBrand(uuid, { archived: true });
+  },
+  unarchiveBrand(uuid) {
+    return this.updateBrand(uuid, { archived: false });
+  },
+  reorderBrand(uuid, options) {
+    return this.moveBrand(uuid, options);
+  },
+  moveBrand(uuid, { beforeUuid, group, pinned } = {}) {
+    return this._run(async () => {
+      const brand = await this.assertBrandWritable(uuid);
+      const order = this.getCachedBrands().map((b) => b.uuid);
+      if (beforeUuid !== undefined && beforeUuid !== uuid) {
+        order.splice(order.indexOf(uuid), 1);
+        const index = beforeUuid ? order.indexOf(beforeUuid) : order.length;
+        if (index < 0) {
+          throw new Error("Unknown reorder target");
+        }
+        order.splice(index, 0, uuid);
+      }
+      await this._db.executeTransaction(async () => {
+        if (group !== undefined) {
+          if (group) {
+            await this._db.execute(
+              'INSERT OR IGNORE INTO "groups"(id,name,created_at,updated_at) VALUES(:group,:group,:time,:time)',
+              { group, time: Date.now() },
+            );
+          }
+          await this._db.execute(
+            "UPDATE brands SET group_id=:group WHERE id=:uuid",
+            { group: group || null, uuid },
+          );
+        }
+        for (const [position, id] of order.entries()) {
+          await this._db.execute(
+            "UPDATE brand_rail SET position=:position WHERE brand_id=:id",
+            { position, id },
+          );
+        }
+        if (pinned !== undefined) {
+          await this._db.execute(
+            "UPDATE brand_rail SET presentation=json_set(presentation,'$.pinned',json(:pinned)) WHERE brand_id=:uuid",
+            { uuid: brand.uuid, pinned: JSON.stringify(!!pinned) },
+          );
+        }
+      });
+      await this._refresh();
+      this.notifyListeners("brands");
+      return this.getCachedBrand(uuid);
+    });
+  },
+
+  setBrandFileLocations(uuid, locations) {
+    return this.updateBrand(uuid, locations);
+  },
+
+  async saveAvatar(source) {
+    const bytes = await readAvatarBytes(source);
+    if (
+      bytes.length < 8 ||
+      ![137, 80, 78, 71, 13, 10, 26, 10].every((value, i) => bytes[i] === value)
+    ) {
+      throw new Error("Expected a PNG avatar");
+    }
+    return (await storeBlob(AVATAR_DIRECTORY, ".png", bytes)).path;
+  },
+  avatarURL(path) {
+    if (!isStoredAvatarPath(path)) {
+      return null;
+    }
+    return PathUtils.toFileURI(
+      PathUtils.join(PathUtils.profileDir, ...path.split("/")),
+    );
+  },
+  backupCatalog(path = null) {
+    return this._run(async () => {
+      path ??= PathUtils.join(
+        PathUtils.profileDir,
+        "brands-backup-" + newBrandUuid() + ".sqlite",
+      );
+      await this._db.execute("VACUUM INTO :path", { path });
+      return path;
+    });
+  },
+
+  async _putItem(brandUuid, item, key) {
+    if (!item.url) {
+      throw new Error("Brand item needs a URL");
+    }
+    const uuid = newBrandUuid();
+    const type = item.type ?? "bookmark";
+    const data = { ...item, brandUuid, type };
+    await this._db.execute(
+      `INSERT INTO brand_items(id,brand_id,item_type,item_id,payload_json,created_at,updated_at)
+      VALUES(:uuid,:brandUuid,:type,:key,:json,:time,:time)
+      ON CONFLICT(brand_id,item_type,item_id) DO UPDATE SET payload_json=excluded.payload_json,updated_at=excluded.updated_at`,
+      {
+        uuid,
+        brandUuid,
+        type,
+        key: key ?? uuid,
+        json: JSON.stringify(data),
+        time: Date.now(),
+      },
+    );
+    return { ...data, uuid: key ?? uuid };
+  },
+  saveItem(brandUuid, item, uuid = null) {
+    return this._run(async () => {
+      await this.assertBrandWritable(brandUuid);
+      const saved = await this._putItem(brandUuid, item, uuid ?? item.uuid);
+      this.notifyListeners("library");
+      return saved;
+    });
+  },
+  items(uuid, type) {
+    return this.listItems(uuid, type);
+  },
+  listItems(uuid, type = null) {
+    return this._run(async () => {
+      const rows = await this._db.execute(
+        `SELECT item_id,payload_json FROM brand_items
+        WHERE brand_id=:uuid AND (:type IS NULL OR item_type=:type) ORDER BY created_at,id`,
+        { uuid, type },
+      );
+      return rows.map((r) => ({
+        ...JSON.parse(r.getResultByName("payload_json")),
+        uuid: r.getResultByName("item_id"),
+      }));
+    });
+  },
+
+  writeRetirementTombstone(brand, { reason = "operator-request" } = {}) {
+    return this._run(async () => {
+      const uuid = brand.uuid;
+      this._protectForRecovery("retired", brand.userContextId);
+      await this._db.executeTransaction(async () => {
+        await this._db.execute(
+          `INSERT OR IGNORE INTO tombstones
+          (entity_type,entity_id,user_context_id,deleted_at,reason) VALUES('brand',:uuid,:id,:time,:reason)`,
+          { uuid, id: brand.userContextId, time: Date.now(), reason },
+        );
+        await this._db.execute(
+          "INSERT OR IGNORE INTO retirement_jobs(uuid,state,snapshot) VALUES(:uuid,'deleting',:snapshot)",
+          { uuid, snapshot: JSON.stringify(brand) },
+        );
+        await this._db.execute(
+          "UPDATE brands SET state='deleting' WHERE id=:uuid",
+          { uuid },
+        );
+      });
+      this._retiredContextIds.add(brand.userContextId);
+      await this._refresh();
+      this.notifyListeners("brands");
+    });
+  },
+  listRetirementTombstones(states = null) {
+    return this._run(async () => {
+      const rows = await this._db.execute(
+        "SELECT * FROM retirement_jobs ORDER BY rowid",
+      );
+      return rows
+        .map((r) => ({
+          ...JSON.parse(r.getResultByName("snapshot")),
+          state: r.getResultByName("state"),
+          failedFlags: r.getResultByName("failed_flags"),
+          attempts: r.getResultByName("attempts"),
+          lastError: r.getResultByName("last_error"),
+        }))
+        .filter((r) => !states || states.includes(r.state));
+    });
+  },
+  async getRetirementTombstone(uuid) {
+    return (
+      (await this.listRetirementTombstones()).find(
+        (job) => job.uuid === uuid,
+      ) ?? null
+    );
+  },
+  markRetirementTombstoneState(
+    uuid,
+    state,
+    { lastError = null, failedFlags = 0, incrementAttempts = false } = {},
+  ) {
+    return this._run(() =>
+      this._db.execute(
+        `UPDATE retirement_jobs SET state=:state,last_error=:lastError,
+      failed_flags=:failedFlags,attempts=attempts+:attempt WHERE uuid=:uuid`,
+        {
+          uuid,
+          state,
+          lastError,
+          failedFlags,
+          attempt: Number(incrementAttempts),
+        },
+      ),
+    );
+  },
+  finalizeBrandRemoval(uuid) {
+    return this._run(async () => {
+      await this._db.executeTransaction(async () => {
+        await this._db.execute("DELETE FROM brands WHERE id=:uuid", { uuid });
+        await this._db.execute("DELETE FROM routes WHERE id=:uuid", { uuid });
+        await this._db.execute(
+          `UPDATE retirement_jobs SET state='deleted',last_error=NULL,failed_flags=0,
+          snapshot=json_object('uuid',uuid,'userContextId',json_extract(snapshot,'$.userContextId')) WHERE uuid=:uuid`,
+          { uuid },
+        );
+      });
+      this._brandCache.delete(uuid);
+      this.notifyListeners("brands");
+    });
+  },
+  async deleteBrand(uuid) {
+    await this.init();
+    return lazy.BrandDeletionService.deleteBrand(uuid);
+  },
+
+  async getBrandLibrary(uuid) {
+    await this.init();
+    let brand = await this.getBrand(uuid);
+    if (!brand) {
+      throw new Error(`Unknown brand: ${uuid}`);
+    }
+    let [items, history, downloads] = await Promise.all([
+      this.listItems(uuid),
+      lazy.BrandActivityStore.searchHistory(uuid, "", 100),
+      lazy.BrandActivityStore.listDownloads(uuid),
+    ]);
+    return {
+      pinnedApps: items.filter(
+        (item) => item.type == "pin" || item.type == "pinnedApp",
+      ),
+      bookmarks: items.filter((item) => item.type == "bookmark"),
+      history,
+      downloads,
+      downloadDir: brand.downloadDir,
+    };
+  },
+
+  async clearBrandHistory(uuid) {
+    await this.init();
+    await lazy.BrandActivityStore.clearBrandHistory(uuid);
+  },
+
+  registerStatusProvider(provider) {
+    this._statusProviders.add(provider);
+    return () => this._statusProviders.delete(provider);
+  },
+
+  getBrandStatus(uuid) {
+    let status = { audio: false, capture: false, upload: false, vpn: null };
+    for (let provider of this._statusProviders) {
+      try {
+        let partial =
+          typeof provider == "function"
+            ? provider(uuid)
+            : provider.getStatus(uuid);
+        if (!partial) {
+          continue;
+        }
+        status.audio ||= !!partial.audio;
+        status.capture ||= !!partial.capture;
+        status.upload ||= !!partial.upload;
+        if (status.vpn == null && partial.vpn !== undefined) {
+          status.vpn = partial.vpn;
+        }
+      } catch (ex) {
+        console.error("BrandCatalog: brand status provider failed", ex);
+      }
+    }
+    return status;
+  },
+
+  subscribe(listener) {
+    this._listeners.add(listener);
+    return () => this._listeners.delete(listener);
+  },
+
+  notifyListeners(topic) {
+    for (let listener of Array.from(this._listeners)) {
+      try {
+        listener(topic);
+      } catch (ex) {
+        console.error(`BrandCatalog: listener failed for ${topic}`, ex);
+      }
+    }
+  },
+
+  async shutdown() {
+    await this._queue;
+    const db = this._db;
+    this._db = null;
+    this._initPromise = null;
+    this._brandCache.clear();
+    this._retiredContextIds.clear();
+    this._recovery = null;
+    await db?.close();
+  },
+};
+
+export const BrandBackendAdapter = {
+  listBrands() {
+    // Keep the rail attachable while storage is unavailable. Mutations still
+    // require a successfully opened catalog.
+    return BrandCatalog.listBrands().catch(() => []);
+  },
+
+  saveBrand(draft, uuid) {
+    return BrandCatalog.saveBrand(draft, uuid);
+  },
+
+  moveBrand(uuid, options) {
+    return BrandCatalog.moveBrand(uuid, options);
+  },
+
+  archiveBrand(uuid) {
+    return BrandCatalog.archiveBrand(uuid);
+  },
+
+  deleteBrand(uuid) {
+    return BrandCatalog.deleteBrand(uuid);
+  },
+
+  getBrandLibrary(uuid) {
+    return BrandCatalog.getBrandLibrary(uuid);
+  },
+
+  clearBrandHistory(uuid) {
+    return BrandCatalog.clearBrandHistory(uuid);
+  },
+
+  saveAvatar(source) {
+    return BrandCatalog.saveAvatar(source);
+  },
+
+  getBrandStatus(uuid) {
+    return BrandCatalog.getBrandStatus(uuid);
+  },
+
+  subscribe(listener) {
+    return BrandCatalog.subscribe(listener);
+  },
+
+  avatarURL(path) {
+    return BrandCatalog.avatarURL(path);
+  },
+};
