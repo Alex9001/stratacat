@@ -1,0 +1,622 @@
+import { BrandCatalog } from "resource:///modules/brandbrowser/BrandCatalog.sys.mjs";
+
+const MAX_CLOSED_TABS_PER_BRAND = 25;
+
+function numberOrZero(value) {
+  let numeric = Number(value ?? 0);
+  return Number.isFinite(numeric) ? numeric : 0;
+}
+
+function contextIdFromBrowsingContext(browsingContext) {
+  let seen = new Set();
+  let current = browsingContext;
+  while (current && !seen.has(current)) {
+    seen.add(current);
+    let userContextId = numberOrZero(current.originAttributes?.userContextId);
+    if (userContextId) {
+      return userContextId;
+    }
+    current = current.opener ?? current.openerBrowsingContext ?? null;
+  }
+  return 0;
+}
+
+function contextIdFromBrowserLike(value) {
+  if (!value) {
+    return 0;
+  }
+  if (value.browsingContext) {
+    let fromContext = contextIdFromBrowsingContext(value.browsingContext);
+    if (fromContext) {
+      return fromContext;
+    }
+  }
+  if (value.linkedBrowser) {
+    let fromLinked = contextIdFromBrowserLike(value.linkedBrowser);
+    if (fromLinked) {
+      return fromLinked;
+    }
+  }
+  return numberOrZero(
+    value.userContextId ??
+      value.getAttribute?.("usercontextid") ??
+      value.originAttributes?.userContextId ??
+      0,
+  );
+}
+
+function contextIdFromChannel(channel) {
+  if (!channel) {
+    return 0;
+  }
+  let loadInfo = channel.loadInfo;
+  let direct = numberOrZero(loadInfo?.originAttributes?.userContextId);
+  if (direct) {
+    return direct;
+  }
+  try {
+    let principal = loadInfo?.triggeringPrincipal;
+    let fromPrincipal = numberOrZero(
+      principal?.originAttributes?.userContextId,
+    );
+    if (fromPrincipal) {
+      return fromPrincipal;
+    }
+  } catch (ex) {}
+  try {
+    let documentContext = loadInfo?.loadingDocument?.browsingContext;
+    return contextIdFromBrowsingContext(documentContext);
+  } catch (ex) {
+    return 0;
+  }
+}
+
+function tabStateContextId(tabState) {
+  return numberOrZero(
+    tabState?.userContextId ??
+      tabState?.state?.userContextId ??
+      tabState?.attributes?.userContextId ??
+      0,
+  );
+}
+
+function replaceArrayContents(target, values) {
+  target.splice(0, target.length, ...values);
+}
+
+function blankRestorationTab() {
+  return {
+    entries: [
+      {
+        url: "about:blank",
+        title: "",
+        hasUserInteraction: false,
+      },
+    ],
+    index: 1,
+    lastAccessed: Date.now(),
+    hidden: false,
+    attributes: {},
+    userContextId: 0,
+  };
+}
+
+function principalForUserContext(principal, userContextId) {
+  const securityManager = Services.scriptSecurityManager;
+  if (!principal) {
+    return securityManager.createNullPrincipal({ userContextId });
+  }
+  if (
+    principal.isSystemPrincipal ||
+    numberOrZero(principal.originAttributes?.userContextId) === userContextId
+  ) {
+    return principal;
+  }
+  const attributes = Object.assign({}, principal.originAttributes, {
+    userContextId,
+  });
+  try {
+    if (principal.isContentPrincipal) {
+      return securityManager.principalWithOA(principal, attributes);
+    }
+    if (principal.isNullPrincipal) {
+      return securityManager.createNullPrincipal(attributes);
+    }
+  } catch (ex) {
+    console.error("BrandRouter: unable to align triggering principal", ex);
+  }
+  return securityManager.createNullPrincipal(attributes);
+}
+
+export const BrandRouter = {
+  _initialized: false,
+  _attachedWindows: new WeakSet(),
+  _selectedContexts: new WeakMap(),
+  _closedTabsByBrand: new Map(),
+  _blockedContexts: new Map(),
+
+  init() {
+    if (this._initialized) {
+      return;
+    }
+    this._initialized = true;
+    for (let window of Services.wm.getEnumerator("navigator:browser")) {
+      this.attachWindow(window);
+    }
+    Services.obs.addObserver(this, "domwindowopened");
+  },
+
+  shutdown() {
+    if (!this._initialized) {
+      return;
+    }
+    this._initialized = false;
+    Services.obs.removeObserver(this, "domwindowopened");
+    for (let window of Services.wm.getEnumerator("navigator:browser")) {
+      this.detachWindow(window);
+    }
+  },
+
+  QueryInterface: ChromeUtils.generateQI(["nsIObserver"]),
+
+  observe(subject) {
+    let window = subject;
+    try {
+      window = subject?.QueryInterface?.(Ci.nsIDOMWindow) ?? subject;
+    } catch (ex) {}
+    if (!window?.document) {
+      return;
+    }
+    if (window.gBrowser) {
+      this.attachWindow(window);
+    } else {
+      window.addEventListener(
+        "load",
+        () => {
+          if (window.gBrowser) {
+            this.attachWindow(window);
+          }
+        },
+        { once: true },
+      );
+    }
+  },
+
+  attachWindow(window) {
+    if (!window || this._attachedWindows.has(window)) {
+      return;
+    }
+    this._attachedWindows.add(window);
+    for (const event of ["TabClose", "TabSelect", "TabOpen"]) {
+      window.addEventListener(event, this, true);
+    }
+    this._selectedContexts.set(window, this.activeWindowUserContextId(window));
+  },
+
+  detachWindow(window) {
+    if (!window || !this._attachedWindows.has(window)) {
+      return;
+    }
+    this._attachedWindows.delete(window);
+    for (const event of ["TabClose", "TabSelect", "TabOpen"]) {
+      window.removeEventListener(event, this, true);
+    }
+  },
+
+  handleEvent(event) {
+    const tab = event.target;
+    const win = tab.ownerGlobal;
+    const id = contextIdFromBrowserLike(tab);
+    if (event.type === "TabOpen" && this.isContextBlocked(id)) {
+      try {
+        tab.linkedBrowser?.stop();
+      } catch (ex) {}
+      win.queueMicrotask(() => {
+        if (!tab.isConnected) {
+          return;
+        }
+        try {
+          win.gBrowser?.removeTab(tab, {
+            skipPermitUnload: true,
+            skipSessionStore: true,
+            animate: false,
+            closeWindowWithLastTab: false,
+          });
+        } catch (ex) {
+          console.error("BrandRouter: unable to remove blocked tab", ex);
+        }
+      });
+    } else if (
+      event.type === "TabSelect" &&
+      this._selectedContexts.get(win) !== id
+    ) {
+      this._selectedContexts.set(win, id);
+      win.gURLBar?.controller?.cancelQuery();
+      win.gURLBar?.view?.close();
+    } else if (event.type === "TabClose" && !this.isContextBlocked(id)) {
+      this.noteClosedTab(tab);
+    }
+  },
+
+  blockContext(userContextId, reason = "blocked") {
+    let numeric = numberOrZero(userContextId);
+    if (!numeric) {
+      return;
+    }
+    if (!this._blockedContexts.has(numeric)) {
+      this._blockedContexts.set(numeric, new Set());
+    }
+    this._blockedContexts.get(numeric).add(reason);
+  },
+
+  unblockContext(userContextId, reason = null) {
+    let numeric = numberOrZero(userContextId);
+    if (!this._blockedContexts.has(numeric)) {
+      return;
+    }
+    if (reason == null) {
+      this._blockedContexts.delete(numeric);
+      return;
+    }
+    let reasons = this._blockedContexts.get(numeric);
+    reasons.delete(reason);
+    if (!reasons.size) {
+      this._blockedContexts.delete(numeric);
+    }
+  },
+
+  isContextBlocked(userContextId) {
+    let numeric = numberOrZero(userContextId);
+    return (
+      this._blockedContexts.has(numeric) ||
+      BrandCatalog.isContextIdRetiredCached(numeric) ||
+      BrandCatalog.isDeletionPendingCached(numeric)
+    );
+  },
+
+  activeWindowUserContextId(window = null) {
+    let browserWindow = window ?? Services.wm.getMostRecentBrowserWindow();
+    let tab = browserWindow?.gBrowser?.selectedTab;
+    return contextIdFromBrowserLike(tab);
+  },
+
+  getWindowUserContextId(win) {
+    const id = this.activeWindowUserContextId(win);
+    return BrandCatalog.getCachedBrandByContextId(id) ? id : 0;
+  },
+
+  routeExternalURL(uri, { forcePrivate, triggeringPrincipal } = {}) {
+    if (forcePrivate || !["http", "https"].includes(uri.scheme)) {
+      return { handled: false };
+    }
+    this._openExternal(uri, triggeringPrincipal).catch(console.error);
+    return { handled: true };
+  },
+
+  async _openExternal(uri, principal) {
+    const { BrowserWindowTracker } = ChromeUtils.importESModule(
+      "resource:///modules/BrowserWindowTracker.sys.mjs",
+    );
+    let win = BrowserWindowTracker.getTopWindow({ private: false });
+    if (!win) {
+      win = BrowserWindowTracker.openWindow({ private: false });
+    }
+    if (!win.delayedStartupPromise) {
+      await new Promise(resolve => win.addEventListener("load", resolve, { once: true }));
+    }
+    await win.delayedStartupPromise;
+    const target = await this.resolveExternalLink(uri.spec, {
+      parentWindow: win,
+    });
+    if (
+      target.blocked ||
+      win.closed ||
+      this.isContextBlocked(target.userContextId)
+    ) {
+      return;
+    }
+    const tab = win.gBrowser.addTab(uri.spec, {
+      userContextId: target.userContextId,
+      triggeringPrincipal: principalForUserContext(
+        principal,
+        target.userContextId,
+      ),
+    });
+    win.gBrowser.selectedTab = tab;
+    win.focus();
+  },
+
+  async resolveOpenTarget(input = {}) {
+    let explicit = numberOrZero(
+      input.initiatingUserContextId ??
+        input.userContextId ??
+        input.triggeringUserContextId,
+    );
+    let source = explicit ? "explicit" : "default";
+    let userContextId = explicit;
+
+    if (!userContextId) {
+      userContextId = contextIdFromBrowsingContext(input.browsingContext);
+      if (userContextId) {
+        source = "browsing-context";
+      }
+    }
+    if (!userContextId) {
+      userContextId = contextIdFromBrowserLike(
+        input.opener ?? input.openerTab ?? input.openerBrowser,
+      );
+      if (userContextId) {
+        source = "opener";
+      }
+    }
+    if (!userContextId) {
+      userContextId = contextIdFromChannel(input.channel);
+      if (userContextId) {
+        source = "channel";
+      }
+    }
+
+    if (!userContextId && input.external) {
+      return this.resolveExternalLink(input.url ?? "", {
+        parentWindow: input.window ?? input.parentWindow ?? null,
+      });
+    }
+
+    if (!userContextId && input.freshOperatorAction) {
+      userContextId = this.activeWindowUserContextId(input.window ?? null);
+      if (userContextId) {
+        source = "active-window";
+      }
+    }
+
+    return this._resolutionForContext(userContextId, source);
+  },
+
+  resolveUserContextId(input = {}) {
+    let explicit = numberOrZero(
+      input.initiatingUserContextId ??
+        input.userContextId ??
+        input.triggeringUserContextId,
+    );
+    let userContextId =
+      explicit ||
+      contextIdFromBrowsingContext(input.browsingContext) ||
+      contextIdFromBrowserLike(
+        input.opener ?? input.openerTab ?? input.openerBrowser,
+      ) ||
+      contextIdFromChannel(input.channel);
+    if (!userContextId && input.freshOperatorAction) {
+      userContextId = this.activeWindowUserContextId(input.window ?? null);
+    }
+    if (!userContextId || !this.isContextBlocked(userContextId)) {
+      return userContextId;
+    }
+    return null;
+  },
+
+  async resolveTabOwnership(input = {}) {
+    return this.resolveOpenTarget(input);
+  },
+
+  async resolvePopupOwnership(input = {}) {
+    return this.resolveOpenTarget({ ...input, freshOperatorAction: false });
+  },
+
+  async _resolutionForContext(userContextId, source) {
+    userContextId = numberOrZero(userContextId);
+    if (!userContextId) {
+      return { userContextId: 0, brand: null, source, blocked: false };
+    }
+    let brand =
+      BrandCatalog.getCachedBrandByContextId(userContextId) ??
+      (await BrandCatalog.getByContextId(userContextId).catch(() => null));
+    if (this.isContextBlocked(userContextId) || brand?.deletionState) {
+      return {
+        userContextId: null,
+        requestedUserContextId: userContextId,
+        brand,
+        source,
+        blocked: true,
+        reason: brand?.deletionState ?? "brand-tombstoned",
+      };
+    }
+    return { userContextId, brand, source, blocked: false };
+  },
+
+  async resolveExternalLink(url, { parentWindow = null } = {}) {
+    let brand = await this.chooseBrandForExternalLink(url, parentWindow);
+    if (!brand) {
+      return {
+        userContextId: null,
+        brand: null,
+        source: "external",
+        blocked: true,
+        cancelled: true,
+      };
+    }
+    return this._resolutionForContext(brand.userContextId, "external");
+  },
+
+  async chooseBrandForExternalLink(url, parentWindow = null) {
+    await BrandCatalog.init();
+    let brands = (await BrandCatalog.listBrands()).filter(
+      (brand) =>
+        !brand.archived && !brand.deletionState && brand.userContextId != null,
+    );
+    if (!brands.length) {
+      return null;
+    }
+    if (brands.length == 1) {
+      return brands[0];
+    }
+
+    let labels = brands.map((brand) => brand.name);
+    let selected = { value: 0 };
+    try {
+      let accepted = Services.prompt.select(
+        parentWindow ?? Services.wm.getMostRecentBrowserWindow(),
+        "Choose a brand",
+        `Open ${url || "this link"} in which brand?`,
+        labels,
+        selected,
+      );
+      return accepted ? brands[selected.value] : null;
+    } catch (ex) {
+      console.error(
+        "BrandRouter: external-link brand chooser failed closed",
+        ex,
+      );
+      return null;
+    }
+  },
+
+  validateSessionState(sessionState) {
+    if (!sessionState || typeof sessionState != "object") {
+      return sessionState;
+    }
+    const keepContext = (userContextId) => {
+      let numeric = numberOrZero(userContextId);
+      if (!numeric) {
+        return true;
+      }
+      if (BrandCatalog.isContextIdRetiredCached(numeric)) {
+        return false;
+      }
+      let brand = BrandCatalog.getCachedBrandByContextId(numeric);
+      return !brand?.deletionState;
+    };
+
+    const scrubWindow = (windowState, keepEmptyWindow) => {
+      if (!windowState || typeof windowState != "object") {
+        return null;
+      }
+      if (Array.isArray(windowState.cookies)) {
+        windowState.cookies = windowState.cookies.filter((cookie) =>
+          keepContext(cookie.originAttributes?.userContextId),
+        );
+      }
+      if (Array.isArray(windowState.closedGroups)) {
+        for (const group of windowState.closedGroups) {
+          group.tabs = group.tabs.filter((tab) =>
+            keepContext(tabStateContextId(tab)),
+          );
+        }
+        windowState.closedGroups = windowState.closedGroups.filter(
+          (group) => group.tabs.length,
+        );
+      }
+      if (Array.isArray(windowState.tabs)) {
+        const selected = windowState.tabs[windowState.selected - 1];
+        replaceArrayContents(
+          windowState.tabs,
+          windowState.tabs.filter((tab) => keepContext(tabStateContextId(tab))),
+        );
+        if (windowState.selected !== undefined) {
+          windowState.selected = Math.max(
+            1,
+            windowState.tabs.indexOf(selected) + 1,
+          );
+        }
+        if (!windowState.tabs.length && keepEmptyWindow) {
+          windowState.tabs.push(blankRestorationTab());
+        }
+      }
+      if (Array.isArray(windowState._closedTabs)) {
+        replaceArrayContents(
+          windowState._closedTabs,
+          windowState._closedTabs.filter((closedTab) =>
+            keepContext(tabStateContextId(closedTab?.state ?? closedTab)),
+          ),
+        );
+      }
+      if (Array.isArray(windowState.closedTabs)) {
+        replaceArrayContents(
+          windowState.closedTabs,
+          windowState.closedTabs.filter((closedTab) =>
+            keepContext(tabStateContextId(closedTab?.state ?? closedTab)),
+          ),
+        );
+      }
+      return windowState.tabs && !windowState.tabs.length && !keepEmptyWindow
+        ? null
+        : windowState;
+    };
+
+    if (Array.isArray(sessionState.savedGroups)) {
+      for (const group of sessionState.savedGroups) {
+        if (Array.isArray(group.tabs)) {
+          group.tabs = group.tabs.filter((tab) =>
+            keepContext(tabStateContextId(tab)),
+          );
+        }
+      }
+      sessionState.savedGroups = sessionState.savedGroups.filter(
+        (group) => group.tabs?.length !== 0,
+      );
+    }
+    if (Array.isArray(sessionState.tabs)) {
+      scrubWindow(sessionState, true);
+    }
+    if (Array.isArray(sessionState.windows)) {
+      replaceArrayContents(
+        sessionState.windows,
+        sessionState.windows
+          .map((windowState) => scrubWindow(windowState, true))
+          .filter(Boolean),
+      );
+    }
+    for (let property of ["closedWindows", "_closedWindows"]) {
+      if (Array.isArray(sessionState[property])) {
+        replaceArrayContents(
+          sessionState[property],
+          sessionState[property]
+            .map((windowState) => scrubWindow(windowState, false))
+            .filter(Boolean),
+        );
+      }
+    }
+    if (Array.isArray(sessionState.cookies)) {
+      replaceArrayContents(
+        sessionState.cookies,
+        sessionState.cookies.filter((cookie) =>
+          keepContext(cookie?.originAttributes?.userContextId ?? 0),
+        ),
+      );
+    }
+    return sessionState;
+  },
+
+  noteClosedTab(tab) {
+    let userContextId = contextIdFromBrowserLike(tab);
+    if (!userContextId) {
+      return null;
+    }
+    let brand = BrandCatalog.getCachedBrandByContextId(userContextId);
+    if (!brand) {
+      return null;
+    }
+    let browser = tab?.linkedBrowser;
+    let entry = {
+      brandUuid: brand.uuid,
+      userContextId,
+      title: tab?.label ?? browser?.contentTitle ?? "",
+      url: browser?.currentURI?.spec ?? "",
+      closedAt: Date.now(),
+    };
+    if (!this._closedTabsByBrand.has(brand.uuid)) {
+      this._closedTabsByBrand.set(brand.uuid, []);
+    }
+    let entries = this._closedTabsByBrand.get(brand.uuid);
+    entries.unshift(entry);
+    entries.splice(MAX_CLOSED_TABS_PER_BRAND);
+    return entry;
+  },
+
+  getClosedTabs(brandUuid) {
+    return Array.from(this._closedTabsByBrand.get(brandUuid) ?? []);
+  },
+
+  clearClosedTabs(brandUuid) {
+    this._closedTabsByBrand.delete(brandUuid);
+  },
+};
