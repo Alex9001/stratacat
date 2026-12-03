@@ -1,0 +1,896 @@
+/* This Source Code Form is subject to the terms of the Mozilla Public
+ * License, v. 2.0. If a copy of the MPL was not distributed with this
+ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+
+import { SessionStore } from "resource:///modules/sessionstore/SessionStore.sys.mjs";
+import { PrivateBrowsingUtils } from "resource://gre/modules/PrivateBrowsingUtils.sys.mjs";
+
+const HTML = "http://www.w3.org/1999/xhtml";
+const ACTIVE_BRAND_KEY = "brandbrowser-active-brand";
+const HIDDEN = "brand-hidden";
+const DEFAULT_ACCENT = "#7569e8";
+const CURTAIN_TIMEOUT_MS = 500;
+const NEW_TAB_COMMANDS = new Set(["cmd_newNavigatorTab", "cmd_newNavigatorTabNoEvent"]);
+const REOPEN_COMMANDS = new Set(["History:UndoCloseTab", "History:RestoreLastClosedTabOrWindowOrSession"]);
+const controllers = new WeakMap();
+const initialBrands = new WeakMap();
+
+const BADGES = {
+  audio: ["♪", "badge-audio"],
+  capture: ["●", "badge-capture"],
+  upload: ["↑", "badge-upload"],
+  connected: ["✓", "vpn-connected"],
+  blocked: ["!", "vpn-blocked"],
+  disconnected: ["–", "vpn-disconnected"],
+  pending: ["…", "vpn-pending"],
+};
+
+/**
+ * Attach after browser delayed startup with the profile's Brand Browser backend.
+ *
+ * listBrands() returns brands in rail order, including archived brands. Each
+ * brand has uuid, name and a unique positive Firefox userContextId. Optional
+ * fields are accent, avatar (PNG data URI or avatars/<hash>.png), icon, group,
+ * pinned, archived, socialTemplates, uploadDir, downloadDir and route.
+ *
+ * saveBrand(draft, uuid) returns the saved brand after provisioning its
+ * context and seeding newly selected social apps atomically. A route import
+ * supplies an nsIFile in route.configFile. The backend imports it and returns
+ * a persisted configId with the brand record. moveBrand(uuid, { beforeUuid, group, pinned }),
+ * archiveBrand(uuid), and deleteBrand(uuid) mutate the profile. deleteBrand
+ * owns tab closure across windows and deletion of brand data.
+ *
+ * getBrandLibrary(uuid) returns { pinnedApps, bookmarks, history, downloads,
+ * downloadDir }. Entries have title and url or (for downloads) name, plus
+ * an optional timestamp in milliseconds. clearBrandHistory(uuid) clears only
+ * that brand's history. getBrandStatus(uuid) optionally returns a synchronous
+ * { audio, capture, upload, vpn } snapshot (vpn: connected, blocked, disconnected).
+ * subscribe(listener) returns an unsubscribe function. Notify after changes
+ * with "brands", "status" or "library". avatarURL(path) optionally resolves a
+ * hashed avatar to a trusted local URL.
+ */
+export class BrandWindowController {
+  static async attach(window, backend, options) {
+    if (PrivateBrowsingUtils.isWindowPrivate(window)) {
+      return null;
+    }
+    let controller = controllers.get(window);
+    if (!controller) {
+      controller = new BrandWindowController(window, backend, options);
+      controllers.set(window, controller);
+      controller.ready = controller.init(initialBrands.get(window));
+      initialBrands.delete(window);
+    }
+    try {
+      await controller.ready;
+      return controller.destroyed ? null : controller;
+    } catch (error) {
+      controller.destroy();
+      throw error;
+    }
+  }
+
+  constructor(window, backend, {
+    contentBase = "chrome://browser/content/brandbrowser/",
+    localeResource = "browser/brandbrowser.ftl",
+  } = {}) {
+    this.window = window;
+    this.document = window.document;
+    this.browser = window.gBrowser;
+    this.backend = backend;
+    this.contentBase = contentBase;
+    this.localeResource = localeResource;
+    this.active_brand_uuid = null;
+    this.brands = [];
+    this.brandsByUuid = new Map();
+    this.contexts = new Map();
+    this.selectedTabs = new Map();
+    this.abort = new window.AbortController();
+    this.createdNodes = [];
+    this.chromeReady = false;
+  }
+
+  async init(initialBrandUuid) {
+    const { window, document, browser } = this;
+    this.listen(window, "unload", () => this.destroy(), { once: true });
+    this.listen(window, "SSWindowStateReady", () => this.restoreSessionBrand());
+    await Promise.all([this.refreshBrands(), SessionStore.promiseInitialized]);
+    if (this.destroyed) {
+      return;
+    }
+
+    document.l10n.addResourceIds([this.localeResource]);
+    const style = this.mount(document.head, "link", "brandbrowser-stylesheet");
+    style.rel = "stylesheet";
+    style.href = this.contentBase + "brandbrowser.css";
+
+    const browserBox = document.getElementById("browser");
+    const toolbox = document.getElementById("nav-bar-customization-target");
+    this.contentBox = document.getElementById("tabbrowser-tabbox");
+    this.contentBox.classList.add("brandbrowser-content-box");
+    const railRoot = this.mount(browserBox, "nav", "brandbrowser-rail", true);
+    this.pill = this.mount(toolbox, "button", "brandbrowser-active-pill", true);
+    this.pill.type = "button";
+    this.label(this.pill, "active-pill");
+    this.listen(this.pill, "click", () => this.dialogs.openQuickSwitcher());
+    this.curtain = this.mount(this.contentBox, "div", "brandbrowser-curtain");
+    this.curtain.hidden = true;
+    this.curtain.setAttribute("aria-hidden", "true");
+
+    const ui = {};
+    for (const file of ["brand-rail.js", "brand-dialogs.js", "brand-drawer.js"]) {
+      Services.scriptloader.loadSubScript(this.contentBase + file, ui);
+    }
+    this.rail = new ui.BrandRail(this, railRoot);
+    this.dialogs = new ui.BrandDialogs(this);
+    this.drawer = new ui.BrandDrawer(this, this.contentBox);
+
+    this.titleObserver = new window.MutationObserver(() => this.updateTitle());
+    this.titleObserver.observe(document.head, { childList: true, subtree: true, characterData: true });
+
+    for (const name of ["TabOpen", "TabClose", "TabSelect", "TabShow",
+      "TabHide", "TabAttrModified", "SSTabRestoring"]) {
+      this.listen(browser.tabContainer, name, event => this.onTabEvent(event), {
+        capture: true,
+      });
+    }
+    this.listen(browser, "TabSwitchDone", () => this.checkCurtain());
+    this.listen(window, "keydown", event => this.onKey(event), {
+      capture: true,
+      mozSystemGroup: true,
+    });
+    this.listen(window, "command", event => this.onCommand(event), { capture: true });
+
+    const saved = this.savedWindowBrand();
+    const uuid = [initialBrandUuid, saved, this.brandOfTab(browser.selectedTab)]
+      .find(candidate => this.isAvailable(candidate));
+    this.chromeReady = true;
+    this.switchBrand(uuid ?? this.availableBrands[0]?.uuid ?? null);
+    this.renderChrome();
+
+    this.unsubscribe = this.backend.subscribe?.(kind => {
+      if (kind === "status") {
+        this.queueStatus();
+      } else if (kind === "library") {
+        this.drawer.refresh();
+      } else {
+        this.run(() => this.refreshBrands());
+      }
+    });
+    // Re-read after subscribing to cover changes during startup.
+    await this.refreshBrands();
+  }
+
+  mount(parent, tag, id, prepend = false) {
+    let node = this.document.getElementById(id);
+    if (!node) {
+      node = this.element(tag);
+      node.id = id;
+      parent[prepend ? "prepend" : "append"](node);
+      this.createdNodes.push(node);
+    }
+    return node;
+  }
+
+  element(tag, className) {
+    const element = this.document.createElementNS(HTML, tag);
+    if (className) {
+      element.className = className;
+    }
+    return element;
+  }
+
+  label(element, id, args) {
+    this.document.l10n.setAttributes(element, "brandbrowser-" + id, args);
+    return element;
+  }
+
+  button(id, handler, className) {
+    const button = this.label(this.element("button", className), id);
+    button.type = "button";
+    button.addEventListener("click", handler);
+    return button;
+  }
+
+  listen(target, type, handler, options) {
+    target.addEventListener(type, handler, { ...options, signal: this.abort.signal });
+  }
+
+  run(operation) {
+    // Backend errors can contain paths or route credentials.
+    Promise.resolve()
+      .then(() => !this.destroyed && operation())
+      .catch(() => {
+        if (!this.destroyed) {
+          this.dialogs.showError();
+        }
+      });
+  }
+
+  get availableBrands() {
+    return this.brands.filter(brand => !brand.archived);
+  }
+
+  get activeBrand() {
+    return this.brandsByUuid.get(this.active_brand_uuid);
+  }
+
+  isAvailable(uuid) {
+    return this.brandsByUuid.has(uuid) && !this.brandsByUuid.get(uuid).archived;
+  }
+
+  refreshBrands() {
+    this.refreshTask = (this.refreshTask ?? Promise.resolve())
+      .catch(() => {})
+      .then(() => this.readBrands());
+    return this.refreshTask;
+  }
+
+  async readBrands() {
+    if (this.destroyed) {
+      return;
+    }
+    const brands = await this.backend.listBrands();
+    if (this.destroyed) {
+      return;
+    }
+    this.brands = brands;
+    this.brandsByUuid = new Map(brands.map(brand => [brand.uuid, brand]));
+    const liveIds = new Set(brands.map(brand => Number(brand.userContextId)));
+    for (const tab of this.browser.tabs) {
+      const id = Number(tab.getAttribute("usercontextid"));
+      if (id > 0) {
+        liveIds.add(id);
+      }
+    }
+    // Keep recognizing a recently deleted context while it still has open tabs.
+    for (const id of this.contexts.keys()) {
+      if (!liveIds.has(id)) {
+        this.contexts.delete(id);
+      }
+    }
+    for (const brand of brands) {
+      const id = Number(brand.userContextId);
+      if (id > 0) {
+        this.contexts.set(id, brand.uuid);
+      }
+    }
+    if (this.chromeReady) {
+      this.restoreSessionBrand();
+    }
+    for (const uuid of this.selectedTabs.keys()) {
+      if (uuid !== null && !this.brandsByUuid.has(uuid)) {
+        this.selectedTabs.delete(uuid);
+      }
+    }
+    if (this.rail) {
+      if (!this.isAvailable(this.active_brand_uuid)) {
+        this.switchBrand(this.availableBrands[0]?.uuid ?? null);
+      }
+      this.applyTabFilter();
+      this.ensureSelectedTab();
+      this.renderChrome();
+      this.drawer.refresh();
+    }
+  }
+
+  savedWindowBrand() {
+    try {
+      return SessionStore.getCustomWindowValue(this.window, ACTIVE_BRAND_KEY) || null;
+    } catch {
+      return null;
+    }
+  }
+
+  restoreSessionBrand() {
+    const uuid = this.savedWindowBrand();
+    if (!this.chromeReady || !this.isAvailable(uuid) || uuid === this.active_brand_uuid) {
+      return false;
+    }
+    try {
+      return this.switchBrand(uuid);
+    } catch (error) {
+      this.hideCurtain();
+      this.run(() => {
+        throw error;
+      });
+      return false;
+    }
+  }
+
+  brandOfTab(tab) {
+    return this.contexts.get(Number(tab?.getAttribute("usercontextid"))) ?? null;
+  }
+
+  belongsTo(tab, uuid) {
+    return tab && !tab.closing && this.brandOfTab(tab) === uuid;
+  }
+
+  applyTabFilter() {
+    for (const tab of this.browser.tabs) {
+      if (this.brandOfTab(tab) === this.active_brand_uuid) {
+        tab.removeAttribute(HIDDEN);
+      } else {
+        tab.setAttribute(HIDDEN, "true");
+      }
+    }
+  }
+
+  targetTab(uuid) {
+    const remembered = this.selectedTabs.get(uuid);
+    if (remembered?.isConnected && !remembered.hidden && this.belongsTo(remembered, uuid)) {
+      return remembered;
+    }
+    return Array.from(this.browser.tabs).find(tab => !tab.hidden && this.belongsTo(tab, uuid));
+  }
+
+  createTab(uuid, url) {
+    const userContextId = this.brandsByUuid.get(uuid)?.userContextId;
+    if (uuid !== null && !(Number(userContextId) > 0)) {
+      throw new Error("Brand has no browser context");
+    }
+    const options = { userContextId: Number(userContextId) || 0, skipAnimation: true };
+    if (!url) {
+      return this.browser.addTrustedTab("about:newtab", options);
+    }
+    const safeURL = this.webURL(url);
+    if (!safeURL) {
+      throw new Error("Unsupported web URL");
+    }
+    return this.browser.addWebTab(safeURL, options);
+  }
+
+  switchBrand(uuid, { newTab = false, url, focusURLBar = false } = {}) {
+    if (this.destroyed || (uuid !== null && !this.isAvailable(uuid))) {
+      this.hideCurtain();
+      return false;
+    }
+    const previous = this.active_brand_uuid;
+    const selected = this.browser.selectedTab;
+    if (this.belongsTo(selected, previous)) {
+      this.selectedTabs.set(previous, selected);
+    }
+    if (previous !== uuid || !this.belongsTo(selected, uuid)) {
+      this.curtain.hidden = false;
+    }
+
+    let tab;
+    this.pendingSelection = null;
+    this.selectingBrandTab = true;
+    try {
+      // Create the tab in the destination container before any navigation.
+      tab = (!newTab && !url && (
+        this.belongsTo(selected, uuid) && !selected.hidden ? selected : this.targetTab(uuid)
+      )) || this.createTab(uuid, url);
+      if (!tab) {
+        throw new Error("Could not create a brand tab");
+      }
+      this.browser.selectedTab = tab;
+      if (this.browser.selectedTab !== tab) {
+        // Firefox may defer selection while showing its tab-sharing warning.
+        this.pendingSelection = { uuid, tab, focusURLBar };
+        this.hideCurtain();
+        return false;
+      }
+    } catch (error) {
+      this.hideCurtain();
+      throw error;
+    } finally {
+      this.selectingBrandTab = false;
+    }
+    try {
+      this.commitSelection(uuid, tab, focusURLBar);
+    } catch (error) {
+      this.hideCurtain();
+      throw error;
+    }
+    return true;
+  }
+
+  commitSelection(uuid, tab, focusURLBar) {
+    const changed = this.active_brand_uuid !== uuid;
+    this.active_brand_uuid = uuid;
+    this.applyTabFilter();
+    this.selectedTabs.set(uuid, tab);
+    if (!this.curtain.hidden) {
+      this.setCurtainTarget(tab);
+    }
+    if (changed) {
+      try {
+        this.browser.clearMultiSelectedTabs();
+      } catch {
+        // Multi-selection can be unavailable during window startup.
+      }
+      try {
+        SessionStore.setCustomWindowValue(this.window, ACTIVE_BRAND_KEY, uuid ?? "");
+      } catch {
+        // SessionStore may not be tracking the window yet.
+      }
+      this.drawer.onBrandChanged();
+      this.renderChrome();
+    }
+    if (focusURLBar) {
+      this.window.gURLBar?.select();
+    }
+  }
+
+  newTab(uuid = this.active_brand_uuid, url) {
+    return this.switchBrand(uuid, { newTab: true, url, focusURLBar: !url });
+  }
+
+  reopenTab() {
+    const id = Number(this.activeBrand?.userContextId);
+    let entries;
+    try {
+      entries = SessionStore.getClosedTabDataForWindow(this.window);
+    } catch {
+      return;
+    }
+    const [entry] = entries.filter(item => Number(item.state?.userContextId) === id)
+      .sort((a, b) => b.closedAt - a.closedAt);
+    if (entry?.closedId == null) {
+      return;
+    }
+    const tab = SessionStore.undoCloseById(entry.closedId, false, this.window);
+    if (this.belongsTo(tab, this.active_brand_uuid)) {
+      this.browser.selectedTab = tab;
+    }
+  }
+
+  ensureSelectedTab() {
+    const tab = this.browser.selectedTab;
+    if (!this.belongsTo(tab, this.active_brand_uuid) || tab.hidden) {
+      this.switchBrand(this.active_brand_uuid);
+    } else if (!this.curtain.hidden) {
+      this.setCurtainTarget(tab);
+    }
+  }
+
+  onTabEvent(event) {
+    const tab = event.target;
+    switch (event.type) {
+      case "TabSelect":
+        if (this.selectingBrandTab) {
+          break;
+        }
+        if (tab === this.pendingSelection?.tab) {
+          const { uuid, focusURLBar } = this.pendingSelection;
+          this.pendingSelection = null;
+          if ((uuid === null || this.isAvailable(uuid)) && this.belongsTo(tab, uuid)) {
+            this.curtain.hidden = false;
+            try {
+              this.commitSelection(uuid, tab, focusURLBar);
+            } catch (error) {
+              this.hideCurtain();
+              this.run(() => {
+                throw error;
+              });
+            }
+            break;
+          }
+        }
+        if (this.belongsTo(tab, this.active_brand_uuid)) {
+          this.selectedTabs.set(this.active_brand_uuid, tab);
+          if (!this.curtain.hidden) {
+            this.setCurtainTarget(tab);
+          }
+        } else {
+          this.curtain.hidden = false;
+          // Let the original Gecko tab selection finish before correcting it.
+          this.run(() => this.ensureSelectedTab());
+        }
+        break;
+      case "TabOpen":
+      case "SSTabRestoring":
+        if (this.brandOfTab(tab) !== this.active_brand_uuid) {
+          tab.setAttribute(HIDDEN, "true");
+          if (tab === this.browser.selectedTab) {
+            this.curtain.hidden = false;
+            this.run(() => this.ensureSelectedTab());
+          }
+        } else {
+          tab.removeAttribute(HIDDEN);
+        }
+        break;
+      case "TabClose":
+        if (tab === this.pendingSelection?.tab) {
+          this.pendingSelection = null;
+        }
+        for (const [uuid, remembered] of this.selectedTabs) {
+          if (remembered === tab) {
+            this.selectedTabs.delete(uuid);
+          }
+        }
+        if (tab === this.curtainTarget) {
+          this.run(() => this.ensureSelectedTab());
+        }
+        break;
+    }
+    if (event.type === "TabAttrModified") {
+      if (event.detail.changed.some(name => ["soundplaying", "sharing", "sharingstate"].includes(name))) {
+        this.notifyTabStatusChanged();
+      }
+    } else if (event.type !== "TabSelect") {
+      this.notifyTabStatusChanged();
+    }
+  }
+
+  onCommand(event) {
+    if (!this.activeBrand || event.defaultPrevented) {
+      return;
+    }
+    const id = event.target.getAttribute?.("command") ?? event.target.id;
+    if (NEW_TAB_COMMANDS.has(id) || REOPEN_COMMANDS.has(id)) {
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      if (!this.dialogs.isOpen) {
+        this.run(() => NEW_TAB_COMMANDS.has(id) ? this.newTab() : this.reopenTab());
+      }
+    }
+  }
+
+  onKey(event) {
+    if (event.defaultPrevented || event.isComposing || this.dialogs.isOpen ||
+        event.getModifierState("AltGraph")) {
+      return;
+    }
+    const key = event.key.toLowerCase();
+    const accel = (event.ctrlKey || event.metaKey) && !event.altKey;
+    let action;
+    if (accel && !event.shiftKey && key === "k") {
+      action = () => this.dialogs.openQuickSwitcher();
+    } else if (accel && key === "t" && this.activeBrand) {
+      action = event.shiftKey ? () => this.reopenTab() : () => this.newTab();
+    } else if (event.altKey && !event.ctrlKey && !event.metaKey &&
+               !event.shiftKey && /^[1-9]$/.test(key)) {
+      const brand = this.rail.orderedBrands[Number(key) - 1];
+      if (brand) {
+        action = () => this.switchBrand(brand.uuid);
+      }
+    }
+    if (action) {
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      if (!event.repeat) {
+        this.run(action);
+      }
+    }
+  }
+
+  hideCurtain() {
+    if (this.curtainFrame) {
+      this.window.cancelAnimationFrame(this.curtainFrame);
+      this.curtainFrame = 0;
+    }
+    this.curtainTarget = null;
+    if (this.curtain) {
+      this.curtain.hidden = true;
+    }
+  }
+
+  setCurtainTarget(tab) {
+    this.curtainTarget = tab;
+    this.curtainStart = this.window.performance.now();
+    this.checkCurtain();
+  }
+
+  checkCurtain() {
+    if (this.destroyed || !this.curtain || this.curtain.hidden || this.curtainFrame) {
+      return;
+    }
+    let paintedTab = null;
+    const checkFrame = frameTime => {
+      this.curtainFrame = 0;
+      if (this.destroyed) {
+        return;
+      }
+      const now = frameTime ?? this.window.performance.now();
+      const tab = this.curtainTarget;
+      const browser = tab?.linkedBrowser;
+      const expired = now - this.curtainStart >= CURTAIN_TIMEOUT_MS;
+      if (!browser || browser.isConnected === false || !tab?.isConnected || tab.closing ||
+          tab !== this.browser.selectedTab || !this.belongsTo(tab, this.active_brand_uuid) ||
+          expired) {
+        this.hideCurtain();
+        return;
+      }
+      const panels = this.browser.tabpanels;
+      // The panel check keeps the old layer tree covered during Gecko's async
+      // tab switch. A hung destination may show Firefox's blank/spinner panel.
+      const panel = panels?.children?.[panels.selectedIndex];
+      const ready = panel?.id === tab.linkedPanel &&
+        (!browser.isRemoteBrowser || browser.hasLayers);
+      if (ready && paintedTab === tab) {
+        this.hideCurtain();
+      } else {
+        paintedTab = ready ? tab : null;
+        this.curtainFrame = this.window.requestAnimationFrame(checkFrame);
+      }
+    };
+    this.curtainFrame = this.window.requestAnimationFrame(checkFrame);
+  }
+
+  updateTitle() {
+    const current = this.document.title;
+    if (current !== this.renderedTitle) {
+      this.baseTitle = current;
+    }
+    const name = this.activeBrand?.name.replace(/[\t\n\f\r ]+/g, " ").trim();
+    let title = this.baseTitle;
+    if (name) {
+      const base = title?.trimEnd();
+      title = base ? `[${name}] - ${base}` : `[${name}]`;
+    }
+    if (current !== title) {
+      this.document.title = title;
+    }
+    this.renderedTitle = this.document.title;
+  }
+
+  accent(brand) {
+    return /^#[\da-f]{6}$/i.test(brand?.accent) ? brand.accent : DEFAULT_ACCENT;
+  }
+
+  renderChrome() {
+    const brand = this.activeBrand;
+    const root = this.document.documentElement;
+    root.toggleAttribute("brandbrowser-active", Boolean(brand));
+    root.style.setProperty("--brandbrowser-accent", this.accent(brand));
+    this.updateTitle();
+    this.rail.render();
+    this.renderPill();
+  }
+
+  renderPill() {
+    const brand = this.activeBrand;
+    this.pill.hidden = !brand;
+    this.pill.replaceChildren();
+    if (!brand) {
+      return;
+    }
+    const name = this.element("span", "brandbrowser-pill-name");
+    name.textContent = brand.name;
+    this.pill.append(this.avatar(brand), name);
+    const handles = [...new Set((brand.socialTemplates ?? [])
+      .map(template => template.expectedHandle).filter(Boolean))];
+    if (handles.length) {
+      const handle = this.element("span", "brandbrowser-pill-handle");
+      handle.textContent = handles[0];
+      handle.title = handles.join(" · ");
+      this.pill.append(handle);
+    }
+    this.pillBadge = this.element("span", "brandbrowser-pill-status");
+    this.pill.append(this.pillBadge);
+    this.updatePillStatus();
+  }
+
+  updatePillStatus() {
+    if (this.activeBrand && this.pillBadge) {
+      this.pillBadge.replaceChildren(...this.badges(this.activeBrand, true));
+    }
+  }
+
+  avatar(brand) {
+    const avatar = this.element("span", "brandbrowser-avatar");
+    avatar.setAttribute("aria-hidden", "true");
+    avatar.style.setProperty("--brandbrowser-avatar-accent", this.accent(brand));
+    const initials = (brand.name ?? "").trim().split(/\s+/u).slice(0, 2)
+      .map(word => Array.from(word)[0] ?? "").join("").toLocaleUpperCase();
+    avatar.textContent = brand.icon || initials || "?";
+    const url = this.avatarURL(brand.avatar);
+    if (url) {
+      const image = this.element("img");
+      image.alt = "";
+      image.addEventListener("error", () => image.remove(), { once: true });
+      image.src = url;
+      avatar.append(image);
+    }
+    return avatar;
+  }
+
+  avatarURL(avatar) {
+    if (typeof avatar !== "string") {
+      return null;
+    }
+    if (avatar.length < 150000 && /^data:image\/png;base64,[\da-z+/]+={0,2}$/i.test(avatar)) {
+      return avatar;
+    }
+    if (/^avatars\/[\da-f]{32,128}\.png$/i.test(avatar)) {
+      const url = this.backend.avatarURL?.(avatar);
+      if (typeof url === "string" && /^(?:file:\/\/|chrome:\/\/|blob:)/.test(url)) {
+        return url;
+      }
+    }
+    return null;
+  }
+
+  *browserWindows() {
+    for (const window of Services.wm.getEnumerator("navigator:browser")) {
+      if (window.gBrowser && !PrivateBrowsingUtils.isWindowPrivate(window)) {
+        yield window;
+      }
+    }
+  }
+
+  openTabCount(brand) {
+    let count = 0;
+    for (const window of this.browserWindows()) {
+      count += Array.from(window.gBrowser.tabs).filter(tab =>
+        !tab.closing && Number(tab.getAttribute("usercontextid")) === Number(brand.userContextId)
+      ).length;
+    }
+    return count;
+  }
+
+  queueStatus() {
+    if (!this.statusFrame && !this.destroyed) {
+      this.statusFrame = this.window.requestAnimationFrame(() => {
+        this.statusFrame = 0;
+        const status = new Map();
+        for (const window of this.browserWindows()) {
+          for (const tab of window.gBrowser.tabs) {
+            const uuid = this.brandOfTab(tab);
+            if (uuid && !tab.closing) {
+              const flags = status.get(uuid) ?? { audio: false, capture: false };
+              flags.audio ||= tab.hasAttribute("soundplaying");
+              flags.capture ||= tab.hasAttribute("sharing") || tab.hasAttribute("sharingstate");
+              status.set(uuid, flags);
+            }
+          }
+        }
+        this.tabStatus = status;
+        this.rail.updateStatus();
+        this.updatePillStatus();
+      });
+    }
+  }
+
+  notifyTabStatusChanged() {
+    for (const window of this.browserWindows()) {
+      controllers.get(window)?.queueStatus();
+    }
+  }
+
+  badges(brand, routeOnly = false) {
+    const status = this.backend.getBrandStatus?.(brand.uuid) ?? {};
+    const tabs = this.tabStatus?.get(brand.uuid);
+    const types = [];
+    if (!routeOnly) {
+      if (status.audio || tabs?.audio) {
+        types.push("audio");
+      }
+      if (status.capture || tabs?.capture) {
+        types.push("capture");
+      }
+      if (status.upload) {
+        types.push("upload");
+      }
+    }
+    if (brand.route?.type && brand.route.type !== "direct") {
+      const reported = status.vpn;
+      types.push(["connected", "blocked", "disconnected"].includes(reported) ? reported : "pending");
+    }
+    return types.map(type => {
+      const [symbol, id] = BADGES[type];
+      const badge = this.element("span", `brandbrowser-badge is-${type}`);
+      badge.setAttribute("role", "img");
+      this.label(badge, id);
+      badge.textContent = symbol;
+      return badge;
+    });
+  }
+
+  webURL(value) {
+    try {
+      const url = new this.window.URL(value);
+      return /^(https?):$/.test(url.protocol) && !url.username && !url.password ? url.href : null;
+    } catch {
+      return null;
+    }
+  }
+
+  async openExternalLink(url) {
+    const safeURL = this.webURL(url);
+    if (!safeURL) {
+      return false;
+    }
+    const uuid = await this.dialogs.chooseExternalLink(safeURL);
+    if (!uuid) {
+      return false;
+    }
+    return this.newTab(uuid, safeURL) || this.pendingSelection?.uuid === uuid;
+  }
+
+  async openInNewWindow(uuid) {
+    if (!this.isAvailable(uuid)) {
+      return;
+    }
+    const args = Cc["@mozilla.org/supports-string;1"].createInstance(Ci.nsISupportsString);
+    args.data = "about:blank";
+    const window = this.window.OpenBrowserWindow({ args });
+    if (window.closed) {
+      return;
+    }
+    initialBrands.set(window, uuid);
+    const started = await new Promise(resolve => {
+      const observer = (subject, topic) => {
+        if (subject !== window) {
+          return;
+        }
+        Services.obs.removeObserver(observer, "browser-delayed-startup-finished");
+        Services.obs.removeObserver(observer, "domwindowclosed");
+        resolve(topic === "browser-delayed-startup-finished");
+      };
+      Services.obs.addObserver(observer, "browser-delayed-startup-finished");
+      Services.obs.addObserver(observer, "domwindowclosed");
+    });
+    if (!started || window.closed) {
+      initialBrands.delete(window);
+      return;
+    }
+    const browser = window.gBrowser;
+    const initialTab = browser.tabs[0];
+    const controller = await BrandWindowController.attach(window, this.backend, {
+      contentBase: this.contentBase,
+      localeResource: this.localeResource,
+    });
+    if (!window.closed && controller?.belongsTo(browser.selectedTab, uuid) &&
+        initialTab?.isConnected && !initialTab.closing &&
+        Number(initialTab.getAttribute("usercontextid")) === 0 &&
+        initialTab.linkedBrowser?.currentURI?.spec === "about:blank") {
+      browser.removeTab(initialTab, { animate: false, skipSessionStore: true });
+    }
+  }
+
+  async pickFile(titleId, { folder = false, extension } = {}) {
+    const title = await this.document.l10n.formatValue("brandbrowser-" + titleId);
+    const picker = Cc["@mozilla.org/filepicker;1"].createInstance(Ci.nsIFilePicker);
+    picker.init(this.window.browsingContext, title,
+      folder ? Ci.nsIFilePicker.modeGetFolder : Ci.nsIFilePicker.modeOpen);
+    if (extension) {
+      picker.appendFilter(extension, "*" + extension);
+    }
+    return new Promise(resolve => {
+      picker.open(result => resolve(result === Ci.nsIFilePicker.returnOK ? picker.file : null));
+    });
+  }
+
+  revealDirectory(path) {
+    const directory = Cc["@mozilla.org/file/local;1"].createInstance(Ci.nsIFile);
+    directory.initWithPath(path);
+    if (!directory.isDirectory()) {
+      throw new Error("Brand download directory is unavailable");
+    }
+    directory.launch();
+  }
+
+  destroy() {
+    if (this.destroyed) {
+      return;
+    }
+    this.destroyed = true;
+    this.abort.abort();
+    this.unsubscribe?.();
+    this.titleObserver?.disconnect();
+    this.window.cancelAnimationFrame(this.curtainFrame ?? 0);
+    this.window.cancelAnimationFrame(this.statusFrame ?? 0);
+    this.dialogs?.destroy();
+    this.rail?.destroy();
+    this.drawer?.destroy();
+    this.contentBox?.classList.remove("brandbrowser-content-box");
+    for (const node of this.createdNodes) {
+      node.remove();
+    }
+    for (const tab of this.browser.tabs) {
+      tab.removeAttribute(HIDDEN);
+    }
+    const root = this.document.documentElement;
+    root.removeAttribute("brandbrowser-active");
+    root.style.removeProperty("--brandbrowser-accent");
+    if (this.document.title === this.renderedTitle) {
+      this.document.title = this.baseTitle;
+    }
+    controllers.delete(this.window);
+    this.notifyTabStatusChanged();
+  }
+}

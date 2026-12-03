@@ -1,0 +1,611 @@
+/* This Source Code Form is subject to the terms of the Mozilla Public
+ * License, v. 2.0. If a copy of the MPL was not distributed with this
+ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+
+:root {
+  --brandbrowser-accent: #7569e8;
+  --brandbrowser-border: color-mix(in srgb, CanvasText 16%, Canvas);
+  --brandbrowser-muted: color-mix(in srgb, CanvasText 70%, Canvas);
+  --brandbrowser-surface: color-mix(in srgb, CanvasText 6%, Canvas);
+  --brandbrowser-highlight: color-mix(in srgb, var(--brandbrowser-accent) 19%, Canvas);
+  --brandbrowser-rail-bg: light-dark(#e9e9ef, #202129);
+  --brandbrowser-error: light-dark(#a42a3f, #ffabb6);
+}
+
+.tabbrowser-tab[brand-hidden='true'] {
+  display: none !important;
+}
+
+#tabbrowser-tabs :is(tab-group, tab-split-view-wrapper):has(.tabbrowser-tab[brand-hidden='true']):not(:has(.tabbrowser-tab:not([brand-hidden='true']))) {
+  display: none !important;
+}
+
+#brandbrowser-rail {
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  flex: 0 0 56px;
+  inline-size: 56px;
+  min-inline-size: 56px;
+  min-block-size: 0;
+  background: var(--brandbrowser-rail-bg);
+  color: CanvasText;
+  border-inline-end: 1px solid var(--brandbrowser-border);
+  font: menu;
+}
+
+.brandbrowser-rail-list {
+  flex: 1;
+  min-block-size: 0;
+  overflow: hidden auto;
+  scrollbar-width: none;
+  padding-block: 7px;
+}
+
+.brandbrowser-rail-actions {
+  display: grid;
+  justify-items: center;
+  gap: 4px;
+  padding-block: 6px;
+  border-block-start: 1px solid var(--brandbrowser-border);
+}
+
+.brandbrowser-rail-brand,
+.brandbrowser-rail-action {
+  display: grid;
+  place-items: center;
+  position: relative;
+  appearance: none;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+}
+
+.brandbrowser-rail-brand {
+  inline-size: 100%;
+  block-size: 48px;
+}
+
+.brandbrowser-rail-action {
+  inline-size: 34px;
+  block-size: 32px;
+  border-radius: 9px;
+  font: inherit;
+  font-size: 20px;
+}
+
+.brandbrowser-rail-action:disabled {
+  opacity: .45;
+  cursor: default;
+}
+
+.brandbrowser-rail-brand:hover,
+.brandbrowser-rail-action:not(:disabled):hover {
+  background: color-mix(in srgb, CanvasText 9%, transparent);
+}
+
+.brandbrowser-rail-brand[aria-current="true"] {
+  background: color-mix(in srgb, var(--brandbrowser-accent) 20%, transparent);
+}
+
+.brandbrowser-rail-brand[aria-current="true"]::before {
+  content: "";
+  position: absolute;
+  inset-block: 7px;
+  inset-inline-start: 0;
+  inline-size: 3px;
+  border-radius: 0 4px 4px 0;
+  background: var(--brandbrowser-accent);
+}
+
+.brandbrowser-rail-brand[data-drop]::after {
+  content: "";
+  position: absolute;
+  inset-inline: 5px;
+  block-size: 2px;
+  border-radius: 2px;
+  background: AccentColor;
+}
+
+.brandbrowser-rail-brand[data-drop="before"]::after {
+  inset-block-start: 0;
+}
+
+.brandbrowser-rail-brand[data-drop="after"]::after {
+  inset-block-end: 0;
+}
+
+.brandbrowser-avatar {
+  position: relative;
+  display: inline-grid;
+  flex: none;
+  place-items: center;
+  isolation: isolate;
+  inline-size: 34px;
+  block-size: 34px;
+  overflow: hidden;
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--brandbrowser-avatar-accent) 26%, Canvas);
+  color: CanvasText;
+  font-size: 13px;
+  font-weight: 750;
+  line-height: 1;
+}
+
+.brandbrowser-rail-brand > * {
+  pointer-events: none;
+}
+
+.brandbrowser-avatar > img {
+  position: absolute;
+  inset: 0;
+  inline-size: 100%;
+  block-size: 100%;
+  object-fit: cover;
+  background: Canvas;
+  pointer-events: none;
+}
+
+.brandbrowser-rail-status {
+  position: absolute;
+  inset-inline-end: 2px;
+  inset-block-end: 1px;
+  display: flex;
+  pointer-events: none;
+}
+
+.brandbrowser-badge {
+  display: inline-grid;
+  place-items: center;
+  box-sizing: border-box;
+  inline-size: 13px;
+  block-size: 13px;
+  border: 1px solid var(--brandbrowser-rail-bg);
+  border-radius: 50%;
+  background: #505467;
+  color: #fff;
+  font: 700 9px/1 sans-serif;
+}
+
+.brandbrowser-badge.is-capture,
+.brandbrowser-badge.is-blocked {
+  background: #b92844;
+}
+
+.brandbrowser-badge.is-upload {
+  background: #1559aa;
+}
+
+.brandbrowser-badge.is-connected {
+  background: #08794c;
+}
+
+.brandbrowser-rail-section-title,
+.brandbrowser-rail-group > summary {
+  display: block;
+  overflow: hidden;
+  margin: 4px 3px 1px;
+  padding: 3px 1px;
+  color: var(--brandbrowser-muted);
+  text-align: center;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 10px;
+  line-height: 14px;
+}
+
+.brandbrowser-rail-pinned {
+  border-block-end: 1px solid var(--brandbrowser-border);
+  padding-block-end: 3px;
+}
+
+.brandbrowser-rail-group > summary {
+  cursor: pointer;
+  border-block-start: 1px solid var(--brandbrowser-border);
+}
+
+.brandbrowser-rail-group > summary::before {
+  content: "▸ ";
+}
+
+.brandbrowser-rail-group[open] > summary::before {
+  content: "▾ ";
+}
+
+#brandbrowser-active-pill {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-inline-size: min(26vw, 23em);
+  margin: 3px 5px;
+  padding: 3px 7px;
+  border: 1px solid var(--brandbrowser-border);
+  border-radius: 10px;
+  background: var(--brandbrowser-highlight);
+  color: CanvasText;
+  font: menu;
+  font-weight: 650;
+  cursor: pointer;
+}
+
+#brandbrowser-active-pill > .brandbrowser-avatar {
+  inline-size: 20px;
+  block-size: 20px;
+  border-radius: 6px;
+  font-size: 10px;
+}
+
+.brandbrowser-pill-name,
+.brandbrowser-pill-handle {
+  min-inline-size: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.brandbrowser-pill-handle {
+  color: var(--brandbrowser-muted);
+  font-size: .88em;
+  font-weight: 450;
+}
+
+.brandbrowser-pill-status:empty {
+  display: none;
+}
+
+:root[brandbrowser-active] #TabsToolbar {
+  box-shadow: inset 0 -2px var(--brandbrowser-accent);
+}
+
+.brandbrowser-content-box {
+  position: relative;
+  isolation: isolate;
+}
+
+#brandbrowser-curtain {
+  position: absolute;
+  z-index: 3;
+  inset: 0;
+  background: var(--brandbrowser-highlight);
+}
+
+#brandbrowser-curtain[hidden],
+#brandbrowser-active-pill[hidden],
+.brandbrowser-dialog [hidden],
+.brandbrowser-drawer [hidden] {
+  display: none !important;
+}
+
+#brandbrowser-rail :focus-visible,
+#brandbrowser-active-pill:focus-visible,
+.brandbrowser-dialog :focus-visible,
+.brandbrowser-drawer :focus-visible {
+  outline: 2px solid AccentColor;
+  outline-offset: -2px;
+}
+
+.brandbrowser-dialog,
+.brandbrowser-drawer {
+  box-sizing: border-box;
+  background: Canvas;
+  color: CanvasText;
+  font: menu;
+  line-height: 1.45;
+}
+
+.brandbrowser-dialog {
+  inline-size: min(560px, 90vw);
+  max-block-size: 90vh;
+  overflow: auto;
+  padding: 20px;
+  border: 1px solid var(--brandbrowser-border);
+  border-block-start: 3px solid var(--brandbrowser-accent);
+  border-radius: 14px;
+  box-shadow: 0 18px 60px rgb(0 0 0 / 35%);
+}
+
+.brandbrowser-dialog::backdrop {
+  background: rgb(0 0 0 / 45%);
+}
+
+.brandbrowser-dialog h1,
+.brandbrowser-drawer h2 {
+  margin: 0 0 12px;
+  font-size: 1.35em;
+  font-weight: 700;
+}
+
+.brandbrowser-editor {
+  inline-size: min(640px, 90vw);
+}
+
+.brandbrowser-dialog-body {
+  display: grid;
+  gap: 12px;
+  min-inline-size: 0;
+  margin: 0;
+  padding: 0;
+  border: none;
+}
+
+.brandbrowser-fieldset {
+  display: grid;
+  gap: 9px;
+  min-inline-size: 0;
+  margin: 0;
+  padding: 9px 12px 12px;
+  border: 1px solid var(--brandbrowser-border);
+  border-radius: 9px;
+}
+
+.brandbrowser-fieldset > legend {
+  padding-inline: 5px;
+  font-weight: 650;
+}
+
+.brandbrowser-field {
+  display: grid;
+  gap: 4px;
+  min-inline-size: 0;
+}
+
+.brandbrowser-checkbox {
+  display: flex;
+  flex-direction: row-reverse;
+  justify-content: flex-end;
+  align-items: center;
+  gap: 8px;
+}
+
+.brandbrowser-dialog input:not([type="checkbox"]),
+.brandbrowser-dialog select,
+.brandbrowser-drawer input {
+  box-sizing: border-box;
+  min-inline-size: 0;
+  max-inline-size: 100%;
+  padding: 6px 8px;
+  border: 1px solid var(--brandbrowser-border);
+  border-radius: 6px;
+  background: Field;
+  color: FieldText;
+  font: inherit;
+}
+
+.brandbrowser-dialog > input[type="search"] {
+  inline-size: 100%;
+  margin-block-end: 8px;
+}
+
+.brandbrowser-dialog button,
+.brandbrowser-drawer button {
+  padding: 5px 9px;
+  border: 1px solid var(--brandbrowser-border);
+  border-radius: 7px;
+  background: var(--brandbrowser-surface);
+  color: CanvasText;
+  font: inherit;
+  cursor: pointer;
+}
+
+.brandbrowser-dialog button:not(:disabled):hover,
+.brandbrowser-drawer button:not(:disabled):hover {
+  border-color: var(--brandbrowser-muted);
+}
+
+.brandbrowser-dialog button:disabled,
+.brandbrowser-drawer button:disabled {
+  opacity: .55;
+  cursor: default;
+}
+
+.brandbrowser-dialog button.brandbrowser-primary,
+.brandbrowser-drawer-nav button[aria-pressed="true"] {
+  background: var(--brandbrowser-highlight);
+  border-color: var(--brandbrowser-accent);
+  font-weight: 650;
+}
+
+.brandbrowser-dialog button.brandbrowser-danger {
+  background: #ab2940;
+  border-color: #ab2940;
+  color: white;
+  font-weight: 650;
+}
+
+.brandbrowser-dialog-actions,
+.brandbrowser-inline-actions,
+.brandbrowser-swatches {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 7px;
+}
+
+.brandbrowser-dialog-actions {
+  justify-content: flex-end;
+  margin-block-start: 14px;
+}
+
+.brandbrowser-path-field,
+.brandbrowser-option-labels {
+  display: grid;
+  min-inline-size: 0;
+  gap: 4px;
+}
+
+.brandbrowser-photo-row,
+.brandbrowser-config-field,
+.brandbrowser-delete-identity {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.brandbrowser-avatar-preview > .brandbrowser-avatar {
+  inline-size: 46px;
+  block-size: 46px;
+}
+
+.brandbrowser-social-row,
+.brandbrowser-proxy-fields {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  align-items: center;
+  gap: 8px;
+}
+
+.brandbrowser-dialog button.brandbrowser-swatch {
+  inline-size: 24px;
+  block-size: 24px;
+  padding: 0;
+  border-radius: 50%;
+  background: var(--brandbrowser-swatch);
+}
+
+.brandbrowser-brand-results {
+  display: grid;
+  gap: 3px;
+  max-block-size: min(48vh, 420px);
+  overflow: auto;
+}
+
+.brandbrowser-dialog button.brandbrowser-brand-option {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-inline-size: 0;
+  text-align: start;
+  background: Canvas;
+  border-color: transparent;
+}
+
+.brandbrowser-dialog button.brandbrowser-brand-option:hover,
+.brandbrowser-dialog button.brandbrowser-brand-option[aria-selected="true"] {
+  background: var(--brandbrowser-highlight);
+  border-color: var(--brandbrowser-accent);
+}
+
+.brandbrowser-option-labels,
+.brandbrowser-external-address,
+.brandbrowser-config-field,
+.brandbrowser-delete-identity {
+  overflow-wrap: anywhere;
+}
+
+.brandbrowser-error {
+  color: var(--brandbrowser-error);
+}
+
+.brandbrowser-empty,
+.brandbrowser-option-labels small,
+.brandbrowser-library-row time {
+  color: var(--brandbrowser-muted);
+}
+
+.brandbrowser-drawer {
+  position: absolute;
+  z-index: 2;
+  inset-block: 0;
+  inset-inline-end: 0;
+  inline-size: min(400px, 100%);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 14px;
+  border-inline-start: 1px solid var(--brandbrowser-border);
+  box-shadow: 0 0 22px rgb(0 0 0 / 24%);
+  opacity: 0;
+  visibility: hidden;
+  transform: translateX(16px);
+  transition: transform 140ms ease, opacity 140ms ease, visibility 140ms;
+}
+
+.brandbrowser-drawer:dir(rtl) {
+  transform: translateX(-16px);
+}
+
+.brandbrowser-drawer.is-open {
+  opacity: 1;
+  visibility: visible;
+  transform: none;
+}
+
+.brandbrowser-drawer-header,
+.brandbrowser-drawer-nav,
+.brandbrowser-drawer-actions {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+}
+
+.brandbrowser-drawer-header {
+  justify-content: space-between;
+}
+
+.brandbrowser-drawer-header h2 {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.brandbrowser-drawer-close {
+  flex: none;
+}
+
+.brandbrowser-drawer-nav {
+  flex-wrap: wrap;
+}
+
+.brandbrowser-drawer-actions input {
+  flex: 1;
+}
+
+.brandbrowser-drawer-results {
+  overflow: auto;
+  min-block-size: 0;
+  flex: 1;
+}
+
+.brandbrowser-drawer-results h3 {
+  margin: 4px 0 8px;
+  font-size: 1em;
+}
+
+.brandbrowser-library-list {
+  display: grid;
+  gap: 3px;
+  margin: 0 0 14px;
+  padding: 0;
+  list-style: none;
+}
+
+.brandbrowser-drawer .brandbrowser-library-row {
+  box-sizing: border-box;
+  display: grid;
+  gap: 2px;
+  inline-size: 100%;
+  padding: 7px;
+  border-color: transparent;
+  background: var(--brandbrowser-surface);
+  text-align: start;
+  overflow-wrap: anywhere;
+}
+
+.brandbrowser-library-row time {
+  font-size: .88em;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .brandbrowser-drawer {
+    transition: none;
+  }
+}
+
+@media (forced-colors: active) {
+  .brandbrowser-rail-brand[aria-current="true"],
+  .brandbrowser-dialog button.brandbrowser-brand-option[aria-selected="true"] {
+    outline: 2px solid Highlight;
+    outline-offset: -2px;
+  }
+}
