@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128" role="img">
+  <title>Brand Browser</title>
+  <rect x="6" y="6" width="116" height="116" rx="26" fill="#18183d"/>
+  <rect x="25" y="49" width="60" height="50" rx="10" fill="#5143df"/>
+  <rect x="34" y="39" width="60" height="50" rx="10" fill="#8a79ff"/>
+  <rect x="43" y="29" width="60" height="50" rx="10" fill="#6de7ff"/>
+  <rect x="55" y="42" width="36" height="6" rx="3" fill="#18183d"/>
+  <rect x="55" y="54" width="9" height="12" rx="3" fill="#18183d"/>
+  <rect x="69" y="54" width="22" height="12" rx="3" fill="#239dc0"/>
+</svg>

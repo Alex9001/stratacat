@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Brand Browser
+Exec=brand-browser %u
+Icon=brand-browser
+Terminal=false
+StartupWMClass=brand-browser
+Categories=Network;WebBrowser;
+MimeType=text/html;application/xhtml+xml;x-scheme-handler/http;x-scheme-handler/https;
