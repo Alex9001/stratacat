@@ -1,0 +1,35 @@
+{
+  "policies": {
+    "DisableTelemetry": true,
+    "DisableFirefoxStudies": true,
+    "DisableAccounts": true,
+    "AutofillAddressEnabled": false,
+    "AutofillCreditCardEnabled": false,
+    "FirefoxHome": {
+      "Pocket": false,
+      "SponsoredPocket": false,
+      "Stories": false,
+      "SponsoredStories": false,
+      "SponsoredTopSites": false,
+      "Locked": true
+    },
+    "FirefoxSuggest": {
+      "SponsoredSuggestions": false
+    },
+    "UserMessaging": {
+      "FeatureRecommendations": false,
+      "SkipOnboarding": true,
+      "Locked": true
+    },
+    "Preferences": {
+      "browser.contentblocking.category": {
+        "Value": "standard",
+        "Status": "default"
+      },
+      "browser.firefox-view.feature-tour": {
+        "Value": "{\"screen\":\"\",\"complete\":true}",
+        "Status": "locked"
+      }
+    }
+  }
+}
