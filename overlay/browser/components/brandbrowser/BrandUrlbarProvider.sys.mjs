@@ -1,40 +1,13 @@
 import { PrivateBrowsingUtils } from "resource://gre/modules/PrivateBrowsingUtils.sys.mjs";
+import {
+  UrlbarProvider,
+  UrlbarUtils,
+} from "moz-src:///browser/components/urlbar/UrlbarUtils.sys.mjs";
+import { ProvidersManager } from "moz-src:///browser/components/urlbar/UrlbarProvidersManager.sys.mjs";
+import { UrlbarResult } from "chrome://browser/content/urlbar/UrlbarResult.mjs";
 import { BrandCatalog } from "resource:///modules/brandbrowser/BrandCatalog.sys.mjs";
 import { BrandActivityStore } from "resource:///modules/brandbrowser/BrandActivityStore.sys.mjs";
 import { BrandRouter } from "resource:///modules/brandbrowser/BrandRouter.sys.mjs";
-
-// Some ESR packages expose these through browser resource aliases. The source
-// build uses moz-src for the manager and chrome for the result constructor.
-function importUrlbar(alias, packaged, fallback) {
-  try {
-    return ChromeUtils.importESModule(alias);
-  } catch (error) {
-    if (
-      error.result !== Cr.NS_ERROR_FILE_NOT_FOUND &&
-      error.result !== Cr.NS_ERROR_NOT_AVAILABLE &&
-      !String(error).includes("load")
-    ) {
-      throw error;
-    }
-    return fallback ? importUrlbar(packaged, fallback) : ChromeUtils.importESModule(packaged);
-  }
-}
-const { UrlbarProvider, UrlbarUtils } = importUrlbar(
-  "resource:///modules/UrlbarUtils.sys.mjs",
-  "moz-src:///browser/components/urlbar/UrlbarUtils.sys.mjs",
-);
-const managers = importUrlbar(
-  "resource:///modules/UrlbarProvidersManager.sys.mjs",
-  "moz-src:///browser/components/urlbar/UrlbarProvidersManager.sys.mjs",
-);
-const { UrlbarResult } = importUrlbar(
-  "resource:///modules/UrlbarResult.sys.mjs",
-  "moz-src:///browser/components/urlbar/UrlbarResult.sys.mjs",
-  "chrome://browser/content/urlbar/UrlbarResult.mjs",
-);
-
-const urlbarConstants = UrlbarUtils.RESULT_TYPE ? UrlbarUtils :
-  ChromeUtils.importESModule("chrome://browser/content/urlbar/UrlbarShared.mjs").UrlbarShared;
 
 function owner(context, controller) {
   const win = controller?.browserWindow ?? controller?.input?.window;
@@ -50,16 +23,14 @@ export const BrandUrlbarProvider = new (class extends UrlbarProvider {
     return "BrandBrowser";
   }
   get type() {
-    return urlbarConstants.PROVIDER_TYPE.PROFILE;
+    return UrlbarUtils.PROVIDER_TYPE.PROFILE;
   }
   getPriority() {
     return 0;
   }
 
   register() {
-    this.manager =
-      managers.UrlbarProvidersManager ??
-      managers.ProvidersManager.getInstanceForSap("urlbar");
+    this.manager = ProvidersManager.getInstanceForSap("urlbar");
     this.manager.registerProvider(this);
   }
   unregister() {
@@ -90,8 +61,8 @@ export const BrandUrlbarProvider = new (class extends UrlbarProvider {
     const query = context.searchString.trim().toLowerCase();
     const limit = context.maxResults || 10;
     const seen = new Set();
-    const types = urlbarConstants.RESULT_TYPE;
-    const sources = urlbarConstants.RESULT_SOURCE;
+    const types = UrlbarUtils.RESULT_TYPE;
+    const sources = UrlbarUtils.RESULT_SOURCE;
     const emit = (type, source, url, title) => {
       if (
         !current() ||
