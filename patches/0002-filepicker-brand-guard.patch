@@ -1,0 +1,155 @@
+--- a/dom/ipc/FilePickerParent.cpp
++++ b/dom/ipc/FilePickerParent.cpp
+@@ -12,10 +12,13 @@
+ #include "mozilla/dom/FileBlobImpl.h"
+ #include "mozilla/dom/FileSystemSecurity.h"
+ #include "mozilla/dom/IPCBlobUtils.h"
++#include "mozilla/Services.h"
+ #include "nsBaseFilePicker.h"
+ #include "nsComponentManagerUtils.h"
+ #include "nsIFile.h"
++#include "nsIObserverService.h"
+ #include "nsISimpleEnumerator.h"
++#include "nsIWritablePropertyBag2.h"
+ #include "nsNetCID.h"
+ 
+ using namespace mozilla::dom;
+@@ -188,7 +191,8 @@
+ void FilePickerParent::Done(nsIFilePicker::ResultCode aResult) {
+   mResult = aResult;
+ 
+-  if (mResult != nsIFilePicker::returnOK) {
++  if (mResult != nsIFilePicker::returnOK &&
++      mResult != nsIFilePicker::returnReplace) {
+     (void)Send__delete__(this, void_t(), mResult);
+     return;
+   }
+@@ -216,7 +220,53 @@
+     }
+   }
+ 
+-  if (files.IsEmpty()) {
++  nsCOMPtr<nsIObserverService> observerService =
++      mozilla::services::GetObserverService();
++  if (observerService) {
++    nsCOMPtr<nsIWritablePropertyBag2> props =
++        do_CreateInstance("@mozilla.org/hash-property-bag;1");
++    if (props) {
++      uint32_t userContextId =
++          mBrowsingContext->OriginAttributesRef().mUserContextId;
++      nsString paths;
++      for (const auto& file : files) {
++        nsAutoString path;
++        if (NS_SUCCEEDED(file->GetPath(path)) && !path.IsEmpty()) {
++          if (!paths.IsEmpty()) {
++            paths.Append(u'\n');
++          }
++          paths.Append(path);
++        }
++      }
++
++      props->SetPropertyAsUint32(u"userContextId"_ns, userContextId);
++      props->SetPropertyAsInt32(u"mode"_ns, static_cast<int32_t>(mMode));
++      props->SetPropertyAsAString(u"paths"_ns, paths);
++      props->SetPropertyAsBool(u"cancelled"_ns, false);
++      props->SetPropertyAsInterface(u"filePicker"_ns, mFilePicker.get());
++      nsAutoString data;
++      data.AppendInt(static_cast<int32_t>(userContextId));
++      data.Append(u':');
++      if (mMode == nsIFilePicker::modeOpen ||
++          mMode == nsIFilePicker::modeOpenMultiple ||
++          mMode == nsIFilePicker::modeGetFolder) {
++        data.AppendLiteral("upload");
++      } else {
++        data.AppendLiteral("download");
++      }
++      observerService->NotifyObservers(
++          props, "brandbrowser-validate-filepicker", data.get());
++
++      bool cancelled = false;
++      props->GetPropertyAsBool(u"cancelled"_ns, &cancelled);
++      if (cancelled) {
++        (void)Send__delete__(this, void_t(), nsIFilePicker::returnCancel);
++        return;
++      }
++    }
++  }
++
++  if (files.IsEmpty() || mResult == nsIFilePicker::returnReplace) {
+     (void)Send__delete__(this, void_t(), mResult);
+     return;
+   }
+@@ -316,6 +366,25 @@
+   MOZ_ASSERT(!mCallback);
+   mCallback = new FilePickerShownCallback(this);
+ 
++  if (nsCOMPtr<nsIObserverService> observerService =
++          mozilla::services::GetObserverService()) {
++    uint32_t userContextId =
++        mBrowsingContext->OriginAttributesRef().mUserContextId;
++    nsAutoString data;
++    data.AppendInt(static_cast<int32_t>(userContextId));
++    data.Append(u':');
++    if (mMode == nsIFilePicker::modeOpen ||
++        mMode == nsIFilePicker::modeOpenMultiple ||
++        mMode == nsIFilePicker::modeGetFolder) {
++      data.AppendLiteral("upload");
++    } else {
++      data.AppendLiteral("download");
++    }
++    observerService->NotifyObservers(mFilePicker.get(),
++                                     "brandbrowser-prepare-filepicker",
++                                     data.get());
++  }
++
+   mFilePicker->Open(mCallback);
+   return IPC_OK();
+ }
+--- a/dom/html/HTMLInputElement.cpp
++++ b/dom/html/HTMLInputElement.cpp
+@@ -19,6 +19,7 @@
+ #include "mozilla/MappedDeclarationsBuilder.h"
+ #include "mozilla/Maybe.h"
+ #include "mozilla/MouseEvents.h"
++#include "mozilla/OriginAttributes.h"
+ #include "mozilla/PresShell.h"
+ #include "mozilla/PresState.h"
+ #include "mozilla/RestyleManager.h"
+@@ -1116,6 +1117,13 @@
+   // service doesn't persistently store this directory for this domain if the
+   // user is using private browsing:
+   nsCOMPtr<nsILoadContext> loadContext = aDoc->GetLoadContext();
++  if (loadContext) {
++    mozilla::OriginAttributes originAttributes;
++    loadContext->GetOriginAttributes(originAttributes);
++    if (originAttributes.mUserContextId > 0) {
++      return NS_OK;
++    }
++  }
+   return contentPrefService->Set(spec, CPS_PREF_NAME, prefValue, loadContext,
+                                  nullptr);
+ }
+--- a/widget/gtk/nsFilePicker.cpp
++++ b/widget/gtk/nsFilePicker.cpp
+@@ -22,6 +22,7 @@
+ #include "mozilla/Components.h"
+ #include "mozilla/Preferences.h"
+ #include "mozilla/dom/Promise.h"
++#include "mozilla/dom/BrowsingContext.h"
+ #include "mozilla/dom/Document.h"
+ 
+ #include "nsArrayEnumerator.h"
+@@ -802,9 +803,12 @@
+ 
+ already_AddRefed<nsIFile> nsFilePicker::GetDefaultPath() {
+   nsCOMPtr<nsIFile> defaultPath;
++  bool useGlobalFallback =
++      !mBrowsingContext ||
++      mBrowsingContext->OriginAttributesRef().mUserContextId == 0;
+   if (mDisplayDirectory) {
+     mDisplayDirectory->Clone(getter_AddRefs(defaultPath));
+-  } else if (sPrevDisplayDirectory) {
++  } else if (useGlobalFallback && sPrevDisplayDirectory) {
+     sPrevDisplayDirectory->Clone(getter_AddRefs(defaultPath));
+   }
+ 

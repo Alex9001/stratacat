@@ -1,0 +1,46 @@
+--- a/browser/components/moz.build
++++ b/browser/components/moz.build
+@@ -32,6 +32,7 @@
+     "asrouter",
+     "attribution",
+     "backup",
++    "brandbrowser",
+     "contentanalysis",
+     "contentsharing",
+     "contextualidentity",
+--- a/browser/components/BrowserGlue.sys.mjs
++++ b/browser/components/BrowserGlue.sys.mjs
+@@ -16,6 +16,8 @@
+   ASRouterNewTabHook: "resource:///modules/asrouter/ASRouterNewTabHook.sys.mjs",
+   AddonManager: "resource://gre/modules/AddonManager.sys.mjs",
+   BackupService: "resource:///modules/backup/BackupService.sys.mjs",
++  BrandBrowserGlue:
++    "resource:///modules/brandbrowser/BrandBrowserGlue.sys.mjs",
+   BrowserSearchTelemetry:
+     "moz-src:///browser/components/search/BrowserSearchTelemetry.sys.mjs",
+   BrowserUtils: "resource://gre/modules/BrowserUtils.sys.mjs",
+@@ -385,6 +387,24 @@
+   // runs on startup, before the first command line handler is invoked
+   // (i.e. before the first window is opened)
+   _beforeUIStartup: function BG__beforeUIStartup() {
++    try {
++      lazy.BrandBrowserGlue?.init?.();
++      if (typeof lazy.BrandBrowserGlue?.onWindowDelayedStartup == "function") {
++        this._brandBrowserWindowObserver = {
++          QueryInterface: ChromeUtils.generateQI(["nsIObserver"]),
++          observe: subject => {
++            try {
++              lazy.BrandBrowserGlue.onWindowDelayedStartup(subject);
++            } catch (ex) {}
++          },
++        };
++        Services.obs.addObserver(
++          this._brandBrowserWindowObserver,
++          "browser-delayed-startup-finished"
++        );
++      }
++    } catch (ex) {}
++
+     lazy.SessionStartup.init();
+ 
+     // check if we're in safe mode

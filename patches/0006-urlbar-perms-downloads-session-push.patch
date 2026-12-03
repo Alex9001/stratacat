@@ -1,0 +1,520 @@
+--- a/browser/components/urlbar/UrlbarProvidersManager.sys.mjs
++++ b/browser/components/urlbar/UrlbarProvidersManager.sys.mjs
+@@ -16,6 +16,7 @@
+ const lazy = {};
+ 
+ ChromeUtils.defineESModuleGetters(lazy, {
++  BrandRouter: "resource:///modules/brandbrowser/BrandRouter.sys.mjs",
+   ObjectUtils: "resource://gre/modules/ObjectUtils.sys.mjs",
+   PlacesUtils: "resource://gre/modules/PlacesUtils.sys.mjs",
+   Region: "resource://gre/modules/Region.sys.mjs",
+@@ -229,6 +230,21 @@
+ const DEFAULT_MUXER = "UnifiedComplete";
+ const DEFAULT_CHUNK_RESULTS_DELAY_MS = 16;
+ 
++function brandUserContextIdForController(controller) {
++  try {
++    let win =
++      controller?.browserWindow ?? controller?.input?.window ?? controller?.window;
++    let value =
++      lazy.BrandRouter?.activeWindowUserContextId?.(win);
++    if (value && typeof value == "object") {
++      value = value.userContextId;
++    }
++    value = Number(value);
++    return Number.isInteger(value) && value > 0 ? value : 0;
++  } catch (ex) {}
++  return 0;
++}
++
+ /**
+  * Class used to create a manager. There always exists one manager instance
+  * per input type. It is responsible to keep a list of provider instances,
+@@ -426,6 +442,16 @@
+   async startQuery(queryContext, controller = null) {
+     lazy.logger.info(`Query start "${queryContext.searchString}"`);
+ 
++    let brandUserContextId = brandUserContextIdForController(controller);
++    if (!queryContext.isPrivate && brandUserContextId) {
++      queryContext.brandUserContextId = brandUserContextId;
++      queryContext.userContextId =
++        lazy.UrlbarShared.getUserContextIdForOpenPagesTable?.(
++          brandUserContextId,
++          queryContext.isPrivate
++        ) ?? brandUserContextId;
++    }
++
+     // Define the muxer to use.
+     let muxerName = queryContext.muxer || DEFAULT_MUXER;
+     lazy.logger.debug(`Using muxer ${muxerName}`);
+--- a/browser/components/urlbar/UrlbarProviderOpenTabs.sys.mjs
++++ b/browser/components/urlbar/UrlbarProviderOpenTabs.sys.mjs
+@@ -107,7 +107,7 @@
+    * @param {boolean} [isInPrivateWindow] Whether it's for a private browsing window
+    * @returns {Map} { url => Set([userContextId, groupId]) }
+    */
+-  static getOpenTabUrls(isInPrivateWindow = false) {
++  static getOpenTabUrls(isInPrivateWindow = false, brandUserContextId = 0) {
+     let uniqueUrls = new Map();
+     if (isInPrivateWindow) {
+       let urlInfo = UrlbarProviderOpenTabs.getOpenTabUrlsForUserContextId(
+@@ -119,7 +119,10 @@
+       }
+     } else {
+       gOpenTabUrls.forEach((groups, userContextId) => {
+-        if (userContextId == PRIVATE_USER_CONTEXT_ID) {
++        if (
++          userContextId == PRIVATE_USER_CONTEXT_ID ||
++          (brandUserContextId > 0 && userContextId != brandUserContextId)
++        ) {
+           return;
+         }
+ 
+@@ -332,8 +335,9 @@
+       `
+       SELECT url, userContextId, NULLIF(groupId, '') groupId
+       FROM moz_openpages_temp
++      WHERE (:brandUserContextId IS NULL OR userContextId = :brandUserContextId)
+     `,
+-      {},
++      { brandUserContextId: queryContext.brandUserContextId ?? null },
+       (row, cancel) => {
+         if (instance != this.queryInstance) {
+           cancel();
+--- a/browser/components/preferences/dialogs/permissions.js
++++ b/browser/components/preferences/dialogs/permissions.js
+@@ -62,6 +62,22 @@
+   this.capability = capability;
+ }
+ 
++
++function activeBrandUserContextId() {
++  try {
++    let router = ChromeUtils.importESModule(
++      "resource:///modules/brandbrowser/BrandRouter.sys.mjs"
++    ).BrandRouter;
++    let value = router?.activeWindowUserContextId?.(window.opener ?? window);
++    if (value && typeof value == "object") {
++      value = value.userContextId;
++    }
++    value = Number(value);
++    return Number.isInteger(value) && value > 0 ? value : 0;
++  } catch (ex) {}
++  return 0;
++}
++
+ var gPermissionManager = {
+   _type: "",
+   _isObserving: false,
+@@ -115,6 +131,8 @@
+     this._btnAdd = document.getElementById("btnAdd");
+ 
+     this._capabilityFilter = params.capabilityFilter;
++    this._userContextId =
++      params.userContextId ?? activeBrandUserContextId();
+ 
+     let permissionsText = document.getElementById("permissionsText");
+ 
+@@ -393,7 +411,11 @@
+   },
+ 
+   _addNewPrincipalToList(list, uri) {
+-    list.push(Services.scriptSecurityManager.createContentPrincipal(uri, {}));
++    list.push(
++      Services.scriptSecurityManager.createContentPrincipal(uri, {
++        userContextId: this._userContextId || 0,
++      })
++    );
+     // If we have ended up with an unknown scheme, the following will throw.
+     list[list.length - 1].origin;
+   },
+@@ -417,7 +439,7 @@
+         }
+         let principal = Services.scriptSecurityManager.createContentPrincipal(
+           uri,
+-          {}
++          { userContextId: this._userContextId || 0 }
+         );
+         if (principal.origin.startsWith("moz-nullprincipal:")) {
+           throw new Error("Null principal");
+--- a/toolkit/mozapps/downloads/DownloadLastDir.sys.mjs
++++ b/toolkit/mozapps/downloads/DownloadLastDir.sys.mjs
+@@ -41,6 +41,44 @@
+ let nonPrivateLoadContext = Cu.createLoadContext();
+ let privateLoadContext = Cu.createPrivateLoadContext();
+ 
++function getBrandModule(name) {
++  try {
++    return ChromeUtils.importESModule(
++      `resource:///modules/brandbrowser/${name}.sys.mjs`
++    )[name];
++  } catch (ex) {}
++  return null;
++}
++
++function brandUserContextIdForWindow(window) {
++  try {
++    let router = getBrandModule("BrandRouter");
++    let value =
++      router?.activeWindowUserContextId?.(window);
++    if (value && typeof value == "object") {
++      value = value.userContextId;
++    }
++    value = Number(value);
++    return Number.isInteger(value) && value > 0 ? value : 0;
++  } catch (ex) {}
++  return 0;
++}
++
++function fileFromBrandValue(value) {
++  if (value instanceof Ci.nsIFile) {
++    return value;
++  }
++  if (typeof value != "string" || !value) {
++    return null;
++  }
++  try {
++    let file = Cc["@mozilla.org/file/local;1"].createInstance(Ci.nsIFile);
++    file.initWithPath(value);
++    return file;
++  } catch (ex) {}
++  return null;
++}
++
+ var observer = {
+   QueryInterface: ChromeUtils.generateQI(["nsIObserver"]),
+ 
+@@ -110,6 +148,7 @@
+     // safe because we only care about the private browsing state. All the
+     // rest of the load context isn't of interest to the content pref service.
+     this.fakeContext = isPrivate ? privateLoadContext : nonPrivateLoadContext;
++    this.brandUserContextId = brandUserContextIdForWindow(aWindow);
+   }
+ 
+   isPrivate() {
+@@ -128,7 +167,26 @@
+     gDownloadLastDirFile = null;
+   }
+ 
++  #getBrandLastFile() {
++    if (!this.brandUserContextId) {
++      return null;
++    }
++    try {
++      return fileFromBrandValue(
++        getBrandModule("BrandFileGuard")?.getDownloadDirForContext?.(
++          this.brandUserContextId
++        )
++      );
++    } catch (ex) {}
++    return null;
++  }
++
+   #getLastFile() {
++    let brandedFile = this.#getBrandLastFile();
++    if (brandedFile) {
++      return brandedFile;
++    }
++
+     if (gDownloadLastDirFile && !gDownloadLastDirFile.exists()) {
+       gDownloadLastDirFile = null;
+     }
+@@ -143,6 +201,11 @@
+   }
+ 
+   async getFileAsync(aURI) {
++    let brandedFile = this.#getBrandLastFile();
++    if (brandedFile) {
++      return brandedFile;
++    }
++
+     let plainPrefFile = this.#getLastFile();
+     if (!aURI || !lazy.isContentPrefEnabled) {
+       return plainPrefFile;
+@@ -181,6 +244,16 @@
+   }
+ 
+   setFile(aURI, aFile) {
++    if (this.brandUserContextId) {
++      try {
++        let guard = getBrandModule("BrandFileGuard");
++        if (typeof guard?.setDownloadDirForContext == "function") {
++          guard.setDownloadDirForContext(this.brandUserContextId, aFile);
++          return;
++        }
++      } catch (ex) {}
++    }
++
+     if (aURI && lazy.isContentPrefEnabled) {
+       if (aFile instanceof Ci.nsIFile) {
+         lazy.cps2.set(
+--- a/toolkit/components/downloads/DownloadIntegration.sys.mjs
++++ b/toolkit/components/downloads/DownloadIntegration.sys.mjs
+@@ -17,6 +17,8 @@
+ 
+ ChromeUtils.defineESModuleGetters(lazy, {
+   AsyncShutdown: "resource://gre/modules/AsyncShutdown.sys.mjs",
++  BrandActivityStore:
++    "resource:///modules/brandbrowser/BrandActivityStore.sys.mjs",
+   DeferredTask: "resource://gre/modules/DeferredTask.sys.mjs",
+   DownloadSpamProtection:
+     "moz-src:///browser/components/downloads/DownloadSpamProtection.sys.mjs",
+@@ -737,6 +739,12 @@
+       );
+     }
+ 
++    try {
++      if (typeof lazy.BrandActivityStore?.recordDownload == "function") {
++        await lazy.BrandActivityStore.recordDownload(aDownload);
++      }
++    } catch (ex) {}
++
+     await lazy.gDownloadPlatform.downloadDone(
+       lazy.NetUtil.newURI(aDownload.source.url),
+       aReferrer,
+--- a/browser/components/sessionstore/SessionStore.sys.mjs
++++ b/browser/components/sessionstore/SessionStore.sys.mjs
+@@ -207,6 +207,89 @@
+   return Services.io.newURI("about:blank");
+ });
+ 
++function getBrandRouter() {
++  try {
++    return ChromeUtils.importESModule(
++      "resource:///modules/brandbrowser/BrandRouter.sys.mjs"
++    ).BrandRouter;
++  } catch (ex) {}
++  return null;
++}
++
++function validateBrandSessionState(state, singleWindow = false) {
++  let router = getBrandRouter();
++  if (!router || !state || typeof state != "object") {
++    return state;
++  }
++
++  try {
++    // Give the router a session root even when restoring one window directly.
++    let root = singleWindow ? { windows: [state] } : state;
++    if (typeof router.validateSessionState == "function") {
++      root = router.validateSessionState(root) || root;
++    }
++    if (typeof router.isValidUserContextId != "function") {
++      return singleWindow ? root.windows[0] ?? { tabs: [] } : root;
++    }
++
++    let isValidUserContextId = value => {
++      value = Number(value) || 0;
++      return !value || !!router.isValidUserContextId(value);
++    };
++
++    let filterCookies = data => {
++      if (Array.isArray(data.cookies)) {
++        data.cookies = data.cookies.filter(cookie =>
++          isValidUserContextId(cookie?.originAttributes?.userContextId)
++        );
++      }
++    };
++    let validClosedTab = tab => isValidUserContextId(tab.state?.userContextId);
++    let validateWindowState = windowState => {
++      filterCookies(windowState);
++      if (Array.isArray(windowState.tabs)) {
++        let tabs = windowState.tabs;
++        windowState.tabs = tabs.filter(tab =>
++          isValidUserContextId(tab.userContextId)
++        );
++        if (windowState.selected && windowState.tabs.length != tabs.length) {
++          let selected = windowState.tabs.indexOf(tabs[windowState.selected - 1]);
++          windowState.selected = selected >= 0
++            ? selected + 1
++            : Math.min(windowState.selected, windowState.tabs.length);
++        }
++      }
++      if (Array.isArray(windowState._closedTabs)) {
++        windowState._closedTabs = windowState._closedTabs.filter(validClosedTab);
++      }
++      if (Array.isArray(windowState.closedGroups)) {
++        windowState.closedGroups = windowState.closedGroups.filter(group => {
++          if (!Array.isArray(group?.tabs)) {
++            return true;
++          }
++          group.tabs = group.tabs.filter(validClosedTab);
++          return group.tabs.length > 0;
++        });
++      }
++    };
++
++    filterCookies(root);
++    root.windows?.forEach(validateWindowState);
++    if (Array.isArray(root._closedWindows)) {
++      root._closedWindows = root._closedWindows.filter(closedWindow => {
++        validateWindowState(closedWindow);
++        return (
++          closedWindow.tabs?.length ||
++          closedWindow._closedTabs?.length ||
++          closedWindow.closedGroups?.length
++        );
++      });
++    }
++    return singleWindow ? root.windows[0] ?? { tabs: [] } : root;
++  } catch (ex) {}
++  return state;
++}
++
+ XPCOMUtils.defineLazyPreferenceGetter(
+   lazy,
+   "gRestoreWindowsToVirtualDesktop",
+@@ -2177,6 +2260,7 @@
+           this._globalState.setFromState(aInitialState);
+ 
+           // Restore session cookies before loading any tabs.
++          aInitialState = validateBrandSessionState(aInitialState);
+           lazy.SessionCookies.restore(aInitialState.cookies || []);
+ 
+           let overwrite = this._isCmdLineEmpty(aWindow, aInitialState);
+@@ -2214,6 +2298,9 @@
+         this._restoreCount = this._deferredInitialState.windows
+           ? this._deferredInitialState.windows.length
+           : 0;
++        this._deferredInitialState = validateBrandSessionState(
++          this._deferredInitialState
++        );
+         this.restoreWindows(aWindow, this._deferredInitialState, {
+           firstWindow: true,
+         });
+@@ -2304,6 +2391,7 @@
+     ) {
+       let lastSessionState = LastSession.getState();
+       this._globalState.setFromState(lastSessionState);
++      lastSessionState = validateBrandSessionState(lastSessionState);
+       lazy.SessionCookies.restore(lastSessionState.cookies || []);
+       if (
+         !Services.prefs.getBoolPref(
+@@ -4023,6 +4111,7 @@
+     this._globalState.setFromState(state);
+ 
+     // Restore session cookies.
++    state = validateBrandSessionState(state);
+     lazy.SessionCookies.restore(state.cookies || []);
+ 
+     // restore to the given state
+@@ -5285,6 +5374,7 @@
+     let windowsToOpen = [];
+ 
+     // Restore session cookies.
++    lastSessionState = validateBrandSessionState(lastSessionState);
+     lazy.SessionCookies.restore(lastSessionState.cookies || []);
+ 
+     // Restore into windows or open new ones as needed.
+@@ -6000,6 +6090,8 @@
+    *        external link as well
+    */
+   restoreWindow: function ssi_restoreWindow(aWindow, winData, aOptions = {}) {
++    winData = validateBrandSessionState(winData, true);
++
+     let overwriteTabs = aOptions && aOptions.overwriteTabs;
+     let firstWindow = aOptions && aOptions.firstWindow;
+ 
+@@ -6355,6 +6447,8 @@
+       return;
+     }
+ 
++    root = validateBrandSessionState(root);
++
+     // Restore closed windows if any.
+     if (root._closedWindows) {
+       this._closedWindows = root._closedWindows;
+--- a/dom/push/PushRecord.sys.mjs
++++ b/dom/push/PushRecord.sys.mjs
+@@ -14,6 +14,23 @@
+ 
+ const prefs = Services.prefs.getBranch("dom.push.");
+ 
++function brandBrowserManagesHistory() {
++  try {
++    return (
++      !Services.prefs.getBoolPref("places.history.enabled", true) ||
++      Services.prefs.getBoolPref("brandbrowser.guard_containers", false)
++    );
++  } catch (ex) {}
++  return false;
++}
++
++function brandActivityVisitTime(visit) {
++  if (typeof visit == "number") {
++    return visit;
++  }
++  return visit?.time ?? -Infinity;
++}
++
+ /**
+  * The push subscription record, stored in IndexedDB.
+  */
+@@ -128,6 +145,25 @@
+       return Date.now();
+     }
+ 
++    let userContextId = this.principal.originAttributes.userContextId;
++    if (brandBrowserManagesHistory()) {
++      if (userContextId) {
++        try {
++          let { BrandActivityStore } = ChromeUtils.importESModule(
++            "resource:///modules/brandbrowser/BrandActivityStore.sys.mjs"
++          );
++          if (typeof BrandActivityStore?.getLastVisitForPrePath == "function") {
++            let visit = await BrandActivityStore.getLastVisitForPrePath(
++              userContextId,
++              this.uri.prePath
++            );
++            return brandActivityVisitTime(visit);
++          }
++        } catch (ex) {}
++      }
++      return -Infinity;
++    }
++
+     if (AppConstants.MOZ_GECKOVIEW_HISTORY) {
+       let result = await lazy.EventDispatcher.instance.sendRequestForResult(
+         "History:GetPrePathLastVisitedTimeMilliseconds",
+@@ -148,6 +184,21 @@
+       Ci.nsINavHistoryService.TRANSITION_REDIRECT_TEMPORARY,
+     ].join(",");
+ 
++    if (userContextId) {
++      try {
++        let { BrandActivityStore } = ChromeUtils.importESModule(
++          "resource:///modules/brandbrowser/BrandActivityStore.sys.mjs"
++        );
++        if (typeof BrandActivityStore?.getLastVisitForPrePath == "function") {
++          let visit = await BrandActivityStore.getLastVisitForPrePath(
++            userContextId,
++            this.uri.prePath
++          );
++          return visit?.time ?? -Infinity;
++        }
++      } catch (ex) {}
++    }
++
+     let db = await lazy.PlacesUtils.promiseDBConnection();
+     // We're using a custom query instead of `nsINavHistoryQueryOptions`
+     // because the latter doesn't expose a way to filter by transition type:
+@@ -179,13 +230,17 @@
+   },
+ 
+   isTabOpen() {
++    let userContextId = this.principal.originAttributes.userContextId;
+     for (let window of Services.wm.getEnumerator("navigator:browser")) {
+       if (window.closed || lazy.PrivateBrowsingUtils.isWindowPrivate(window)) {
+         continue;
+       }
+       for (let tab of window.gBrowser.tabs) {
+-        let tabURI = tab.linkedBrowser.currentURI;
+-        if (tabURI.prePath == this.uri.prePath) {
++        let tabURI = tab.linkedBrowser?.currentURI;
++        if (
++          tab.userContextId == userContextId &&
++          tabURI?.prePath == this.uri.prePath
++        ) {
+           return true;
+         }
+       }
