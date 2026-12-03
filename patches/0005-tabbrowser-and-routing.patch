@@ -1,0 +1,745 @@
+--- a/browser/components/tabbrowser/content/tabbrowser.js
++++ b/browser/components/tabbrowser/content/tabbrowser.js
+@@ -33,6 +33,48 @@
+   const DIRECTION_BACKWARD = -1;
+   const TAB_LABEL_MAX_LENGTH = 256;
+ 
++  function getBrandRouter() {
++    try {
++      return ChromeUtils.importESModule(
++        "resource:///modules/brandbrowser/BrandRouter.sys.mjs"
++      ).BrandRouter;
++    } catch (ex) {}
++    return null;
++  }
++
++  function brandUserContextIdValue(value) {
++    if (value && typeof value == "object") {
++      value = value.userContextId ?? value.data;
++    }
++    value = Number(value);
++    return Number.isInteger(value) && value > 0 ? value : 0;
++  }
++
++  function getBrandUserContextIdForWindow(win) {
++    try {
++      let router = getBrandRouter();
++      return brandUserContextIdValue(
++        router?.activeWindowUserContextId?.(win)
++      );
++    } catch (ex) {}
++    return 0;
++  }
++
++  function getTabUserContextId(tab) {
++    return (
++      parseInt(
++        tab.userContextId ?? tab.getAttribute("usercontextid") ?? 0,
++        10
++      ) || 0
++    );
++  }
++
++  function isBrandHiddenTab(tab, brandUserContextId) {
++    return (
++      brandUserContextId > 0 && getTabUserContextId(tab) != brandUserContextId
++    );
++  }
++
+   /**
+    * Updates the User Context UI indicators if the browser is in a non-default context
+    */
+@@ -575,7 +617,17 @@
+      * Same as `openTabs` but excluding hidden tabs and tabs in collapsed groups.
+      */
+     get visibleTabs() {
+-      return this.tabContainer.visibleTabs;
++      let tabs = this.tabContainer.visibleTabs;
++      let brandUserContextId = getBrandUserContextIdForWindow(window);
++      if (!brandUserContextId) {
++        return tabs;
++      }
++
++      let visibleBrandTabs = Array.prototype.filter.call(
++        tabs,
++        tab => !isBrandHiddenTab(tab, brandUserContextId)
++      );
++      return visibleBrandTabs.length == tabs.length ? tabs : visibleBrandTabs;
+     }
+ 
+     get pinnedTabCount() {
+@@ -618,6 +670,15 @@
+       // See browser.js for the meaning of window.arguments.
+       // Bug 1485961 covers making this more sane.
+       let userContextId = window.arguments && window.arguments[5];
++      if (userContextId && typeof userContextId == "object") {
++        userContextId = brandUserContextIdValue(userContextId);
++      }
++      if (userContextId == null) {
++        userContextId =
++          brandUserContextIdValue(
++            window.arguments?.[8]?.originAttributes?.userContextId
++          ) || userContextId;
++      }
+ 
+       let openWindowInfo = window.docShell.treeOwner
+         .QueryInterface(Ci.nsIInterfaceRequestor)
+@@ -3334,6 +3395,13 @@
+         UserInteraction.start("browser.tabs.opening", "initting", window);
+       }
+ 
++      if (fromExternal && userContextId == null) {
++        userContextId =
++          brandUserContextIdValue(
++            triggeringPrincipal?.originAttributes?.userContextId
++          ) || userContextId;
++      }
++
+       // If we're opening a foreground tab, set the owner by default.
+       ownerTab ??= inBackground ? null : this.selectedTab;
+ 
+@@ -4162,6 +4230,9 @@
+       if (userContextId == null && openerTab) {
+         userContextId = openerTab.getAttribute("usercontextid") || 0;
+       }
++      if (userContextId == null) {
++        userContextId = getBrandUserContextIdForWindow(window) || 0;
++      }
+ 
+       if (!noInitialLabel) {
+         if (isBlankPageURL(uriString)) {
+@@ -6270,16 +6341,22 @@
+       }
+ 
+       let excludeTabs = new Set(aExcludeTabs);
++      let brandUserContextId = getBrandUserContextIdForWindow(window);
+ 
+       // If this tab has a successor, it should be selectable, since
+       // hiding or closing a tab removes that tab as a successor.
+-      if (aTab.successor && !excludeTabs.has(aTab.successor)) {
++      if (
++        aTab.successor &&
++        !excludeTabs.has(aTab.successor) &&
++        !isBrandHiddenTab(aTab.successor, brandUserContextId)
++      ) {
+         return aTab.successor;
+       }
+ 
+       if (
+         aTab.owner?.visible &&
+         !excludeTabs.has(aTab.owner) &&
++        !isBrandHiddenTab(aTab.owner, brandUserContextId) &&
+         Services.prefs.getBoolPref("browser.tabs.selectOwnerOnClose")
+       ) {
+         return aTab.owner;
+@@ -6309,9 +6386,11 @@
+ 
+       // If no qualifying visible tab was found, see if there is a tab in
+       // a collapsed tab group that could be selected.
+-      let eligibleTabs = new Set(this.tabsInCollapsedTabGroups).difference(
+-        excludeTabs
+-      );
++      let eligibleTabs = new Set(
++        this.tabsInCollapsedTabGroups.filter(
++          collapsedTab => !isBrandHiddenTab(collapsedTab, brandUserContextId)
++        )
++      ).difference(excludeTabs);
+ 
+       tab = this.tabContainer.findNextTab(aTab, {
+         direction: 1,
+@@ -6791,6 +6870,32 @@
+       }
+     }
+ 
++    _advanceSelectedTab(direction, wrap) {
++      let unfilteredTabs = this.tabContainer.visibleTabs;
++      let tabs = this.visibleTabs;
++      if (unfilteredTabs.length == tabs.length) {
++        this.tabContainer.advanceSelectedTab(direction, wrap);
++        return;
++      }
++      if (!tabs.length) {
++        return;
++      }
++
++      let index = tabs.indexOf(this.selectedTab);
++      if (index == -1) {
++        this.selectedTab = tabs[0];
++        return;
++      }
++
++      let nextIndex = index + direction;
++      if (wrap) {
++        nextIndex = (nextIndex + tabs.length) % tabs.length;
++      } else {
++        nextIndex = Math.max(0, Math.min(tabs.length - 1, nextIndex));
++      }
++      this.selectedTab = tabs[nextIndex];
++    }
++
+     selectTabAtIndex(aIndex, aEvent) {
+       let tabs = this.visibleTabs;
+ 
+@@ -8227,13 +8332,13 @@
+ 
+         case ShortcutUtils.NEXT_TAB:
+           if (AppConstants.platform == "macosx") {
+-            this.tabContainer.advanceSelectedTab(DIRECTION_FORWARD, true);
++            this._advanceSelectedTab(DIRECTION_FORWARD, true);
+             aEvent.preventDefault();
+           }
+           break;
+         case ShortcutUtils.PREVIOUS_TAB:
+           if (AppConstants.platform == "macosx") {
+-            this.tabContainer.advanceSelectedTab(DIRECTION_BACKWARD, true);
++            this._advanceSelectedTab(DIRECTION_BACKWARD, true);
+             aEvent.preventDefault();
+           }
+           break;
+--- a/browser/modules/URILoadingHelper.sys.mjs
++++ b/browser/modules/URILoadingHelper.sys.mjs
+@@ -21,6 +21,71 @@
+   )
+ );
+ 
++function getBrandRouter() {
++  try {
++    return ChromeUtils.importESModule(
++      "resource:///modules/brandbrowser/BrandRouter.sys.mjs"
++    ).BrandRouter;
++  } catch (ex) {}
++  return null;
++}
++
++function positiveUserContextId(value) {
++  if (value && typeof value == "object") {
++    value = value.userContextId;
++  }
++  value = Number(value);
++  return Number.isInteger(value) && value > 0 ? value : undefined;
++}
++
++function userContextIdFromBrowser(browser) {
++  return positiveUserContextId(
++    browser?.browsingContext?.originAttributes?.userContextId ??
++      browser?.getAttribute?.("usercontextid")
++  );
++}
++
++function inferInitiatingUserContextId(params, window) {
++  try {
++    let router = getBrandRouter();
++    if (typeof router?.resolveUserContextId == "function") {
++      return positiveUserContextId(
++        router.resolveUserContextId({
++          userContextId: params.userContextId,
++          triggeringUserContextId:
++            params.triggeringPrincipal?.originAttributes?.userContextId,
++          opener: params.openerBrowser ?? params.openerTab,
++          openerBrowser: params.openerBrowser,
++          browsingContext:
++            params.openerBrowser?.browsingContext ??
++            params.targetBrowser?.browsingContext,
++          channel: params.channel,
++          window,
++        })
++      );
++    }
++  } catch (ex) {}
++
++  for (let candidate of [
++    userContextIdFromBrowser(params.openerBrowser),
++    positiveUserContextId(
++      params.initiatingDoc?.nodePrincipal?.originAttributes?.userContextId
++    ),
++    positiveUserContextId(
++      params.triggeringPrincipal?.originAttributes?.userContextId
++    ),
++    positiveUserContextId(
++      params.openWindowInfo?.originAttributes?.userContextId
++    ),
++    userContextIdFromBrowser(params.targetBrowser),
++  ]) {
++    if (candidate) {
++      return candidate;
++    }
++  }
++  return undefined;
++}
++
+ function saveLink(window, url, params) {
+   if ("isContentWindowPrivate" in params) {
+     window.saveURL(
+@@ -493,6 +558,14 @@
+     // methods. To avoid impacting callers, copy the params.
+     params = Object.assign({}, params);
+ 
++    if (params.userContextId === undefined) {
++      let inferredUserContextId = inferInitiatingUserContextId(params, window);
++      if (inferredUserContextId) {
++        params.userContextId = inferredUserContextId;
++      }
++    }
++    userContextId = params.userContextId;
++
+     if (!params.referrerInfo) {
+       params.referrerInfo = new lazy.ReferrerInfo(
+         Ci.nsIReferrerInfo.EMPTY,
+--- a/browser/components/BrowserContentHandler.sys.mjs
++++ b/browser/components/BrowserContentHandler.sys.mjs
+@@ -80,6 +80,249 @@
+ // Must line up with the one in nsNativeAppSupportWin.h.
+ const PRIVATE_BROWSING_ICON_INDEX = 5;
+ 
++function getBrandRouter() {
++  try {
++    return ChromeUtils.importESModule(
++      "resource:///modules/brandbrowser/BrandRouter.sys.mjs"
++    ).BrandRouter;
++  } catch (ex) {}
++  return null;
++}
++
++function positiveUserContextId(value) {
++  if (value && typeof value == "object") {
++    value = value.userContextId ?? value.data;
++  }
++  value = Number(value);
++  return Number.isInteger(value) && value > 0 ? value : 0;
++}
++
++function externalURLHasUserContext(triggeringPrincipal) {
++  return positiveUserContextId(
++    triggeringPrincipal?.originAttributes?.userContextId
++  );
++}
++
++// Several flags and positional URLs can share the same early startup window.
++let pendingStartupRoutes = 0;
++
++async function finishExternalRouting(cmdLine, routing) {
++  let startup = cmdLine?.state == Ci.nsICommandLine.STATE_INITIAL_LAUNCH;
++  if (startup) {
++    pendingStartupRoutes++;
++  }
++  try {
++    await routing;
++  } catch (ex) {
++    console.error("BrandRouter: external URL routing failed", ex);
++  } finally {
++    if (startup && --pendingStartupRoutes == 0) {
++      // replaceStartupWindow removes this windowtype when a route opens it.
++      Services.wm.getMostRecentWindow("navigator:blank")?.close();
++    }
++  }
++}
++
++function windowBrandUserContextId(window) {
++  try {
++    let router = getBrandRouter();
++    let userContextId = positiveUserContextId(
++      router?.activeWindowUserContextId?.(window)
++    );
++    if (userContextId) {
++      return userContextId;
++    }
++  } catch (ex) {}
++  return positiveUserContextId(window?.arguments?.[5]);
++}
++
++function findBrandWindow(userContextId, privateBrowsing) {
++  try {
++    let router = getBrandRouter();
++    if (typeof router?.activeWindowUserContextId != "function") {
++      return null;
++    }
++    for (let window of Services.wm.getEnumerator("navigator:browser")) {
++      if (
++        window.closed ||
++        lazy.PrivateBrowsingUtils.isWindowPrivate(window) != privateBrowsing
++      ) {
++        continue;
++      }
++      if (windowBrandUserContextId(window) == userContextId) {
++        return window;
++      }
++    }
++  } catch (ex) {}
++  return null;
++}
++
++function triggeringPrincipalForUserContext(
++  triggeringPrincipal,
++  userContextId,
++  forcePrivate = false
++) {
++  if (!userContextId) {
++    return triggeringPrincipal;
++  }
++
++  try {
++    let originAttributes = triggeringPrincipal?.originAttributes;
++    if (
++      positiveUserContextId(originAttributes?.userContextId) == userContextId
++    ) {
++      return triggeringPrincipal;
++    }
++    if (triggeringPrincipal?.isContentPrincipal) {
++      return Services.scriptSecurityManager.principalWithOA(
++        triggeringPrincipal,
++        {
++          userContextId,
++          privateBrowsingId:
++            originAttributes?.privateBrowsingId || (forcePrivate ? 1 : 0),
++          firstPartyDomain: originAttributes?.firstPartyDomain || "",
++        }
++      );
++    }
++    return Services.scriptSecurityManager.createNullPrincipal({
++      userContextId,
++      privateBrowsingId: forcePrivate ? 1 : 0,
++    });
++  } catch (ex) {}
++  return triggeringPrincipal;
++}
++
++function routeExternalURI(
++  uri,
++  triggeringPrincipal,
++  openRoutedURI,
++  cmdLine = null
++) {
++  let attributedUserContextId = externalURLHasUserContext(triggeringPrincipal);
++  if (!attributedUserContextId) {
++    try {
++      let router = getBrandRouter();
++      if (typeof router?.resolveExternalLink == "function") {
++        let routing = Promise.resolve()
++          .then(() =>
++            router.resolveExternalLink(uri.spec, { parentWindow: null })
++          )
++          .then(resolution => {
++            if (!resolution?.blocked && !resolution?.cancelled) {
++              return openRoutedURI(positiveUserContextId(resolution));
++            }
++            return undefined;
++          });
++        finishExternalRouting(cmdLine, routing);
++        return;
++      }
++    } catch (ex) {}
++  }
++
++  openRoutedURI(attributedUserContextId);
++}
++
++function openRoutedBrowserWindow(
++  cmdLine,
++  triggeringPrincipal,
++  uri,
++  postData = null,
++  forcePrivate = false
++) {
++  routeExternalURI(
++    uri,
++    triggeringPrincipal,
++    brandUserContextId => {
++      openBrowserWindow(
++        cmdLine,
++        triggeringPrincipalForUserContext(
++          triggeringPrincipal,
++          brandUserContextId,
++          forcePrivate || lazy.PrivateBrowsingUtils.permanentPrivateBrowsing
++        ),
++        uri.spec,
++        postData,
++        forcePrivate,
++        brandUserContextId
++      );
++    },
++    cmdLine
++  );
++}
++
++function finishExternalURLList(cmdLine, entries, resolutions) {
++  let groupedURLs = new Map();
++  for (let i = 0; i < entries.length; i++) {
++    let resolution = resolutions[i];
++    if (resolution?.blocked || resolution?.cancelled) {
++      continue;
++    }
++    let userContextId = positiveUserContextId(resolution);
++    if (!groupedURLs.has(userContextId)) {
++      groupedURLs.set(userContextId, []);
++    }
++    groupedURLs.get(userContextId).push(entries[i].uri.spec);
++  }
++
++  for (let [userContextId, urlList] of groupedURLs) {
++    openBrowserWindow(
++      cmdLine,
++      lazy.gSystemPrincipal,
++      urlList,
++      null,
++      false,
++      userContextId
++    );
++  }
++}
++
++function openExternalURLList(cmdLine, uris, principalList) {
++  let entries = [];
++  for (let i = 0; i < uris.length; i++) {
++    if (shouldLoadURI(uris[i])) {
++      entries.push({ uri: uris[i], principal: principalList[i] });
++    }
++  }
++  if (!entries.length) {
++    return;
++  }
++
++  let router = getBrandRouter();
++  if (typeof router?.resolveExternalLink != "function") {
++    finishExternalURLList(
++      cmdLine,
++      entries,
++      entries.map(({ principal }) => ({
++        userContextId: externalURLHasUserContext(principal),
++      }))
++    );
++    return;
++  }
++
++  let routing = Promise.all(
++    entries.map(({ uri, principal }) => {
++      let attributedUserContextId = externalURLHasUserContext(principal);
++      if (attributedUserContextId) {
++        return { userContextId: attributedUserContextId };
++      }
++      return Promise.resolve()
++        .then(() => router.resolveExternalLink(uri.spec, { parentWindow: null }))
++        .then(resolution => ({
++          blocked: resolution?.blocked,
++          cancelled: resolution?.cancelled,
++          userContextId: positiveUserContextId(resolution),
++        }))
++        .catch(ex => {
++          console.error("BrandRouter: external URL routing failed", ex);
++          return { blocked: true, userContextId: 0 };
++        });
++    })
++  ).then(resolutions => {
++    finishExternalURLList(cmdLine, entries, resolutions);
++  });
++  finishExternalRouting(cmdLine, routing);
++}
++
+ function shouldLoadURI(aURI) {
+   if (aURI && !aURI.schemeIs("chrome")) {
+     return true;
+@@ -294,7 +537,8 @@
+   triggeringPrincipal,
+   urlOrUrlList,
+   postData = null,
+-  forcePrivate = false
++  forcePrivate = false,
++  userContextId = undefined
+ ) {
+   const isStartup =
+     cmdLine && cmdLine.state == Ci.nsICommandLine.STATE_INITIAL_LAUNCH;
+@@ -331,6 +575,19 @@
+       uriArray.appendElement(sstring);
+     });
+     args = [uriArray];
++    if (userContextId) {
++      args = [
++        uriArray,
++        null,
++        null,
++        null,
++        undefined,
++        userContextId,
++        null,
++        null,
++        triggeringPrincipal,
++      ];
++    }
+   } else {
+     let extraOptions = Cc["@mozilla.org/hash-property-bag;1"].createInstance(
+       Ci.nsIWritablePropertyBag2
+@@ -347,7 +604,7 @@
+       postData,
+       undefined, // allowThirdPartyFixup; this would be `false` but that
+       // needs a conversion. Hopefully bug 1485961 will fix.
+-      undefined, // user context id
++      userContextId, // user context id
+       null, // origin principal
+       null, // origin storage principal
+       triggeringPrincipal,
+@@ -381,7 +638,7 @@
+     }
+   } else {
+     // Otherwise, pass an nsIArray.
+-    if (args.length > 1) {
++    if (args.length > 1 && typeof args[0] == "string") {
+       let string = Cc["@mozilla.org/supports-string;1"].createInstance(
+         Ci.nsISupportsString
+       );
+@@ -389,7 +646,14 @@
+       args[0] = string;
+     }
+     let array = Cc["@mozilla.org/array;1"].createInstance(Ci.nsIMutableArray);
+-    args.forEach(a => {
++    args.forEach((a, index) => {
++      if (index == 5 && typeof a == "number") {
++        let userContextIdSupports = Cc[
++          "@mozilla.org/supports-PRUint32;1"
++        ].createInstance(Ci.nsISupportsPRUint32);
++        userContextIdSupports.data = a;
++        a = userContextIdSupports;
++      }
+       array.appendElement(a);
+     });
+     args = array;
+@@ -518,7 +782,7 @@
+         if (!shouldLoadURI(uri)) {
+           continue;
+         }
+-        openBrowserWindow(cmdLine, principal, uri.spec);
++        openRoutedBrowserWindow(cmdLine, principal, uri);
+         cmdLine.preventDefault = true;
+       }
+     } catch (e) {
+@@ -685,7 +949,7 @@
+     if (fileParam) {
+       var file = cmdLine.resolveFile(fileParam);
+       var fileURI = Services.io.newFileURI(file);
+-      openBrowserWindow(cmdLine, lazy.gSystemPrincipal, fileURI.spec);
++      openRoutedBrowserWindow(cmdLine, lazy.gSystemPrincipal, fileURI);
+       cmdLine.preventDefault = true;
+     }
+ 
+@@ -1277,42 +1541,71 @@
+     return;
+   }
+ 
+-  let openInWindow = ({ browserDOMWindow }) => {
+-    browserDOMWindow.openURI(
+-      uri,
+-      null,
+-      location,
+-      Ci.nsIBrowserDOMWindow.OPEN_EXTERNAL,
+-      triggeringPrincipal
++  let completeOpen = (brandUserContextId = 0) => {
++    // Unless using a private window is forced, open external links in private
++    // windows only if we're in perma-private mode.
++    let allowPrivate =
++      forcePrivate || lazy.PrivateBrowsingUtils.permanentPrivateBrowsing;
++    let effectiveTriggeringPrincipal = triggeringPrincipalForUserContext(
++      triggeringPrincipal,
++      brandUserContextId,
++      allowPrivate
+     );
+-  };
++    let openInWindow = ({ browserDOMWindow }) => {
++      browserDOMWindow.openURI(
++        uri,
++        null,
++        location,
++        Ci.nsIBrowserDOMWindow.OPEN_EXTERNAL,
++        effectiveTriggeringPrincipal
++      );
++    };
++    let openNewWindow = () => {
++      openBrowserWindow(
++        cmdLine,
++        effectiveTriggeringPrincipal,
++        uri.spec,
++        null,
++        forcePrivate,
++        brandUserContextId
++      );
++    };
+ 
+-  // Unless using a private window is forced, open external links in private
+-  // windows only if we're in perma-private mode.
+-  let allowPrivate =
+-    forcePrivate || lazy.PrivateBrowsingUtils.permanentPrivateBrowsing;
+-  let navWin = lazy.BrowserWindowTracker.getTopWindow({
+-    private: allowPrivate,
+-  });
++    let navWin = brandUserContextId
++      ? findBrandWindow(brandUserContextId, allowPrivate)
++      : lazy.BrowserWindowTracker.getTopWindow({
++          private: allowPrivate,
++        });
+ 
+-  if (navWin) {
+-    openInWindow(navWin);
+-    return;
+-  }
++    if (navWin) {
++      openInWindow(navWin);
++      return;
++    }
+ 
+-  let pending = lazy.BrowserWindowTracker.getPendingWindow({
+-    private: allowPrivate,
+-  });
+-  if (pending) {
+-    // Note that we cannot make this function async as some callers rely on
+-    // catching exceptions it can throw in some cases and some of those callers
+-    // cannot be made async.
+-    pending.then(openInWindow);
+-    return;
+-  }
++    let pending = lazy.BrowserWindowTracker.getPendingWindow({
++      private: allowPrivate,
++    });
++    if (pending) {
++      // Note that we cannot make this function async as some callers rely on
++      // catching exceptions it can throw in some cases and some of those callers
++      // cannot be made async.
++      return pending.then(window => {
++        if (
++          !brandUserContextId ||
++          windowBrandUserContextId(window) == brandUserContextId
++        ) {
++          openInWindow(window);
++        } else {
++          openNewWindow();
++        }
++      });
++    }
+ 
+-  // if we couldn't load it in an existing window, open a new one
+-  openBrowserWindow(cmdLine, triggeringPrincipal, uri.spec, null, forcePrivate);
++    // if we couldn't load it in an existing window, open a new one
++    openNewWindow();
++  };
++
++  routeExternalURI(uri, triggeringPrincipal, completeOpen, cmdLine);
+ }
+ 
+ /**
+@@ -1715,10 +2008,7 @@
+       }
+ 
+       // Can't open multiple URLs without using system principal.
+-      var URLlist = urilist.filter(shouldLoadURI).map(u => u.spec);
+-      if (URLlist.length) {
+-        openBrowserWindow(cmdLine, lazy.gSystemPrincipal, URLlist);
+-      }
++      openExternalURLList(cmdLine, urilist, principalList);
+     } else if (!cmdLine.preventDefault) {
+       if (
+         AppConstants.platform == "win" &&
+@@ -1735,7 +2025,7 @@
+         }
+       }
+       openBrowserWindow(cmdLine, lazy.gSystemPrincipal);
+-    } else {
++    } else if (!pendingStartupRoutes) {
+       // Need a better solution in the future to avoid opening the blank window
+       // when command line parameters say we are not going to show a browser
+       // window, but for now the blank window getting closed quickly (and

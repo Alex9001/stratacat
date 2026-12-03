@@ -1,0 +1,263 @@
+--- a/toolkit/components/contextualidentity/ContextualIdentityService.sys.mjs
++++ b/toolkit/components/contextualidentity/ContextualIdentityService.sys.mjs
+@@ -217,6 +217,10 @@
+   _dataReady: false,
+ 
+   _saver: null,
++  _writePromise: null,
++  _writeFailed: false,
++  _writeDirty: false,
++  _saveRevision: 0,
+ 
+   init(path) {
+     this._path = path;
+@@ -299,6 +303,16 @@
+   },
+ 
+   resetDefault() {
++    this._resetDefaultState();
++
++    // Let's delete all the data of any userContextId. 1 is the first valid
++    // userContextId value.
++    this.deleteContainerData();
++
++    this.saveSoon();
++  },
++
++  _resetDefaultState() {
+     this._identities = [];
+ 
+     // Compute the last used context id (excluding the reserved userContextIds
+@@ -317,12 +331,6 @@
+     this._openedIdentities = new Set();
+ 
+     this._dataReady = true;
+-
+-    // Let's delete all the data of any userContextId. 1 is the first valid
+-    // userContextId value.
+-    this.deleteContainerData();
+-
+-    this.saveSoon();
+   },
+ 
+   loadError(error) {
+@@ -336,10 +344,24 @@
+       return;
+     }
+ 
++    if (Services.prefs.getBoolPref("brandbrowser.guard_containers", false)) {
++      this._resetDefaultState();
++      if (error?.name != "NotFoundError") {
++        Services.obs.notifyObservers(
++          null,
++          "brandbrowser-containers-load-error"
++        );
++      }
++      return;
++    }
++
+     this.resetDefault();
+   },
+ 
+   saveSoon() {
++    this._writeDirty = true;
++    this._saveRevision++;
++
+     if (!this._saver) {
+       this._saverCallback = () => this._saver.finalize();
+ 
+@@ -356,21 +378,146 @@
+   },
+ 
+   save() {
+-    lazy.AsyncShutdown.profileBeforeChange.removeBlocker(this._saverCallback);
++    if (this._saverCallback) {
++      lazy.AsyncShutdown.profileBeforeChange.removeBlocker(this._saverCallback);
++    }
+ 
+     this._saver = null;
+     this._saverCallback = null;
+ 
+-    let object = {
+-      version: LAST_CONTAINERS_JSON_VERSION,
+-      lastUserContextId: this._lastUserContextId,
+-      identities: this._identities,
++    let writeState = () => {
++      let revision = this._saveRevision;
++      let object = {
++        version: LAST_CONTAINERS_JSON_VERSION,
++        lastUserContextId: this._lastUserContextId,
++        identities: this._identities,
++      };
++
++      let bytes = lazy.gTextEncoder.encode(JSON.stringify(object));
++      return IOUtils.write(this._path, bytes, {
++        tmpPath: this._path + ".tmp",
++      }).then(
++        () => {
++          this._writeFailed = false;
++          if (revision == this._saveRevision) {
++            this._writeDirty = false;
++          }
++        },
++        error => {
++          this._writeFailed = true;
++          this._writeDirty = true;
++          throw error;
++        }
++      );
+     };
+ 
+-    let bytes = lazy.gTextEncoder.encode(JSON.stringify(object));
+-    return IOUtils.write(this._path, bytes, {
+-      tmpPath: this._path + ".tmp",
+-    });
++    let previousWrite = this._writePromise || Promise.resolve();
++    let flushPromise;
++    flushPromise = previousWrite
++      .catch(() => {})
++      .then(writeState)
++      .finally(() => {
++        if (this._writePromise === flushPromise) {
++          this._writePromise = null;
++        }
++      });
++    this._writePromise = flushPromise;
++    return flushPromise;
++  },
++
++  async flushNow() {
++    if (this._saver) {
++      this._saver.disarm();
++      await this.save();
++      return;
++    }
++    if (this._writePromise) {
++      await this._writePromise;
++    }
++    if (this._writeFailed) {
++      await this.save();
++    }
++  },
++
++  ensureBrandIdentity(userContextId, name, icon, color) {
++    this.ensureDataReady();
++
++    userContextId = Number(userContextId);
++    if (
++      !Number.isInteger(userContextId) ||
++      userContextId <= 0 ||
++      userContextId >= MAX_USER_CONTEXT_ID
++    ) {
++      throw new Error(`Invalid brand userContextId '${userContextId}'`);
++    }
++    if (!name?.trim()) {
++      throw new Error(
++        "Contextual identity names cannot contain only whitespace."
++      );
++    }
++
++    let identity = this._identities.find(
++      info => info.userContextId == userContextId
++    );
++    if (identity && !identity.public) {
++      throw new Error(
++        `Unable to register a brand over private userContextId '${userContextId}'`
++      );
++    }
++
++    if (identity) {
++      let changed = false;
++      if (identity.name != name) {
++        identity.name = name;
++        changed = true;
++      }
++      if (identity.icon != icon) {
++        identity.icon = icon;
++        changed = true;
++      }
++      if (identity.color != color) {
++        identity.color = color;
++        changed = true;
++      }
++      if ("l10nId" in identity) {
++        delete identity.l10nId;
++        changed = true;
++      }
++
++      let needsDurableWrite =
++        this._writeFailed ||
++        (this._writeDirty && !this._saver && !this._writePromise);
++      if (changed || needsDurableWrite) {
++        this.saveSoon();
++      }
++      if (changed) {
++        Services.obs.notifyObservers(
++          this.getIdentityObserverOutput(identity),
++          "contextual-identity-updated"
++        );
++      }
++      return Cu.cloneInto(identity, {});
++    }
++
++    identity = {
++      userContextId,
++      public: true,
++      icon,
++      color,
++      name,
++    };
++    this._identities.push(identity);
++    this._lastUserContextId = Math.max(
++      this._lastUserContextId || 0,
++      userContextId
++    );
++    this.saveSoon();
++    Services.obs.notifyObservers(
++      this.getIdentityObserverOutput(identity),
++      "contextual-identity-created"
++    );
++
++    return Cu.cloneInto(identity, {});
+   },
+ 
+   create(name, icon, color) {
+@@ -522,7 +669,11 @@
+   parseData(bytes) {
+     let data = JSON.parse(lazy.gTextDecoder.decode(bytes));
+     if (data.version == 1) {
+-      this.resetDefault();
++      if (Services.prefs.getBoolPref("brandbrowser.guard_containers", false)) {
++        this._resetDefaultState();
++      } else {
++        this.resetDefault();
++      }
+       return;
+     }
+ 
+@@ -558,6 +709,12 @@
+       return;
+     }
+ 
++    if (!Array.isArray(data?.identities)) {
++      throw new Error(
++        "ContextualIdentityService: identities must be an array."
++      );
++    }
++
+     this._identities = data.identities;
+     this._lastUserContextId = data.lastUserContextId;
+ 
+@@ -580,7 +737,11 @@
+       // reset the service to its default state and return early.
+       let file = new lazy.FileUtils.File(this._path);
+       if (!file.exists()) {
+-        this.resetDefault();
++        if (Services.prefs.getBoolPref("brandbrowser.guard_containers", false)) {
++          this._resetDefaultState();
++        } else {
++          this.resetDefault();
++        }
+         return;
+       }
+       // This reads the file and automatically detects the UTF-8 encoding.

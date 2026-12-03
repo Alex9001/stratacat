@@ -1,0 +1,24 @@
+--- a/toolkit/components/extensions/NativeManifests.sys.mjs
++++ b/toolkit/components/extensions/NativeManifests.sys.mjs
+@@ -38,6 +38,21 @@
+           Services.dirsvc.get("XREUserNativeManifests", Ci.nsIFile).path,
+           Services.dirsvc.get("XRESysNativeManifests", Ci.nsIFile).path,
+         ];
++        if (platform == "linux") {
++          let compatDirs = [
++            PathUtils.join(
++              Services.dirsvc.get("Home", Ci.nsIFile).path,
++              ".mozilla"
++            ),
++            "/usr/lib/mozilla",
++            "/usr/lib64/mozilla",
++          ];
++          for (let dir of compatDirs) {
++            if (!dirs.includes(dir)) {
++              dirs.push(dir);
++            }
++          }
++        }
+         this._lookup = (type, name, context) =>
+           this._tryPaths(type, name, dirs, context);
+       } else {
