@@ -1,0 +1,20 @@
+# Build & upstream trees (excluded from git and agy-router snapshots)
+build/
+dist/
+out/
+obj-*/
+*.tar.xz
+*.tar.zst
+*.mar
+
+# Router & temp artifacts
+.agy-router/
+.tmp/
+*.log
+*.swp
+__pycache__/
+*.pyc
+.DS_Store
+
+# Go build outputs
+tools/vpn-bridge/bin/

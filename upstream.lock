@@ -1,0 +1,9 @@
+# Pinned upstream Mozilla Firefox ESR baseline for Brand Browser 1.0
+UPSTREAM_PRODUCT=firefox
+UPSTREAM_VERSION=153.8.0esr
+UPSTREAM_TAG=FIREFOX_153_8_0esr_RELEASE
+UPSTREAM_COMMIT=7a005ddca7c1
+UPSTREAM_TARBALL=firefox-153.8.0esr.source.tar.xz
+UPSTREAM_URL=https://releases.mozilla.org/pub/firefox/releases/153.8.0esr/source/firefox-153.8.0esr.source.tar.xz
+UPSTREAM_SHA256=824d5e0bbcae30825ee4ec3267d21018b01d33ac2fda50065de8c41153d4ec85
+UPSTREAM_EXTRACTED_DIR=firefox-153.8.0
