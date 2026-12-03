@@ -1,3 +1,4 @@
+#filter substitution
 browser.jar:
     content/browser/brandbrowser/brandbrowser.css (content/brandbrowser.css)
     content/browser/brandbrowser/brand-rail.js (content/brand-rail.js)
