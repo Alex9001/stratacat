@@ -7,6 +7,7 @@ source "$(dirname -- "${BASH_SOURCE[0]}")/common.sh"
 (( $# == 0 )) || die "Usage: scripts/package.sh"
 enter_source
 require_build
+ensure_ublock_xpi
 run_mach package
 
 mach_dist="$obj_dir/dist"
@@ -41,6 +42,7 @@ else
 fi
 install -m755 -- "$bridge" "$app_dir/brandbrowser-vpn-bridge"
 install -Dm644 -- "$repo_dir/config/policies.json" "$app_dir/distribution/policies.json"
+install -Dm644 -- "$ublock_xpi" "$app_dir/distribution/extensions/$UBLOCK_ORIGIN_XPI"
 if [[ -f "$repo_dir/packaging/brand-browser.desktop" ]]; then
     install -m644 -- "$repo_dir/packaging/brand-browser.desktop" "$app_dir/brand-browser.desktop"
 fi
