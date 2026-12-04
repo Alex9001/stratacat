@@ -18,16 +18,46 @@ desktop_exec_quote() {
 }
 
 refresh_desktop_caches() {
-    local data_home=$1
+    local data_home=$1 group
+    touch -- "$data_home/icons/hicolor" >/dev/null 2>&1 || true
     if command -v gtk-update-icon-cache >/dev/null 2>&1; then
         gtk-update-icon-cache -f -t -q "$data_home/icons/hicolor" >/dev/null 2>&1 || true
     fi
     if command -v update-desktop-database >/dev/null 2>&1; then
         update-desktop-database "$data_home/applications" >/dev/null 2>&1 || true
     fi
+    rm -f -- "${XDG_CACHE_HOME:-$HOME/.cache}/icon-cache.kcache" >/dev/null 2>&1 || true
     if command -v kbuildsycoca6 >/dev/null 2>&1; then
-        kbuildsycoca6 >/dev/null 2>&1 || true
+        kbuildsycoca6 --noincremental >/dev/null 2>&1 || true
+    elif command -v kbuildsycoca5 >/dev/null 2>&1; then
+        kbuildsycoca5 --noincremental >/dev/null 2>&1 || true
     fi
+    if command -v dbus-send >/dev/null 2>&1; then
+        for group in 0 1 2 3 4 5; do
+            dbus-send --session --type=signal /KIconLoader org.kde.KIconLoader.iconChanged "int32:$group" >/dev/null 2>&1 || true
+        done
+    fi
+}
+
+desktop_icons_need_refresh() {
+    local icons_root="${XDG_DATA_HOME:-$HOME/.local/share}/icons/hicolor"
+    local bundled_icons="$app_root/brand-browser/icons/hicolor"
+    local size source target
+    for size in 16 22 24 32 48 64 128 256; do
+        source="$bundled_icons/${size}x${size}/apps/brand-browser.png"
+        [[ -f "$source" ]] || source="$overlay_branding/default${size}.png"
+        target="$icons_root/${size}x${size}/apps/brand-browser.png"
+        if [[ -f "$source" ]] && ! cmp -s -- "$source" "$target"; then
+            return 0
+        fi
+    done
+    source="$bundled_icons/scalable/apps/brand-browser.svg"
+    [[ -f "$source" ]] || source="$overlay_branding/content/about-logo.svg"
+    target="$icons_root/scalable/apps/brand-browser.svg"
+    if [[ -f "$source" ]] && ! cmp -s -- "$source" "$target"; then
+        return 0
+    fi
+    return 1
 }
 
 install_desktop_integration() {
@@ -119,7 +149,8 @@ desktop_file=
 if [[ -n "${HOME:-}" ]]; then
     desktop_file="${XDG_DATA_HOME:-$HOME/.local/share}/applications/brand-browser.desktop"
 fi
-if (( fresh_extract )) || [[ -n "$desktop_file" && ! -f "$desktop_file" ]]; then
+if (( fresh_extract )) || [[ -n "$desktop_file" && ! -f "$desktop_file" ]] || \
+    { [[ -n "$desktop_file" ]] && desktop_icons_need_refresh; }; then
     install_desktop_integration || true
 fi
 
