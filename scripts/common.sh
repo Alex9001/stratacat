@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
+# shellcheck source-path=SCRIPTDIR
 set -euo pipefail
 
 repo_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 build_dir="$repo_dir/build"
 patch_dir="$repo_dir/patches"
+overlay_dir="$repo_dir/overlay"
 
 die() {
     printf 'Brand Browser: %s\n' "$*" >&2
@@ -20,15 +22,30 @@ verify_archive() {
 }
 
 select_source() {
-    [[ -d "$patch_dir" ]] || die "Missing patch directory: $patch_dir"
-    local LC_ALL=C patch_id
-    shopt -s nullglob
-    patches=("$patch_dir"/*.patch)
-    shopt -u nullglob
-    (( ${#patches[@]} > 0 )) || die "No Firefox patches found in $patch_dir"
-    patch_id=$(cd -- "$patch_dir" && sha256sum -- "${patches[@]##*/}" | sha256sum)
+    local series="$patch_dir/series" patch patch_id
+    [[ -f "$series" ]] || die "Missing $series"
+    patches=()
+    while IFS= read -r patch || [[ -n "$patch" ]]; do
+        patch=${patch%%#*}
+        patch=${patch#"${patch%%[![:space:]]*}"}
+        patch=${patch%"${patch##*[![:space:]]}"}
+        [[ -n "$patch" ]] || continue
+        [[ -f "$patch_dir/$patch" ]] || die "Missing patch listed in $series: $patch_dir/$patch"
+        patches+=("$patch_dir/$patch")
+    done < "$series"
+    (( ${#patches[@]} > 0 )) || die "No Firefox patches listed in $series"
+
+    patch_id=$(
+        cd -- "$repo_dir" && {
+            sha256sum -- patches/series "${patches[@]#"$repo_dir/"}" || exit 1
+            if [[ -d "$overlay_dir" ]]; then
+                find overlay -type f -print0 | LC_ALL=C sort -z | xargs -0 -r sha256sum --
+            fi
+        } | sha256sum
+    ) || die "Could not hash patch and overlay inputs"
     source_dir="$build_dir/$UPSTREAM_EXTRACTED_DIR/${UPSTREAM_SHA256:0:16}-${patch_id:0:16}"
-    obj_dir="$source_dir/obj-brand-browser"
+    source_dir=$(realpath -m -- "${BRANDBROWSER_SRC_DIR:-$source_dir}")
+    obj_dir=$(realpath -m -- "${BRANDBROWSER_OBJ_DIR:-$source_dir/obj-brand-browser}")
 }
 
 enter_source() {
@@ -46,6 +63,11 @@ require_build() {
 
 run_mach() {
     local python
+    local -x PATH="$HOME/.cargo/bin:$PATH"
+    if ! command -v ld.lld >/dev/null && [[ -x /opt/rocm/lib/llvm/bin/ld.lld ]]; then
+        PATH="/opt/rocm/lib/llvm/bin:$PATH"
+    fi
+
     if command -v python3.12 >/dev/null; then
         python=$(command -v python3.12)
     elif command -v uv >/dev/null; then
@@ -54,6 +76,9 @@ run_mach() {
     else
         die "Install Python 3.12 or install it with uv python install 3.12."
     fi
-    MOZCONFIG="$repo_dir/scripts/mozconfig" GIT_CEILING_DIRECTORIES="$(dirname -- "$source_dir")" \
+    BRANDBROWSER_REPO_DIR="$repo_dir" BRANDBROWSER_OBJ_DIR="$obj_dir" \
+        MACH_BUILD_PYTHON_NATIVE_PACKAGE_SOURCE=none \
+        MOZCONFIG="${MOZCONFIG:-$repo_dir/scripts/mozconfig}" \
+        GIT_CEILING_DIRECTORIES="$(dirname -- "$source_dir")" \
         "$python" ./mach "$@" 9>&-
 }

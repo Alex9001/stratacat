@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
+# shellcheck source-path=SCRIPTDIR
 set -euo pipefail
+# shellcheck source=common.sh
 source "$(dirname -- "${BASH_SOURCE[0]}")/common.sh"
 
 case "$#:${1:-}" in
@@ -13,23 +15,39 @@ if ! "$check" && [[ -f "$source_dir/mach" ]]; then
     printf '%s\n' "$source_dir"
     exit 0
 fi
-[[ -f "$archive" ]] || die "Missing $archive. Run scripts/fetch-upstream.sh first."
-verify_archive "$archive" || die "SHA-256 mismatch for $archive"
+if [[ -n ${BRANDBROWSER_UPSTREAM_DIR:-} ]]; then
+    [[ -f "$BRANDBROWSER_UPSTREAM_DIR/mach" ]] || die "Missing $BRANDBROWSER_UPSTREAM_DIR/mach"
+else
+    [[ -f "$archive" ]] || die "Missing $archive. Run scripts/fetch-upstream.sh first."
+    verify_archive "$archive" || die "SHA-256 mismatch for $archive"
+fi
 
-stage=$(mktemp -d "$build_dir/.patch.XXXXXXXX")
+stage_parent="$build_dir"
+if ! "$check"; then
+    stage_parent=$(dirname -- "$source_dir")
+fi
+mkdir -p -- "$stage_parent"
+stage=$(mktemp -d "$stage_parent/.patch.XXXXXXXX")
 trap 'rm -rf -- "$stage"' EXIT
-tar -xJf "$archive" -C "$stage" --no-same-owner
 tree="$stage/$UPSTREAM_EXTRACTED_DIR"
-[[ -f "$tree/mach" ]] || die "Missing $UPSTREAM_EXTRACTED_DIR/mach in $UPSTREAM_TARBALL"
+if [[ -n ${BRANDBROWSER_UPSTREAM_DIR:-} ]]; then
+    mkdir -- "$tree"
+    cp -a --reflink=auto -- "$BRANDBROWSER_UPSTREAM_DIR/." "$tree/"
+else
+    tar -xJf "$archive" -C "$stage" --no-same-owner
+    [[ -f "$tree/mach" ]] || die "Missing $UPSTREAM_EXTRACTED_DIR/mach in $UPSTREAM_TARBALL"
+fi
 for patch in "${patches[@]}"; do
     printf 'Applying %s\n' "${patch##*/}" >&2
     GIT_CEILING_DIRECTORIES="$stage" git -C "$tree" apply -- "$patch"
 done
+if [[ -d "$overlay_dir" ]]; then
+    cp -a -- "$overlay_dir/." "$tree/"
+fi
 
 if "$check"; then
     printf '%s\n' 'Patch series applies cleanly.'
 else
-    mkdir -p -- "$(dirname -- "$source_dir")"
     # Publish the complete tree in one rename. Another run may publish it first.
     if ! mv -nT -- "$tree" "$source_dir" && [[ ! -f "$source_dir/mach" ]]; then
         die "Could not publish $source_dir"

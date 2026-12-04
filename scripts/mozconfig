@@ -1,1 +1,4 @@
-mk_add_options MOZ_OBJDIR=@TOPSRCDIR@/obj-brand-browser
+# shellcheck shell=sh source-path=SCRIPTDIR
+# shellcheck source=../config/mozconfig.linux-x86_64
+. "$BRANDBROWSER_REPO_DIR/config/mozconfig.linux-x86_64"
+mk_add_options "MOZ_OBJDIR=${BRANDBROWSER_OBJ_DIR:-@TOPSRCDIR@/obj-brand-browser}"

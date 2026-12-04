@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
+# shellcheck source-path=SCRIPTDIR
 set -euo pipefail
+# shellcheck source=common.sh
 source "$(dirname -- "${BASH_SOURCE[0]}")/common.sh"
 
 (( $# == 0 )) || die "Usage: scripts/package.sh"
@@ -7,9 +9,16 @@ enter_source
 require_build
 run_mach package
 
-package_name="$obj_dir/dist/package_name.txt"
-[[ -f "$package_name" ]] || die "Missing $package_name"
-package_path="$obj_dir/dist/$(<"$package_name")"
+mach_dist="$obj_dir/dist"
+package_name="$mach_dist/package_name.txt"
+shopt -s nullglob
+if [[ -f "$package_name" ]]; then
+    package_path="$mach_dist/$(<"$package_name")"
+else
+    packages=("$mach_dist"/brand-browser-*.tar.*)
+    (( ${#packages[@]} == 1 )) || die "Expected one Brand Browser tarball in $mach_dist. Found ${#packages[@]}."
+    package_path="${packages[0]}"
+fi
 [[ -f "$package_path" ]] || die "Missing $package_path"
 
 dist_dir="$repo_dir/dist"
@@ -18,15 +27,31 @@ stage=$(mktemp -d "$dist_dir/.package.XXXXXXXX")
 trap 'rm -rf -- "$stage"' EXIT
 mkdir -- "$stage/unpacked"
 tar -xf "$package_path" -C "$stage/unpacked"
-shopt -s nullglob
 entries=("$stage/unpacked"/*)
 (( ${#entries[@]} == 1 )) && [[ -f "${entries[0]}/application.ini" ]] ||
     die "Expected a single browser application directory in $package_path"
 app_dir="${entries[0]}"
+bridge="$stage/brandbrowser-vpn-bridge"
+if [[ -v BRANDBROWSER_PREBUILT_VPN_BRIDGE ]]; then
+    bridge="$build_dir/bin/brandbrowser-vpn-bridge"
+    [[ -f "$bridge" ]] || die "Missing $bridge"
+else
+    command -v go >/dev/null || die "Install Go or set BRANDBROWSER_PREBUILT_VPN_BRIDGE to use the prebuilt bridge."
+    go build -C "$repo_dir/tools/vpn-bridge" -trimpath -o "$bridge" ./cmd/brandbrowser-vpn-bridge
+fi
+install -m755 -- "$bridge" "$app_dir/brandbrowser-vpn-bridge"
 install -Dm644 -- "$repo_dir/config/policies.json" "$app_dir/distribution/policies.json"
+if [[ -f "$repo_dir/packaging/brand-browser.desktop" ]]; then
+    install -m644 -- "$repo_dir/packaging/brand-browser.desktop" "$app_dir/brand-browser.desktop"
+fi
 install -m644 -- "$repo_dir/LICENSE" "$repo_dir/THIRD_PARTY_NOTICES.md" "$app_dir/"
 
 artifact="brand-browser-1.0-linux-$(uname -m).tar.xz"
 tar -cJf "$stage/$artifact" -C "$stage/unpacked" -- "${app_dir##*/}"
+(cd -- "$stage" && sha256sum -- "$artifact") > "$stage/SHA256SUMS"
+# Serialize publication of the tarball and its checksum.
+exec 8<"$dist_dir"
+flock -x 8
 mv -fT -- "$stage/$artifact" "$dist_dir/$artifact"
+mv -fT -- "$stage/SHA256SUMS" "$dist_dir/SHA256SUMS"
 printf '%s\n' "$dist_dir/$artifact"
