@@ -34,4 +34,13 @@ add_task(async function interruptedRetirementBlocksReuseAndRestore() {
   Assert.deepEqual(state.cookies, [
     { originAttributes: { userContextId: fresh.userContextId } },
   ]);
+
+  const blankState = {
+    windows: [{ tabs: [brand], selected: 1 }],
+  };
+  router.validateSessionState(blankState);
+  const replacement = blankState.windows[0].tabs[0];
+  Assert.deepEqual(replacement.entries, []);
+  Assert.equal("index" in replacement, false);
+  Assert.equal(replacement.index, undefined);
 });

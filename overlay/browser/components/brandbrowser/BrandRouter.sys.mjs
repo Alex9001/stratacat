@@ -86,14 +86,7 @@ function replaceArrayContents(target, values) {
 
 function blankRestorationTab() {
   return {
-    entries: [
-      {
-        url: "about:blank",
-        title: "",
-        hasUserInteraction: false,
-      },
-    ],
-    index: 1,
+    entries: [],
     lastAccessed: Date.now(),
     hidden: false,
     attributes: {},

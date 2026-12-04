@@ -187,6 +187,10 @@
         "Value": false,
         "Status": "locked"
       },
+      "extensions.htmlaboutaddons.local_model_management": {
+        "Value": false,
+        "Status": "locked"
+      },
       "browser.discovery.enabled": {
         "Value": false,
         "Status": "locked"

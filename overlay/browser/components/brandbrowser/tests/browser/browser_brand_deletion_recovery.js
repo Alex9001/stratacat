@@ -152,6 +152,7 @@ add_task(async function glueLocksIsolationAndUrlbarPrefs() {
     ["extensions.pocket.enabled", false],
     ["extensions.getAddons.showPane", false],
     ["extensions.htmlaboutaddons.recommendations.enabled", false],
+    ["extensions.htmlaboutaddons.local_model_management", false],
     ["browser.shopping.experience2023.enabled", false],
     ["browser.vpn_promo.enabled", false],
     ["sidebar.main.tools", ""],

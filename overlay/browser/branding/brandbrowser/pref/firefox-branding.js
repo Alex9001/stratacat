@@ -182,6 +182,7 @@ pref("browser.discovery.containers.enabled", false);
 pref("browser.discovery.sites", "");
 pref("extensions.getAddons.showPane", false);
 pref("extensions.htmlaboutaddons.recommendations.enabled", false);
+pref("extensions.htmlaboutaddons.local_model_management", false);
 
 // Keep the address bar free of unsolicited suggestions.
 pref("browser.urlbar.suggest.quicksuggest.nonsponsored", false);
