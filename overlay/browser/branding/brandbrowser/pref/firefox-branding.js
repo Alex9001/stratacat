@@ -245,6 +245,10 @@ pref("browser.search.suggest.enabled", false);
 pref("browser.search.update", false);
 
 // Firefox Home is a blank, non-sponsored surface without stories, tiles, widgets, or remote messages.
+pref("browser.startup.page", 1);
+pref("browser.startup.homepage", "chrome://browser/content/blanktab.html");
+pref("browser.startup.homepage.abouthome_cache.enabled", false);
+pref("browser.newtabpage.enabled", false);
 pref("browser.newtabpage.activity-stream.showSearch", false);
 pref("browser.newtabpage.activity-stream.feeds.topsites", false);
 pref("browser.newtabpage.activity-stream.feeds.section.topstories", false);
