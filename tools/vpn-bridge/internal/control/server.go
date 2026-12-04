@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 )
 
@@ -123,13 +124,14 @@ func (s *Server) Close(ctx context.Context) error {
 	s.unixPath = ""
 	s.closed = true
 	s.mu.Unlock()
-	// Shutdown does not own a listener until Serve registers it.
-	if listener != nil {
-		_ = listener.Close()
-	}
 	err := s.http.Shutdown(ctx)
 	if err != nil {
 		_ = s.http.Close()
+	}
+	// Shutdown closes registered listeners. Close it directly in case Serve
+	// was still starting when Shutdown ran.
+	if listener != nil {
+		_ = listener.Close()
 	}
 	if unixPath != "" {
 		if current, statErr := os.Lstat(unixPath); statErr == nil && os.SameFile(current, unixFile) {
@@ -168,6 +170,9 @@ func listenUnix0600(finalPath string) (net.Listener, string, os.FileInfo, error)
 	if err != nil {
 		return nil, "", nil, errors.New("failed resolving UNIX socket path")
 	}
+	if err := removeStaleUnixSocket(finalPath); err != nil {
+		return nil, "", nil, fmt.Errorf("failed preparing UNIX socket path: %w", err)
+	}
 	dir := filepath.Dir(finalPath)
 	tmpDir, err := os.MkdirTemp(dir, ".s-")
 	if err != nil {
@@ -194,6 +199,51 @@ func listenUnix0600(finalPath string) (net.Listener, string, os.FileInfo, error)
 		return nil, "", nil, fmt.Errorf("failed installing UNIX socket: %w", err)
 	}
 	return listener, finalPath, socket, nil
+}
+
+func removeStaleUnixSocket(path string) error {
+	return removeStaleUnixSocketWithDial(path, net.DialTimeout)
+}
+
+func removeStaleUnixSocketWithDial(path string, dial func(network, address string, timeout time.Duration) (net.Conn, error)) error {
+	socket, err := os.Lstat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if socket.Mode()&os.ModeSocket == 0 {
+		return errors.New("UNIX socket path is occupied by a non-socket")
+	}
+
+	conn, err := dial("unix", path, 200*time.Millisecond)
+	if err == nil {
+		conn.Close()
+		return errors.New("UNIX socket already has an active listener")
+	}
+	if errors.Is(err, syscall.ENOENT) {
+		return nil
+	}
+	if !errors.Is(err, syscall.ECONNREFUSED) {
+		return fmt.Errorf("failed probing existing UNIX socket: %w", err)
+	}
+
+	// The path may have changed while the dial was in progress.
+	current, err := os.Lstat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if current.Mode()&os.ModeSocket == 0 || !os.SameFile(current, socket) {
+		return errors.New("UNIX socket path changed during startup")
+	}
+	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return &os.PathError{Op: "unlink", Path: path, Err: err}
+	}
+	return nil
 }
 
 func (s *Server) authorized(w http.ResponseWriter, r *http.Request) bool {
@@ -230,20 +280,28 @@ func (s *Server) handleTunnels(w http.ResponseWriter, r *http.Request) {
 	case http.MethodGet:
 		writeJSON(w, http.StatusOK, map[string]any{"tunnels": s.controller.ListTunnels(r.Context())})
 	case http.MethodPost:
-		var req StartTunnelRequest
-		if err := decodeJSON(w, r, &req); err != nil {
-			writeError(w, http.StatusBadRequest, "invalid JSON request")
-			return
-		}
-		tunnel, err := s.controller.StartTunnel(r.Context(), req)
-		if err != nil {
-			writeError(w, statusForControllerError(err), safeError(err))
-			return
-		}
-		writeJSON(w, http.StatusOK, tunnel)
+		s.handleStartTunnel(w, r)
 	default:
 		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
 	}
+}
+
+func (s *Server) handleStartTunnel(w http.ResponseWriter, r *http.Request) {
+	var req StartTunnelRequest
+	if err := decodeJSON(w, r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid JSON request")
+		return
+	}
+	if reservedTunnelID(req.ID) {
+		writeError(w, http.StatusBadRequest, "tunnel ID is reserved")
+		return
+	}
+	tunnel, err := s.controller.StartTunnel(r.Context(), req)
+	if err != nil {
+		writeError(w, statusForControllerError(err), safeError(err))
+		return
+	}
+	writeJSON(w, http.StatusOK, tunnel)
 }
 
 func (s *Server) handleTunnelByID(w http.ResponseWriter, r *http.Request) {
@@ -262,21 +320,7 @@ func (s *Server) handleTunnelByID(w http.ResponseWriter, r *http.Request) {
 	if len(parts) == 1 && (r.Method == http.MethodPost || (id == "status" && r.Method == http.MethodGet && r.URL.Query().Has("id"))) {
 		switch id {
 		case "start":
-			if r.Method != http.MethodPost {
-				writeError(w, http.StatusMethodNotAllowed, "method not allowed")
-				return
-			}
-			var req StartTunnelRequest
-			if err := decodeJSON(w, r, &req); err != nil {
-				writeError(w, http.StatusBadRequest, "invalid JSON request")
-				return
-			}
-			tunnel, err := s.controller.StartTunnel(r.Context(), req)
-			if err != nil {
-				writeError(w, statusForControllerError(err), safeError(err))
-				return
-			}
-			writeJSON(w, http.StatusOK, tunnel)
+			s.handleStartTunnel(w, r)
 			return
 		case "stop", "status":
 			var action TunnelActionRequest
@@ -292,6 +336,10 @@ func (s *Server) handleTunnelByID(w http.ResponseWriter, r *http.Request) {
 					return
 				}
 			}
+			if reservedTunnelID(action.ID) {
+				writeError(w, http.StatusBadRequest, "tunnel ID is reserved")
+				return
+			}
 			var tunnel Tunnel
 			var err error
 			if id == "stop" {
@@ -306,6 +354,10 @@ func (s *Server) handleTunnelByID(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusOK, tunnel)
 			return
 		}
+	}
+	if reservedTunnelID(id) {
+		writeError(w, http.StatusBadRequest, "tunnel ID is reserved")
+		return
 	}
 	if r.Method == http.MethodGet && (len(parts) == 1 || (len(parts) == 2 && parts[1] == "status")) {
 		tunnel, err := s.controller.TunnelStatus(r.Context(), id)

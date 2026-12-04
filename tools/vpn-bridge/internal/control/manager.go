@@ -395,7 +395,7 @@ func validateStartRequest(req StartTunnelRequest) error {
 }
 
 func validTunnelID(id string) bool {
-	if id == "" || len(id) > 64 {
+	if id == "" || len(id) > 64 || reservedTunnelID(id) {
 		return false
 	}
 	for i, r := range id {
@@ -405,4 +405,13 @@ func validTunnelID(id string) bool {
 		}
 	}
 	return true
+}
+
+func reservedTunnelID(id string) bool {
+	switch strings.ToLower(id) {
+	case "start", "stop", "status", "restart", "validate", "health":
+		return true
+	default:
+		return false
+	}
 }
