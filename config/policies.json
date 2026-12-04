@@ -1,24 +1,104 @@
 {
   "policies": {
+    "AIControls": {
+      "Default": {
+        "Value": "blocked",
+        "Locked": true
+      },
+      "SidebarChatbot": {
+        "Value": "blocked",
+        "Locked": true
+      },
+      "SmartTabGroups": {
+        "Value": "blocked",
+        "Locked": true
+      },
+      "LinkPreviewKeyPoints": {
+        "Value": "blocked",
+        "Locked": true
+      },
+      "SmartWindow": {
+        "Value": "blocked",
+        "Locked": true
+      },
+      "PDFAltText": {
+        "Value": "blocked",
+        "Locked": true
+      },
+      "Translations": {
+        "Value": "blocked",
+        "Locked": true
+      }
+    },
+    "VisualSearchEnabled": false,
+    "SearchEngines": {
+      "Remove": [
+        "Perplexity",
+        "Wikipedia (en)",
+        "Bing",
+        "eBay",
+        "Amazon.com",
+        "Reddit",
+        "MDN",
+        "YouTube",
+        "Qwant",
+        "Startpage",
+        "Ecosia",
+        "1&1 Suche",
+        "GMX Search",
+        "GMX Suche",
+        "GMX Shopping",
+        "GMX - Búsqueda web",
+        "GMX - Recherche web",
+        "mail.com search",
+        "WEB.DE Suche"
+      ]
+    },
     "DisableTelemetry": true,
     "DisableFirefoxStudies": true,
+    "DisablePocket": true,
     "DisableAccounts": true,
+    "DisableFirefoxAccounts": true,
+    "DisableFeedbackCommands": true,
+    "DisableDefaultBrowserAgent": true,
+    "DontCheckDefaultBrowser": true,
+    "NoDefaultBookmarks": true,
+    "SkipTermsOfUse": true,
+    "IPProtectionAvailable": false,
+    "BrowserDataBackup": false,
     "AutofillAddressEnabled": false,
     "AutofillCreditCardEnabled": false,
     "FirefoxHome": {
-      "Pocket": false,
-      "SponsoredPocket": false,
-      "Stories": false,
-      "SponsoredStories": false,
+      "Search": false,
+      "Weather": false,
+      "TopSites": false,
       "SponsoredTopSites": false,
+      "Highlights": false,
+      "Pocket": false,
+      "Stories": false,
+      "SponsoredPocket": false,
+      "SponsoredStories": false,
+      "Snippets": false,
+      "Widgets": {
+        "Enabled": false
+      },
       "Locked": true
     },
     "FirefoxSuggest": {
-      "SponsoredSuggestions": false
+      "WebSuggestions": false,
+      "SponsoredSuggestions": false,
+      "ImproveSuggest": false,
+      "OnlineEnabled": false,
+      "Locked": true
     },
     "UserMessaging": {
+      "WhatsNew": false,
+      "ExtensionRecommendations": false,
       "FeatureRecommendations": false,
+      "UrlbarInterventions": false,
       "SkipOnboarding": true,
+      "MoreFromMozilla": false,
+      "FirefoxLabs": false,
       "Locked": true
     },
     "Preferences": {
@@ -26,8 +106,196 @@
         "Value": "standard",
         "Status": "default"
       },
+      "browser.preferences.experimental.hidden": {
+        "Value": true,
+        "Status": "locked"
+      },
+      "browser.preferences.aiControls": {
+        "Value": false,
+        "Status": "locked"
+      },
+      "browser.preferences.moreFromMozilla": {
+        "Value": false,
+        "Status": "locked"
+      },
+      "browser.ml.enable": {
+        "Value": false,
+        "Status": "locked"
+      },
+      "browser.ml.chat.enabled": {
+        "Value": false,
+        "Status": "locked"
+      },
+      "browser.ml.chat.sidebar": {
+        "Value": false,
+        "Status": "locked"
+      },
+      "browser.ml.chat.page": {
+        "Value": false,
+        "Status": "locked"
+      },
+      "browser.ml.chat.menu": {
+        "Value": false,
+        "Status": "locked"
+      },
+      "browser.ml.chat.shortcuts": {
+        "Value": false,
+        "Status": "locked"
+      },
+      "browser.ml.chat.shortcuts.custom": {
+        "Value": false,
+        "Status": "locked"
+      },
+      "browser.ml.linkPreview.enabled": {
+        "Value": false,
+        "Status": "locked"
+      },
+      "browser.ml.linkPreview.optin": {
+        "Value": false,
+        "Status": "locked"
+      },
+      "browser.ml.pageAssist.enabled": {
+        "Value": false,
+        "Status": "locked"
+      },
+      "browser.smartwindow.enabled": {
+        "Value": false,
+        "Status": "locked"
+      },
+      "browser.tabs.groups.smart.enabled": {
+        "Value": false,
+        "Status": "locked"
+      },
+      "browser.tabs.groups.smart.userEnabled": {
+        "Value": false,
+        "Status": "locked"
+      },
+      "extensions.ml.enabled": {
+        "Value": false,
+        "Status": "locked"
+      },
+      "extensions.pocket.enabled": {
+        "Value": false,
+        "Status": "locked"
+      },
+      "extensions.getAddons.showPane": {
+        "Value": false,
+        "Status": "locked"
+      },
+      "extensions.htmlaboutaddons.recommendations.enabled": {
+        "Value": false,
+        "Status": "locked"
+      },
+      "browser.discovery.enabled": {
+        "Value": false,
+        "Status": "locked"
+      },
+      "browser.shopping.experience2023.enabled": {
+        "Value": false,
+        "Status": "locked"
+      },
+      "browser.vpn_promo.enabled": {
+        "Value": false,
+        "Status": "locked"
+      },
+      "browser.promo.focus.enabled": {
+        "Value": false,
+        "Status": "locked"
+      },
+      "browser.messaging-system.whatsNewPanel.enabled": {
+        "Value": false,
+        "Status": "locked"
+      },
+      "browser.urlbar.suggest.engines": {
+        "Value": false,
+        "Status": "locked"
+      },
+      "browser.urlbar.quicksuggest.enabled": {
+        "Value": false,
+        "Status": "locked"
+      },
+      "browser.urlbar.quicksuggest.online.enabled": {
+        "Value": false,
+        "Status": "locked"
+      },
+      "browser.urlbar.trending.featureGate": {
+        "Value": false,
+        "Status": "locked"
+      },
+      "browser.urlbar.weather.featureGate": {
+        "Value": false,
+        "Status": "locked"
+      },
+      "browser.urlbar.addons.featureGate": {
+        "Value": false,
+        "Status": "locked"
+      },
+      "browser.urlbar.mdn.featureGate": {
+        "Value": false,
+        "Status": "locked"
+      },
+      "browser.urlbar.pocket.featureGate": {
+        "Value": false,
+        "Status": "locked"
+      },
+      "browser.urlbar.yelp.featureGate": {
+        "Value": false,
+        "Status": "locked"
+      },
+      "browser.urlbar.amp.featureGate": {
+        "Value": false,
+        "Status": "locked"
+      },
+      "browser.urlbar.merino.endpointURL": {
+        "Value": "",
+        "Status": "locked"
+      },
+      "sidebar.main.tools": {
+        "Value": "",
+        "Status": "locked"
+      },
+      "sidebar.notification.badge.aichat": {
+        "Value": false,
+        "Status": "locked"
+      },
+      "browser.newtabpage.activity-stream.telemetry": {
+        "Value": false,
+        "Status": "locked"
+      },
+      "browser.newtabpage.activity-stream.feeds.telemetry": {
+        "Value": false,
+        "Status": "locked"
+      },
+      "browser.ping-centre.telemetry": {
+        "Value": false,
+        "Status": "locked"
+      },
+      "browser.send_pings": {
+        "Value": false,
+        "Status": "locked"
+      },
+      "browser.region.update.enabled": {
+        "Value": false,
+        "Status": "locked"
+      },
+      "browser.region.network.url": {
+        "Value": "",
+        "Status": "locked"
+      },
       "browser.firefox-view.feature-tour": {
         "Value": "{\"screen\":\"\",\"complete\":true}",
+        "Status": "locked"
+      },
+      "pdfjs.enableAltText": {
+        "Value": false,
+        "Status": "locked"
+      },
+      "pdfjs.enableAltTextModelDownload": {
+        "Value": false,
+        "Status": "locked"
+      },
+      "datareporting.policy.dataSubmissionEnabled": {
+        "Value": false,
         "Status": "locked"
       }
     }
