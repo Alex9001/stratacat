@@ -1,6 +1,6 @@
 --- a/browser/components/tabbrowser/content/tabbrowser.js
 +++ b/browser/components/tabbrowser/content/tabbrowser.js
-@@ -33,6 +33,48 @@
+@@ -33,6 +33,58 @@
    const DIRECTION_BACKWARD = -1;
    const TAB_LABEL_MAX_LENGTH = 256;
  
@@ -24,9 +24,13 @@
 +  function getBrandUserContextIdForWindow(win) {
 +    try {
 +      let router = getBrandRouter();
-+      return brandUserContextIdValue(
++      let id = brandUserContextIdValue(
 +        router?.activeWindowUserContextId?.(win)
 +      );
++      if (!router?.isContextBlocked?.(id)) {
++        return id;
++      }
++      return 0;
 +    } catch (ex) {}
 +    return 0;
 +  }
@@ -40,6 +44,12 @@
 +    );
 +  }
 +
++  function isTabBrandBlocked(tab) {
++    return Boolean(
++      getBrandRouter()?.isContextBlocked?.(getTabUserContextId(tab))
++    );
++  }
++
 +  function isBrandHiddenTab(tab, brandUserContextId) {
 +    return (
 +      brandUserContextId > 0 && getTabUserContextId(tab) != brandUserContextId
@@ -49,7 +59,7 @@
    /**
     * Updates the User Context UI indicators if the browser is in a non-default context
     */
-@@ -575,7 +617,17 @@
+@@ -575,7 +627,17 @@
       * Same as `openTabs` but excluding hidden tabs and tabs in collapsed groups.
       */
      get visibleTabs() {
@@ -68,7 +78,7 @@
      }
  
      get pinnedTabCount() {
-@@ -618,6 +670,15 @@
+@@ -618,6 +680,15 @@
        // See browser.js for the meaning of window.arguments.
        // Bug 1485961 covers making this more sane.
        let userContextId = window.arguments && window.arguments[5];
@@ -84,7 +94,7 @@
  
        let openWindowInfo = window.docShell.treeOwner
          .QueryInterface(Ci.nsIInterfaceRequestor)
-@@ -3334,6 +3395,13 @@
+@@ -3334,6 +3405,13 @@
          UserInteraction.start("browser.tabs.opening", "initting", window);
        }
  
@@ -98,7 +108,7 @@
        // If we're opening a foreground tab, set the owner by default.
        ownerTab ??= inBackground ? null : this.selectedTab;
  
-@@ -4162,6 +4230,9 @@
+@@ -4162,6 +4240,9 @@
        if (userContextId == null && openerTab) {
          userContextId = openerTab.getAttribute("usercontextid") || 0;
        }
@@ -108,7 +118,69 @@
  
        if (!noInitialLabel) {
          if (isBlankPageURL(uriString)) {
-@@ -6270,16 +6341,22 @@
+@@ -5861,6 +5942,39 @@
+ 
+         newTab = true;
+       }
++      let closingTabContextIsBlocked = isTabBrandBlocked(aTab);
++      let activeBrandId = getBrandUserContextIdForWindow(window);
++      let replacementUserContextId;
++      if (activeBrandId > 0) {
++        replacementUserContextId = activeBrandId;
++      } else if (closingTabContextIsBlocked) {
++        replacementUserContextId = 0;
++      }
++      if (!closeWindow && !newTab && aTab == this.selectedTab) {
++        let blurTab = this._findTabToBlurTo(aTab);
++        if (
++          !blurTab &&
++          !closingTabContextIsBlocked &&
++          activeBrandId > 0
++        ) {
++          newTab = true;
++        } else if (!blurTab) {
++          let fallbackTab = this.tabs.find(
++            tab =>
++              tab != aTab &&
++              tab.isOpen &&
++              !tab.closing &&
++              !tab.hidden &&
++              !isBrandHiddenTab(tab, activeBrandId) &&
++              !isTabBrandBlocked(tab)
++          );
++          if (fallbackTab) {
++            this.selectedTab = fallbackTab;
++          } else {
++            newTab = true;
++          }
++        }
++      }
+       aTab._endRemoveArgs = [closeWindow, newTab];
+ 
+       // swapBrowsersAndCloseOther will take care of closing the window without animation.
+@@ -5903,11 +6017,20 @@
+       if (newTab) {
+-        this.addTrustedTab(BROWSER_NEW_TAB_URL, {
++        let replacementTab = this.addTrustedTab(BROWSER_NEW_TAB_URL, {
+           skipAnimation: true,
++          userContextId: replacementUserContextId,
+           // In the event that insertAfterCurrent is set and the current tab is
+           // inside a group that is being closed we want to avoid creating the
+           // new tab inside that group.
+           tabIndex: 0,
+         });
++        if (
++          !closeWindow &&
++          !screenShareInActiveTab &&
++          aTab == this.selectedTab &&
++          replacementTab
++        ) {
++          this.selectedTab = replacementTab;
++        }
+       } else {
+         TabBarVisibility.update();
+       }
+@@ -6270,16 +6393,24 @@
        }
  
        let excludeTabs = new Set(aExcludeTabs);
@@ -120,7 +192,8 @@
 +      if (
 +        aTab.successor &&
 +        !excludeTabs.has(aTab.successor) &&
-+        !isBrandHiddenTab(aTab.successor, brandUserContextId)
++        !isBrandHiddenTab(aTab.successor, brandUserContextId) &&
++        !isTabBrandBlocked(aTab.successor)
 +      ) {
          return aTab.successor;
        }
@@ -129,10 +202,18 @@
          aTab.owner?.visible &&
          !excludeTabs.has(aTab.owner) &&
 +        !isBrandHiddenTab(aTab.owner, brandUserContextId) &&
++        !isTabBrandBlocked(aTab.owner) &&
          Services.prefs.getBoolPref("browser.tabs.selectOwnerOnClose")
        ) {
          return aTab.owner;
-@@ -6309,9 +6386,11 @@
+@@ -6288,5 +6419,5 @@
+       // Try to find a remaining tab that comes after the given tab
+       let remainingTabs = Array.prototype.filter.call(
+         this.visibleTabs,
+-        tab => !excludeTabs.has(tab)
++        tab => !excludeTabs.has(tab) && !isTabBrandBlocked(tab)
+       );
+@@ -6309,9 +6440,13 @@
  
        // If no qualifying visible tab was found, see if there is a tab in
        // a collapsed tab group that could be selected.
@@ -141,13 +222,15 @@
 -      );
 +      let eligibleTabs = new Set(
 +        this.tabsInCollapsedTabGroups.filter(
-+          collapsedTab => !isBrandHiddenTab(collapsedTab, brandUserContextId)
++          collapsedTab =>
++            !isBrandHiddenTab(collapsedTab, brandUserContextId) &&
++            !isTabBrandBlocked(collapsedTab)
 +        )
 +      ).difference(excludeTabs);
  
        tab = this.tabContainer.findNextTab(aTab, {
          direction: 1,
-@@ -6791,6 +6870,32 @@
+@@ -6791,6 +6926,32 @@
        }
      }
  
@@ -180,7 +263,7 @@
      selectTabAtIndex(aIndex, aEvent) {
        let tabs = this.visibleTabs;
  
-@@ -8227,13 +8332,13 @@
+@@ -8227,13 +8388,13 @@
  
          case ShortcutUtils.NEXT_TAB:
            if (AppConstants.platform == "macosx") {
