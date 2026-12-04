@@ -19,7 +19,9 @@ desktop_exec_quote() {
 
 refresh_desktop_caches() {
     local data_home=$1 group
-    touch -- "$data_home/icons/hicolor" >/dev/null 2>&1 || true
+    if [[ -d "$data_home/icons/hicolor" ]]; then
+        touch -- "$data_home/icons/hicolor" >/dev/null 2>&1 || true
+    fi
     if command -v gtk-update-icon-cache >/dev/null 2>&1; then
         gtk-update-icon-cache -f -t -q "$data_home/icons/hicolor" >/dev/null 2>&1 || true
     fi
@@ -34,12 +36,13 @@ refresh_desktop_caches() {
     fi
     if command -v dbus-send >/dev/null 2>&1; then
         for group in 0 1 2 3 4 5; do
-            dbus-send --session --type=signal /KIconLoader org.kde.KIconLoader.iconChanged "int32:$group" >/dev/null 2>&1 || true
+            dbus-send --session --type=signal /KIconLoader org.kde.KIconLoader.iconChanged "int32:$group" >/dev/null 2>&1 || break
         done
     fi
 }
 
 desktop_icons_need_refresh() {
+    command -v cmp >/dev/null 2>&1 || return 1
     local icons_root="${XDG_DATA_HOME:-$HOME/.local/share}/icons/hicolor"
     local bundled_icons="$app_root/brand-browser/icons/hicolor"
     local size source target
