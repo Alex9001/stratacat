@@ -142,7 +142,7 @@ export const BrandDeletionService = {
       }
 
       await BrandTunnelManager.stopTunnel(uuid, { reason: "brand-deletion" });
-      await this.closeBrandTabsAndPopups(userContextId);
+      await this.closeBrandTabsAndPopups(userContextId, uuid);
 
       const downloads = await Downloads.getList(Downloads.ALL);
       for (const download of await downloads.getAll()) {
@@ -202,7 +202,7 @@ export const BrandDeletionService = {
     }
   },
 
-  async closeBrandTabsAndPopups(userContextId) {
+  async closeBrandTabsAndPopups(userContextId, uuid) {
     if (!userContextId) {
       return 0;
     }
@@ -233,10 +233,16 @@ export const BrandDeletionService = {
       let popupLike = popupLikeWindow(window);
       let closeWindowWithLastTab = popupLike || normalWindowCount > 1;
       if (!closeWindowWithLastTab && brandTabs.length === tabs.length) {
-        // Select a neutral replacement before tabbrowser has to choose the
-        // context for its automatic last-tab replacement.
+        const survivor = BrandCatalog.getCachedBrands().find(
+          (brand) =>
+            brand.uuid !== uuid &&
+            brand.userContextId !== userContextId &&
+            !brand.archived &&
+            !BrandCatalog.isDeletionPendingCached(brand.uuid),
+        );
+        // Keep a tab in the context the brand controller will switch to.
         gBrowser.selectedTab = gBrowser.addTab("about:blank", {
-          userContextId: 0,
+          userContextId: survivor?.userContextId ?? 0,
           triggeringPrincipal: Services.scriptSecurityManager.getSystemPrincipal(),
         });
       }

@@ -68,10 +68,8 @@ add_task(async function gURLBarIntegratesScopedProvider() {
   UrlbarTestUtils.init(globalThis);
   const a = await testBrand("Urlbar active");
   const b = await testBrand("Urlbar other");
-  const tabs = [];
   const loadBrandTab = async (brand, slug) => {
     const tab = brandTab(brand);
-    tabs.push(tab);
     const url = `https://example.com/?brandprobe-${slug}`;
     const loaded = BrowserTestUtils.browserLoaded(
       tab.linkedBrowser,
@@ -84,8 +82,8 @@ add_task(async function gURLBarIntegratesScopedProvider() {
   };
   const activeTab = await loadBrandTab(a, "active");
   await loadBrandTab(b, "other");
-  await brandService("BrandBrowserGlue").init();
-  gBrowser.selectedTab = activeTab;
+  await switchToBrand(a);
+  is(gBrowser.selectedTab, activeTab, "The controller selected the active tab");
 
   try {
     await UrlbarTestUtils.promiseAutocompleteResultPopup({
@@ -110,10 +108,5 @@ add_task(async function gURLBarIntegratesScopedProvider() {
     }
   } finally {
     await UrlbarTestUtils.promisePopupClose(window);
-    for (const tab of tabs) {
-      if (tab.isConnected) {
-        gBrowser.removeTab(tab, { skipPermitUnload: true });
-      }
-    }
   }
 });

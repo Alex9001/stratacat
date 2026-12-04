@@ -2,7 +2,7 @@ add_task(async function openerOwnsPopupAfterOperatorSwitch() {
   const a = await testBrand("Opener");
   const b = await testBrand("Selected");
   const opener = brandTab(a);
-  gBrowser.selectedTab = brandTab(b);
+  await switchToBrand(b);
   const router = brandService("BrandRouter");
   const popup = await router.resolvePopupOwnership({
     openerBrowser: opener.linkedBrowser,

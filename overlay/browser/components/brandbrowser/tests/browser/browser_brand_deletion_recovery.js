@@ -1,20 +1,28 @@
 add_task(async function deletingTheLastTabKeepsTheOnlyWindowAlive() {
-  const brand = await testBrand("Only brand");
-  const original = gBrowser.selectedTab;
+  const controller = await awaitBrandController();
+  const survivor = controller.activeBrand;
   is(gBrowser.tabs.length, 1, "Only the initial test tab is open");
-  const doomed = brandTab(brand);
-  gBrowser.selectedTab = doomed;
-  await BrowserTestUtils.removeTab(original);
+  const brand = await testBrand("Only brand");
+  await switchToBrand(brand);
+  const doomed = gBrowser.selectedTab;
+  await removeOtherTabs(doomed);
   is(gBrowser.tabs.length, 1, "The brand owns the last tab");
-  const normalWindows = Array.from(Services.wm.getEnumerator("navigator:browser"))
-    .filter(win => win.gBrowser && win.toolbar.visible);
+  is(doomed.userContextId, brand.userContextId);
+  const normalWindows = Array.from(
+    Services.wm.getEnumerator("navigator:browser"),
+  ).filter((win) => win.gBrowser && win.toolbar.visible);
   is(normalWindows.length, 1);
 
   await brandService("BrandDeletionService").deleteBrand(brand.uuid);
+  await controller.refreshBrands();
   ok(!window.closed, "Deletion completed in the original window");
-  ok(!doomed.isConnected);
-  is(gBrowser.tabs.length, 1);
-  isnot(gBrowser.selectedTab.userContextId, brand.userContextId);
+  ok(!doomed.isConnected, "The retired brand's tab was closed");
+  is(gBrowser.tabs.length, 1, "The replacement is the only tab");
+  is(
+    gBrowser.selectedTab.userContextId,
+    survivor.userContextId,
+    "The replacement belongs to the surviving brand",
+  );
 });
 
 add_task(async function replayTombstoneAndKeepUnrelatedBrand() {
@@ -68,11 +76,14 @@ add_task(async function replayTombstoneAndKeepUnrelatedBrand() {
 });
 
 add_task(async function glueLocksIsolationAndUrlbarPrefs() {
-  await brandService("BrandBrowserGlue").init();
+  await awaitBrandController();
   for (const [name, expected] of [
     ["privacy.userContext.enabled", true],
     ["permissions.isolateBy.userContext", true],
+    ["signon.autofillForms", false],
     ["network.proxy.failover_direct", false],
+    ["media.peerconnection.ice.default_address_only", true],
+    ["media.peerconnection.ice.proxy_only_if_behind_proxy", true],
     ["browser.urlbar.suggest.openpage", false],
     ["browser.urlbar.suggest.bookmark", false],
     ["browser.urlbar.suggest.history", false],
@@ -81,4 +92,13 @@ add_task(async function glueLocksIsolationAndUrlbarPrefs() {
     ok(Services.prefs.prefIsLocked(name), `${name} is locked`);
     is(Services.prefs.getBoolPref(name), expected);
   }
+  ok(
+    !Services.prefs.prefIsLocked("signon.rememberSignons"),
+    "Users can choose whether Firefox saves passwords",
+  );
+  ok(document.getElementById("brandbrowser-rail"), "The brand rail is mounted");
+  ok(
+    document.getElementById("brandbrowser-active-pill"),
+    "The active brand pill is mounted",
+  );
 });

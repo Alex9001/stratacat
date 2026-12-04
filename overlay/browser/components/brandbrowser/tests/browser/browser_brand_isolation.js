@@ -52,3 +52,33 @@ add_task(async function sameOriginCookiesStayInTheirContainer() {
   ok((await read(b, "beta")).includes("brand_probe=beta"));
   ok((await read(a)).includes("brand_probe=alpha"));
 });
+
+add_task(async function closingTheLastVisibleBrandTabKeepsTheWindowAlive() {
+  const a = await testBrand("Visible brand");
+  const b = await testBrand("Background brand");
+  const visibleTab = brandTab(a);
+  const backgroundTab = brandTab(b);
+  await switchToBrand(a);
+  await removeOtherTabs(visibleTab, backgroundTab);
+  is(gBrowser.tabs.length, 2, "Only the two test tabs are open");
+  is(gBrowser.selectedTab, visibleTab, "Brand A's only tab is selected");
+  is(
+    backgroundTab.getAttribute("brand-hidden"),
+    "true",
+    "Brand B's background tab is hidden",
+  );
+
+  await BrowserTestUtils.removeTab(visibleTab);
+  await TestUtils.waitForCondition(() => {
+    const tab = gBrowser.selectedTab;
+    return (
+      !visibleTab.isConnected &&
+      !window.closed &&
+      !tab?.closing &&
+      tab?.linkedBrowser?.isConnected &&
+      !tab.hidden &&
+      !tab.hasAttribute("brand-hidden")
+    );
+  }, "The window has a live, visible selected browser after the close");
+  ok(backgroundTab.isConnected, "Brand B's tab remains open");
+});
