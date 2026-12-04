@@ -1,22 +1,24 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="128" height="22" viewBox="0 0 128 22" role="img">
-  <title>Brand Browser</title>
+<svg xmlns="http://www.w3.org/2000/svg" width="288" height="60" viewBox="0 0 288 60" role="img">
+  <title>Brand Browser — CYBER BRAND</title>
+  <defs>
+    <linearGradient id="accent" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#7c5cff"/>
+      <stop offset="52%" stop-color="#ff3d9a"/>
+      <stop offset="100%" stop-color="#2ee6ff"/>
+    </linearGradient>
+  </defs>
   <style>
-    .letters { stroke: #27245b; }
-    @media (prefers-color-scheme: dark) { .letters { stroke: #f5f6ff; } }
-    @media (forced-colors: active) { .letters { stroke: CanvasText; } }
+    .title { fill: #15122b; fill: context-fill; font: 800 25px/1 'Inter', 'Cantarell', 'Noto Sans', system-ui, sans-serif; letter-spacing: -0.02em; }
+    .sub { fill: #5c4eb8; fill: context-fill; fill-opacity: 0.76; font: 700 10.5px/1 'Inter', 'Cantarell', 'Noto Sans', system-ui, sans-serif; letter-spacing: 0.22em; }
+    @media (prefers-color-scheme: dark) {
+      .title { fill: #f7f6ff; fill: context-fill; }
+      .sub { fill: #9ad8ff; fill: context-fill; fill-opacity: 0.78; }
+    }
+    @media (forced-colors: active) {
+      .title, .sub { fill: CanvasText; fill-opacity: 1; }
+    }
   </style>
-  <g class="letters" fill="none" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
-    <path transform="translate(4 4)" d="M1 13V1h3.6a3 3 0 0 1 0 6H1m3.6 0a3 3 0 0 1 0 6H1"/>
-    <path transform="translate(14 4)" d="M1 13V5m0 3c0-2 2.2-3 4-3"/>
-    <path transform="translate(22 4)" d="M7 5v8m0-4c0-2.2-1.2-4-3-4S1 6.8 1 9s1.2 4 3 4 3-1.8 3-4Z"/>
-    <path transform="translate(32 4)" d="M1 13V5m0 3c0-1.8 1.5-3 3.2-3C6 5 7 6.2 7 8v5"/>
-    <path transform="translate(42 4)" d="M7 1v12m0-4c0-2.2-1.2-4-3-4S1 6.8 1 9s1.2 4 3 4 3-1.8 3-4Z"/>
-    <path transform="translate(57 4)" d="M1 13V1h3.6a3 3 0 0 1 0 6H1m3.6 0a3 3 0 0 1 0 6H1"/>
-    <path transform="translate(67 4)" d="M1 13V5m0 3c0-2 2.2-3 4-3"/>
-    <path transform="translate(75 4)" d="M7 9c0 2.2-1.2 4-3 4S1 11.2 1 9s1.2-4 3-4 3 1.8 3 4Z"/>
-    <path transform="translate(85 4)" d="m1 5 2.2 8 2.3-5.5L7.8 13 10 5"/>
-    <path transform="translate(98 4)" d="M7 6c-.9-.8-1.8-1-3-1-3.6 0-3.7 3.3 0 4s3.6 4 0 4c-1.3 0-2.4-.4-3-1"/>
-    <path transform="translate(108 4)" d="M1 9h6c0-2.2-1-4-3-4S1 6.8 1 9s1.2 4 3.4 4c1 0 1.8-.3 2.6-1"/>
-    <path transform="translate(118 4)" d="M1 13V5m0 3c0-2 2.2-3 4-3"/>
-  </g>
+  <text class="title" x="0" y="26">Brand Browser</text>
+  <rect x="0" y="34" width="66" height="3" rx="1.5" fill="url(#accent)"/>
+  <text class="sub" x="0" y="52">BY CYBER BRAND</text>
 </svg>

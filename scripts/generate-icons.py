@@ -1,138 +1,71 @@
 #!/usr/bin/env python3
-"""Generate the original Brand Browser artwork, or verify the checked-in files."""
+"""Generate Brand Browser by CYBER BRAND artwork from checked-in master images, or verify."""
 
 import argparse
 import ast
-import math
+import io
 from pathlib import Path
 import struct
 from xml.etree import ElementTree
-import zlib
 
+from PIL import Image, ImageDraw
 
-BRANDING = (
-    Path(__file__).resolve().parents[1] / "overlay/browser/branding/brandbrowser"
-)
+REPO = Path(__file__).resolve().parents[1]
+ASSETS = REPO / "assets/branding"
+BRANDING = REPO / "overlay/browser/branding/brandbrowser"
 ICON_SIZES = (16, 22, 24, 32, 48, 64, 128, 256)
 ICO_SIZES = (16, 24, 32, 48, 64, 128, 256)
-ARTBOARD = 128
 ABOUT_SIZE = 192
-SUPERSAMPLE = 4
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 SVG_NS = "http://www.w3.org/2000/svg"
 
-# Rectangle coordinates are x, y, width, height, and corner radius.
-FRAME = (
-    (6, 6, 116, 116, 26),
-    (25, 49, 60, 50, 10),
-    (34, 39, 60, 50, 10),
-    (43, 29, 60, 50, 10),
-)
-STANDARD_COLORS = ("#18183d", "#5143df", "#8a79ff", "#6de7ff")
-PRIVATE_COLORS = ("#24173f", "#7048d5", "#a27af1", "#dec6ff")
 
+def make_squircle_icon(master_path: Path, size: int, rim_rgba: tuple[int, int, int, int], crop_frac: float = 0.09) -> bytes:
+    """Crop tightly around the emblem, apply an antialiased rounded squircle mask + subtle glass rim."""
+    hi = max(512, size * 4)
+    im = Image.open(master_path).convert("RGBA")
+    w, h = im.size
+    inset_x = int(round(w * crop_frac))
+    inset_y = int(round(h * crop_frac))
+    im = im.crop((inset_x, inset_y, w - inset_x, h - inset_y))
+    im = im.resize((hi, hi), Image.Resampling.LANCZOS)
 
-def emblem(private=False):
-    colors = PRIVATE_COLORS if private else STANDARD_COLORS
-    layers = [(*rect, color) for rect, color in zip(FRAME, colors)]
-    if private:
-        # Draw the shackle as a rounded ring, then overlay the lock body.
-        layers.extend(
-            (
-                (65, 40, 16, 19, 7, colors[0]),
-                (69, 44, 8, 11, 3, colors[-1]),
-                (61, 50, 24, 17, 4, colors[0]),
-                (71, 55, 4, 7, 2, colors[-1]),
-            )
-        )
-    else:
-        layers.extend(
-            (
-                (55, 42, 36, 6, 3, colors[0]),
-                (55, 54, 9, 12, 3, colors[0]),
-                (69, 54, 22, 12, 3, "#239dc0"),
-            )
-        )
-    return layers
+    # Outer transparent margin (~4%) so icons breathe cleanly in docks, tabs, and file managers.
+    pad = max(1, int(round(hi * 0.04)))
+    radius = int(round((hi - 2 * pad) * 0.24))
+    mask = Image.new("L", (hi, hi), 0)
+    mdraw = ImageDraw.Draw(mask)
+    mdraw.rounded_rectangle((pad, pad, hi - pad - 1, hi - pad - 1), radius=radius, fill=255)
 
+    out = Image.new("RGBA", (hi, hi), (0, 0, 0, 0))
+    out.paste(im, (0, 0), mask)
 
-def render_icon(size, layers):
-    """Paint the rounded rectangles at 4x, then average their covered samples."""
-    stride = size * SUPERSAMPLE
-    scale = stride / ARTBOARD
-    canvas = [0] * (stride * stride)
-    palette = [bytes(3)]
-
-    for index, (x, y, width, height, radius, color) in enumerate(layers, 1):
-        palette.append(bytes.fromhex(color[1:]))
-        left, top = x * scale, y * scale
-        right, bottom = (x + width) * scale, (y + height) * scale
-        radius *= scale
-
-        for row in range(math.ceil(top - 0.5), math.ceil(bottom - 0.5)):
-            center = row + 0.5
-            corner_y = max(top + radius - center, center - (bottom - radius), 0)
-            inset = radius - math.sqrt(max(0, radius * radius - corner_y * corner_y))
-            start = math.ceil(left + inset - 0.5)
-            stop = math.ceil(right - inset - 0.5)
-            base = row * stride
-            canvas[base + start : base + stop] = [index] * (stop - start)
-
-    samples_per_pixel = SUPERSAMPLE**2
-    pixels = bytearray()
-    for y in range(0, stride, SUPERSAMPLE):
-        for x in range(0, stride, SUPERSAMPLE):
-            red = green = blue = covered = 0
-            for row in range(y, y + SUPERSAMPLE):
-                start = row * stride + x
-                for index in canvas[start : start + SUPERSAMPLE]:
-                    if index:
-                        r, g, b = palette[index]
-                        red += r
-                        green += g
-                        blue += b
-                        covered += 1
-            if covered:
-                pixels.extend(
-                    (
-                        (red + covered // 2) // covered,
-                        (green + covered // 2) // covered,
-                        (blue + covered // 2) // covered,
-                        (255 * covered + samples_per_pixel // 2) // samples_per_pixel,
-                    )
-                )
-            else:
-                pixels.extend((0, 0, 0, 0))
-    return pixels
-
-
-def png_chunk(kind, body):
-    payload = kind + body
-    return struct.pack(">I", len(body)) + payload + struct.pack(">I", zlib.crc32(payload))
-
-
-def png_icon(size, layers):
-    pixels = render_icon(size, layers)
-    stride = size * 4
-    scanlines = b"".join(
-        b"\0" + pixels[i : i + stride] for i in range(0, len(pixels), stride)
+    # Subtle luminous glass specular inner rim.
+    rim = Image.new("RGBA", (hi, hi), (0, 0, 0, 0))
+    rdraw = ImageDraw.Draw(rim)
+    stroke_w = max(2, int(round(hi * 0.012)))
+    rdraw.rounded_rectangle(
+        (pad + stroke_w // 2, pad + stroke_w // 2, hi - pad - stroke_w // 2 - 1, hi - pad - stroke_w // 2 - 1),
+        radius=max(1, radius - stroke_w // 2),
+        outline=rim_rgba,
+        width=stroke_w,
     )
-    header = struct.pack(">IIBBBBB", size, size, 8, 6, 0, 0, 0)
-    return (
-        PNG_SIGNATURE
-        + png_chunk(b"IHDR", header)
-        + png_chunk(b"IDAT", zlib.compress(scanlines, level=9))
-        + png_chunk(b"IEND", b"")
-    )
+    out = Image.alpha_composite(out, rim)
+    if hi != size:
+        out = out.resize((size, size), Image.Resampling.LANCZOS)
+
+    buf = io.BytesIO()
+    out.save(buf, format="PNG", optimize=True)
+    return buf.getvalue()
 
 
-def ico_file(icons):
+def ico_file(icons: dict[int, bytes]) -> bytes:
     directory = bytearray(struct.pack("<HHH", 0, 1, len(ICO_SIZES)))
     offset = len(directory) + 16 * len(ICO_SIZES)
     frames = []
     for size in ICO_SIZES:
         frame = icons[size]
-        dimension = size % 256  # A zero dimension represents 256 pixels in ICO entries.
+        dimension = size % 256  # 0 represents 256px in ICO headers.
         entry = struct.pack(
             "<BBBBHHII", dimension, dimension, 0, 0, 1, 32, len(frame), offset
         )
@@ -142,89 +75,113 @@ def ico_file(icons):
     return bytes(directory) + b"".join(frames)
 
 
-def svg(width, height, title, body):
+def logo_svg() -> bytes:
+    """Scalable vector companion matching the 3D violet/magenta/cyan stacked prism 'B' emblem."""
     return (
-        f'<svg xmlns="{SVG_NS}" width="{width}" height="{height}" '
-        f'viewBox="0 0 {width} {height}" role="img">\n'
-        f"  <title>{title}</title>\n{body}\n</svg>\n"
+        f'<svg xmlns="{SVG_NS}" width="128" height="128" viewBox="0 0 128 128" role="img">\n'
+        "  <title>Brand Browser by CYBER BRAND</title>\n"
+        "  <defs>\n"
+        '    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">\n'
+        '      <stop offset="0%" stop-color="#171235"/>\n'
+        '      <stop offset="100%" stop-color="#0a0818"/>\n'
+        "    </linearGradient>\n"
+        '    <linearGradient id="rim" x1="0" y1="0" x2="1" y2="1">\n'
+        '      <stop offset="0%" stop-color="#2ee6ff" stop-opacity="0.7"/>\n'
+        '      <stop offset="50%" stop-color="#7c5cff" stop-opacity="0.5"/>\n'
+        '      <stop offset="100%" stop-color="#ff3d9a" stop-opacity="0.7"/>\n'
+        "    </linearGradient>\n"
+        '    <linearGradient id="violet" x1="0" y1="0" x2="1" y2="1">\n'
+        '      <stop offset="0%" stop-color="#9e7bff"/>\n'
+        '      <stop offset="100%" stop-color="#5d35e8"/>\n'
+        "    </linearGradient>\n"
+        '    <linearGradient id="magenta" x1="0" y1="0" x2="1" y2="1">\n'
+        '      <stop offset="0%" stop-color="#ff5fb0"/>\n'
+        '      <stop offset="100%" stop-color="#e81f7e"/>\n'
+        "    </linearGradient>\n"
+        '    <linearGradient id="cyan" x1="0" y1="0" x2="1" y2="1">\n'
+        '      <stop offset="0%" stop-color="#7cf6ff"/>\n'
+        '      <stop offset="55%" stop-color="#2ee6ff"/>\n'
+        '      <stop offset="100%" stop-color="#1aa7db"/>\n'
+        "    </linearGradient>\n"
+        "  </defs>\n"
+        '  <rect x="6" y="6" width="116" height="116" rx="28" fill="url(#bg)" stroke="url(#rim)" stroke-width="2.5"/>\n'
+        '  <path fill="url(#violet)" d="M34 31c0-3.3 2.7-6 6-6h26c6 0 11 4.2 11 10.2V45H46v54h-6c-3.3 0-6-2.7-6-6V31Z"/>\n'
+        '  <path fill="url(#magenta)" d="M44 45c0-3.3 2.7-6 6-6h31c7.5 0 13 5.2 11.4 12.5l-3.8 17c-1.1 4.9-5.4 8.5-10.5 8.5H44V45Zm16 11v10h15.5c2.2 0 4-1.5 4.4-3.7l.6-2.8c.5-2.1-1.1-3.5-3.2-3.5H60Z"/>\n'
+        '  <path fill="url(#cyan)" fill-opacity="0.93" d="M48 68c0-3.3 2.7-6 6-6h33c7.7 0 13.2 5.4 11.4 12.9l-4.2 17.6C93 97.6 88.5 101 83.2 101H54c-3.3 0-6-2.7-6-6V68Zm16 11v11h16.5c2.3 0 4.2-1.5 4.7-3.8l.8-3.5c.5-2.1-1.1-3.7-3.3-3.7H64Z"/>\n'
+        "</svg>\n"
     ).encode("utf-8")
 
 
-def logo_svg(layers):
-    rectangles = "\n".join(
-        f'  <rect x="{x}" y="{y}" width="{w}" height="{h}" rx="{r}" fill="{color}"/>'
-        for x, y, w, h, r, color in layers
-    )
-    return svg(ARTBOARD, ARTBOARD, "Brand Browser", rectangles)
+def wordmark_svg() -> bytes:
+    """Editorial CYBER BRAND wordmark for About Brand Browser (light, dark, and high-contrast)."""
+    return (
+        f'<svg xmlns="{SVG_NS}" width="288" height="60" viewBox="0 0 288 60" role="img">\n'
+        "  <title>Brand Browser — CYBER BRAND</title>\n"
+        "  <defs>\n"
+        '    <linearGradient id="accent" x1="0" y1="0" x2="1" y2="0">\n'
+        '      <stop offset="0%" stop-color="#7c5cff"/>\n'
+        '      <stop offset="52%" stop-color="#ff3d9a"/>\n'
+        '      <stop offset="100%" stop-color="#2ee6ff"/>\n'
+        "    </linearGradient>\n"
+        "  </defs>\n"
+        "  <style>\n"
+        "    .title { fill: #15122b; fill: context-fill; font: 800 25px/1 'Inter', 'Cantarell', 'Noto Sans', system-ui, sans-serif; letter-spacing: -0.02em; }\n"
+        "    .sub { fill: #5c4eb8; fill: context-fill; fill-opacity: 0.76; font: 700 10.5px/1 'Inter', 'Cantarell', 'Noto Sans', system-ui, sans-serif; letter-spacing: 0.22em; }\n"
+        "    @media (prefers-color-scheme: dark) {\n"
+        "      .title { fill: #f7f6ff; fill: context-fill; }\n"
+        "      .sub { fill: #9ad8ff; fill: context-fill; fill-opacity: 0.78; }\n"
+        "    }\n"
+        "    @media (forced-colors: active) {\n"
+        "      .title, .sub { fill: CanvasText; fill-opacity: 1; }\n"
+        "    }\n"
+        "  </style>\n"
+        '  <text class="title" x="0" y="26">Brand Browser</text>\n'
+        '  <rect x="0" y="34" width="66" height="3" rx="1.5" fill="url(#accent)"/>\n'
+        '  <text class="sub" x="0" y="52">BY CYBER BRAND</text>\n'
+        "</svg>\n"
+    ).encode("utf-8")
 
 
-# Hand-drawn letter paths keep the wordmark consistent in image documents.
-GLYPHS = {
-    "B": (8, "M1 13V1h3.6a3 3 0 0 1 0 6H1m3.6 0a3 3 0 0 1 0 6H1"),
-    "r": (6, "M1 13V5m0 3c0-2 2.2-3 4-3"),
-    "a": (8, "M7 5v8m0-4c0-2.2-1.2-4-3-4S1 6.8 1 9s1.2 4 3 4 3-1.8 3-4Z"),
-    "n": (8, "M1 13V5m0 3c0-1.8 1.5-3 3.2-3C6 5 7 6.2 7 8v5"),
-    "d": (8, "M7 1v12m0-4c0-2.2-1.2-4-3-4S1 6.8 1 9s1.2 4 3 4 3-1.8 3-4Z"),
-    "o": (8, "M7 9c0 2.2-1.2 4-3 4S1 11.2 1 9s1.2-4 3-4 3 1.8 3 4Z"),
-    "w": (11, "m1 5 2.2 8 2.3-5.5L7.8 13 10 5"),
-    "s": (8, "M7 6c-.9-.8-1.8-1-3-1-3.6 0-3.7 3.3 0 4s3.6 4 0 4c-1.3 0-2.4-.4-3-1"),
-    "e": (8, "M1 9h6c0-2.2-1-4-3-4S1 6.8 1 9s1.2 4 3.4 4c1 0 1.8-.3 2.6-1"),
-}
+def pdf_svg() -> bytes:
+    return (
+        f'<svg xmlns="{SVG_NS}" width="32" height="32" viewBox="0 0 32 32" role="img">\n'
+        "  <title>Brand Browser PDF Document</title>\n"
+        "  <defs>\n"
+        '    <linearGradient id="docbg" x1="0" y1="0" x2="1" y2="1">\n'
+        '      <stop offset="0%" stop-color="#7c5cff"/>\n'
+        '      <stop offset="100%" stop-color="#271c68"/>\n'
+        "    </linearGradient>\n"
+        '    <linearGradient id="fold" x1="0" y1="0" x2="1" y2="1">\n'
+        '      <stop offset="0%" stop-color="#2ee6ff"/>\n'
+        '      <stop offset="100%" stop-color="#ff3d9a"/>\n'
+        "    </linearGradient>\n"
+        "  </defs>\n"
+        '  <path fill="url(#docbg)" d="M7 2h12l7 7v19a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2Z"/>\n'
+        '  <path fill="url(#fold)" d="M19 2v7h7Z"/>\n'
+        '  <path fill="none" stroke="#ffffff" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"\n'
+        '        d="M9 23v-7h2a1.75 1.75 0 0 1 0 3.5H9m6 3.5v-7h1a2.5 2.5 0 0 1 2.5 2.5v2A2.5 2.5 0 0 1 16 23Zm6 0v-7h3.5m-3.5 3.5h2.5"/>\n'
+        "</svg>\n"
+    ).encode("utf-8")
 
 
-def wordmark_svg():
-    paths = []
-    x = 4
-    for letter in "Brand Browser":
-        if letter == " ":
-            x += 5
-            continue
-        width, path = GLYPHS[letter]
-        paths.append(f'    <path transform="translate({x} 4)" d="{path}"/>')
-        x += width + 2
-    return svg(
-        x + 2,
-        22,
-        "Brand Browser",
-        """  <style>
-    .letters { stroke: #27245b; }
-    @media (prefers-color-scheme: dark) { .letters { stroke: #f5f6ff; } }
-    @media (forced-colors: active) { .letters { stroke: CanvasText; } }
-  </style>
-  <g class="letters" fill="none" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
-"""
-        + "\n".join(paths)
-        + "\n  </g>",
-    )
+def generated_files() -> dict[str, bytes]:
+    main_master = ASSETS / "logo-main-master.jpg"
+    priv_master = ASSETS / "logo-private-master.jpg"
+    main_rim = (124, 198, 255, 115)
+    priv_rim = (212, 138, 255, 120)
 
-
-def pdf_svg():
-    return svg(
-        32,
-        32,
-        "PDF document",
-        """  <path fill="#5143df" d="M7 2h12l7 7v19a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2Z"/>
-  <path fill="#6de7ff" d="M19 2v7h7Z"/>
-  <path fill="none" stroke="#fff" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"
-        d="M9 23v-7h2a1.75 1.75 0 0 1 0 3.5H9m6 3.5v-7h1a2.5 2.5 0 0 1 2.5 2.5v2A2.5 2.5 0 0 1 16 23Zm6 0v-7h3.5m-3.5 3.5h2.5"/>""",
-    )
-
-
-def generated_files():
-    layers = emblem()
-    private_layers = emblem(private=True)
-    icons = {size: png_icon(size, layers) for size in ICON_SIZES}
+    icons = {size: make_squircle_icon(main_master, size, main_rim) for size in ICON_SIZES}
     wordmark = wordmark_svg()
     files = {f"default{size}.png": icon for size, icon in icons.items()}
     files.update(
         {
             "document.ico": ico_file(icons),
             "content/about.png": icons[128],
-            "content/about-logo.png": png_icon(ABOUT_SIZE, layers),
-            "content/about-logo@2x.png": png_icon(ABOUT_SIZE * 2, layers),
-            "content/about-logo-private.png": png_icon(ABOUT_SIZE, private_layers),
-            "content/about-logo-private@2x.png": png_icon(ABOUT_SIZE * 2, private_layers),
-            "content/about-logo.svg": logo_svg(layers),
+            "content/about-logo.png": make_squircle_icon(main_master, ABOUT_SIZE, main_rim),
+            "content/about-logo@2x.png": make_squircle_icon(main_master, ABOUT_SIZE * 2, main_rim),
+            "content/about-logo-private.png": make_squircle_icon(priv_master, ABOUT_SIZE, priv_rim),
+            "content/about-logo-private@2x.png": make_squircle_icon(priv_master, ABOUT_SIZE * 2, priv_rim),
+            "content/about-logo.svg": logo_svg(),
             "content/about-wordmark.svg": wordmark,
             "content/firefox-wordmark.svg": wordmark,
             "content/document_pdf.svg": pdf_svg(),
@@ -234,7 +191,6 @@ def generated_files():
 
 
 def verify_manifests():
-    # The Firefox source tree supplies branding-common.mozbuild at overlay time.
     for relative in (
         "moz.build",
         "configure.sh",
@@ -261,7 +217,7 @@ def verify_manifests():
                     yield from verify_jar(manifest)
 
 
-def verify_jar(manifest):
+def verify_jar(manifest: Path):
     for line in manifest.read_text(encoding="utf-8").splitlines():
         if not line.startswith("  "):
             continue
@@ -278,7 +234,7 @@ def verify_jar(manifest):
             yield f"{manifest.parent.name}/jar.mn: missing {source}"
 
 
-def verify(files):
+def verify(files: dict[str, bytes]):
     for relative, expected in files.items():
         path = BRANDING / relative
         if not path.is_file():
