@@ -1505,8 +1505,8 @@ test("Brand Browser chrome uses sidebar theme tokens, tinting, and hidden stock 
     assert.match(css, new RegExp(`${selector}\\s*\\{\\s*order:\\s*${order};`), `${selector} has order ${order}`);
   }
   assert.match(css, /#nav-bar\s*\{\s*order:\s*1;\s*z-index:\s*2;/);
-  assert.match(css, /:root\[customtitlebar\]\s+#toolbar-menubar:is\(\[autohide\]:not\(\[autohide="false"\]\),\s*\[collapsed\]:not\(\[collapsed="false"\]\)\)\s*~\s*#nav-bar\s*>\s*\.titlebar-buttonbox-container\s*\{\s*display:\s*flex;/);
-  assert.match(css, /@media\s+\(-moz-platform:\s*macos\)\s*\{\s*:root\[customtitlebar\]\s+#nav-bar\s*>\s*\.titlebar-buttonbox-container\s*\{\s*display:\s*flex;/);
+  assert.match(css, /:root\[customtitlebar\]:not\(\[inFullscreen\]\)\s+#toolbar-menubar:is\(\[autohide\]:not\(\[autohide="false"\]\),\s*\[collapsed\]:not\(\[collapsed="false"\]\)\)\s*~\s*#nav-bar\s*>\s*\.titlebar-buttonbox-container\s*\{\s*display:\s*flex;/);
+  assert.match(css, /@media\s+\(-moz-platform:\s*macos\)\s*\{\s*:root\[customtitlebar\]:not\(\[inFullscreen\]\)\s+#nav-bar\s*>\s*\.titlebar-buttonbox-container\s*\{\s*display:\s*flex;/);
   assert.match(css, /:root\[customtitlebar\]\s+#TabsToolbar\s*>\s*:is\(\.titlebar-buttonbox-container,\s*\.titlebar-spacer\)\s*\{\s*display:\s*none;/);
   assert.match(css, /:root\[customtitlebar\]\s+#nav-bar\s*\{\s*-moz-window-dragging:\s*drag;/);
   assert.match(css, /:root\[customtitlebar\]\s+#TabsToolbar\s*\{\s*-moz-window-dragging:\s*no-drag;/);

@@ -148,7 +148,17 @@ export const BrandBrowserGlue = {
       this._provider = lazy.BrandUrlbarProvider;
       this._provider.register();
     });
-    await attempt("DefaultTheme", () => this._ensureDefaultTheme());
+    if (lazy.AddonManager.isReady) {
+      await this._ensureDefaultThemeOnce();
+    }
+  },
+  _ensureDefaultThemeOnce() {
+    if (!this._defaultThemeReady) {
+      this._defaultThemeReady = this._ensureDefaultTheme().catch((ex) => {
+        console.error("BrandBrowserGlue: DefaultTheme initialization failed", ex);
+      });
+    }
+    return this._defaultThemeReady;
   },
   async _ensureDefaultTheme() {
     const appliedPref = "brandbrowser.defaultThemeApplied";
@@ -189,6 +199,9 @@ export const BrandBrowserGlue = {
         this.init().then(async () => {
           if (win.closed) {
             return null;
+          }
+          if (win.document) {
+            await this._ensureDefaultThemeOnce();
           }
           BrandRouter.attachWindow(win);
           BrandActivityStore.attachWindow(win);

@@ -76,9 +76,35 @@ function sha256Hex(bytes) {
   ).join("");
 }
 
+const CONTAINER_COLOR_RGB = Object.freeze({
+  blue: [55, 173, 255],
+  turquoise: [0, 199, 154],
+  green: [81, 205, 0],
+  yellow: [255, 203, 0],
+  orange: [255, 159, 0],
+  red: [255, 97, 61],
+  pink: [255, 75, 218],
+  purple: [175, 81, 245],
+});
+
 function containerColorForBrand(name, accent) {
   if (CONTAINER_COLORS.includes(String(accent ?? "").toLowerCase())) {
     return String(accent).toLowerCase();
+  }
+  if (isHexAccent(accent)) {
+    const r = Number.parseInt(accent.slice(1, 3), 16);
+    const g = Number.parseInt(accent.slice(3, 5), 16);
+    const b = Number.parseInt(accent.slice(5, 7), 16);
+    let bestColor = "blue";
+    let bestDist = Infinity;
+    for (const [colorName, [cr, cg, cb]] of Object.entries(CONTAINER_COLOR_RGB)) {
+      const dist = (r - cr) ** 2 + (g - cg) ** 2 + (b - cb) ** 2;
+      if (dist < bestDist) {
+        bestDist = dist;
+        bestColor = colorName;
+      }
+    }
+    return bestColor;
   }
   let source = String(name ?? DEFAULT_BRAND_NAME);
   let hash = 0;

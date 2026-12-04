@@ -346,6 +346,10 @@
   background-repeat: no-repeat;
   background-size: 100% 100%;
   color: var(--toolbox-text-color, CanvasText);
+
+  &:-moz-window-inactive {
+    color: var(--toolbox-text-color-inactive, var(--toolbox-text-color, CanvasText));
+  }
 }
 
 :root:not([lwtheme])[brandbrowser-active][brandbrowser-tint-chrome] #navigator-toolbox,
@@ -412,6 +416,11 @@
   box-shadow: 0 0 0 1px var(--brandbrowser-accent),
     0 0 0 4px color-mix(in srgb, var(--brandbrowser-accent) 24%, transparent),
     0 0 18px var(--brandbrowser-tint-glow);
+}
+
+:root[brandbrowser-active] #userContext-icons {
+  --identity-icon-color: var(--brandbrowser-accent);
+  --identity-tab-color: var(--brandbrowser-accent);
 }
 
 :root[brandbrowser-active][brandbrowser-tint-chrome] #TabsToolbar {
@@ -797,12 +806,12 @@
     order: 3;
   }
 
-  :root[customtitlebar] #toolbar-menubar:is([autohide]:not([autohide="false"]), [collapsed]:not([collapsed="false"])) ~ #nav-bar > .titlebar-buttonbox-container {
+  :root[customtitlebar]:not([inFullscreen]) #toolbar-menubar:is([autohide]:not([autohide="false"]), [collapsed]:not([collapsed="false"])) ~ #nav-bar > .titlebar-buttonbox-container {
     display: flex;
   }
 
   @media (-moz-platform: macos) {
-    :root[customtitlebar] #nav-bar > .titlebar-buttonbox-container {
+    :root[customtitlebar]:not([inFullscreen]) #nav-bar > .titlebar-buttonbox-container {
       display: flex;
     }
   }

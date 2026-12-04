@@ -36,7 +36,7 @@ diff --git a/browser/locales/en-US/browser/appExtensionFields.ftl b/browser/loca
  extension-firefox-alpenglow-description=Use a colorful appearance for buttons, menus, and windows.
 +
 +extension-cyber-brand-name=CYBER BRAND Studio
-+extension-cyber-brand-description=Use an obsidian aurora appearance with electric violet, cyber magenta, and plasma cyan accents.
++extension-cyber-brand-description=An adaptive obsidian and pearl liquid-glass theme that tints dynamically to each active brand's color.
 diff --git a/toolkit/mozapps/extensions/internal/XPIDatabase.sys.mjs b/toolkit/mozapps/extensions/internal/XPIDatabase.sys.mjs
 --- a/toolkit/mozapps/extensions/internal/XPIDatabase.sys.mjs
 +++ b/toolkit/mozapps/extensions/internal/XPIDatabase.sys.mjs

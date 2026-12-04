@@ -300,6 +300,7 @@ add_task(async function cyberBrandStudioIsRegisteredAsDefaultUnlockedTheme() {
   const { AddonManager } = ChromeUtils.importESModule(
     "resource://gre/modules/AddonManager.sys.mjs",
   );
+  const glue = brandService("BrandBrowserGlue");
   const addon = await AddonManager.getAddonByID("cyber-brand@cyberbrand.net");
   ok(addon, "CYBER BRAND Studio is installed");
   is(
@@ -307,11 +308,65 @@ add_task(async function cyberBrandStudioIsRegisteredAsDefaultUnlockedTheme() {
     "CYBER BRAND Studio",
     "The installed theme has the expected name",
   );
-  is(addon?.isActive, true, "CYBER BRAND Studio is active");
-  ok(
-    document.documentElement.hasAttribute("brandbrowser-tint-chrome"),
-    "CYBER BRAND Studio enables dynamic brand chrome tinting",
+  // Mochitest's harness calls Tester.setupDefaultTheme() right before running
+  // tests, which activates default-theme@mozilla.org after startup. Verify
+  // startup applied CYBER BRAND Studio once, then exercise _ensureDefaultTheme()
+  // directly and confirm live tint toggling across theme switches.
+  is(
+    Services.prefs.getBoolPref("brandbrowser.defaultThemeApplied", false),
+    true,
+    "BrandBrowserGlue activated CYBER BRAND Studio on startup",
   );
+  const previousThemeId = Services.prefs.getStringPref(
+    "extensions.activeThemeID",
+    "default-theme@mozilla.org",
+  );
+  try {
+    Services.prefs.clearUserPref("brandbrowser.defaultThemeApplied");
+    await glue._ensureDefaultTheme();
+    is(addon.isActive, true, "CYBER BRAND Studio activates from default theme");
+    is(
+      Services.prefs.getBoolPref("brandbrowser.defaultThemeApplied", false),
+      true,
+      "brandbrowser.defaultThemeApplied is recorded after activation",
+    );
+    await BrowserTestUtils.waitForCondition(
+      () => document.documentElement.hasAttribute("brandbrowser-tint-chrome"),
+      "CYBER BRAND Studio enables dynamic brand chrome tinting",
+    );
+    ok(
+      document.documentElement.hasAttribute("brandbrowser-tint-chrome"),
+      "CYBER BRAND Studio enables dynamic brand chrome tinting",
+    );
+
+    const alpenglow = await AddonManager.getAddonByID(
+      "firefox-alpenglow@mozilla.org",
+    );
+    if (alpenglow) {
+      await alpenglow.enable();
+      await BrowserTestUtils.waitForCondition(
+        () => !document.documentElement.hasAttribute("brandbrowser-tint-chrome"),
+        "Non-adaptive themes disable dynamic brand chrome tinting",
+      );
+      ok(
+        !document.documentElement.hasAttribute("brandbrowser-tint-chrome"),
+        "Non-adaptive themes keep their own colors without brand tinting",
+      );
+      Services.prefs.clearUserPref("brandbrowser.defaultThemeApplied");
+      await glue._ensureDefaultTheme();
+      is(
+        alpenglow.isActive,
+        true,
+        "_ensureDefaultTheme preserves a user-chosen non-default theme",
+      );
+    }
+  } finally {
+    const restoreAddon = await AddonManager.getAddonByID(previousThemeId);
+    if (restoreAddon && !restoreAddon.isActive) {
+      await restoreAddon.enable();
+    }
+    Services.prefs.setBoolPref("brandbrowser.defaultThemeApplied", true);
+  }
   const { BuiltInThemeConfig } = ChromeUtils.importESModule(
     "resource:///modules/BuiltInThemeConfig.sys.mjs",
   );
