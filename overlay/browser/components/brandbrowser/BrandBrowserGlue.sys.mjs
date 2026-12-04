@@ -106,6 +106,9 @@ export const BrandBrowserGlue = {
   async _init() {
     const branch = Services.prefs.getDefaultBranch("");
     for (const [name, value] of Object.entries(locks)) {
+      if (Services.prefs.prefIsLocked(name)) {
+        Services.prefs.unlockPref(name);
+      }
       if (typeof value === "boolean") {
         branch.setBoolPref(name, value);
       } else if (typeof value === "string") {
