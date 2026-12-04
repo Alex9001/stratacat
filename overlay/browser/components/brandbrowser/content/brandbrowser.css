@@ -2,13 +2,18 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
+@property --brandbrowser-accent {
+  syntax: "<color>";
+  inherits: true;
+  initial-value: #7c5cff;
+}
+
 :root {
-  --brandbrowser-accent: #7569e8;
+  --brandbrowser-accent: #7c5cff;
   --brandbrowser-error: light-dark(#a42a3f, #ffabb6);
 }
 
-#brandbrowser-rail,
-#brandbrowser-active-pill {
+#brandbrowser-rail {
   --brandbrowser-border: var(--chrome-content-separator-color,
     var(--sidebar-border-color, color-mix(in srgb, currentColor 18%, transparent)));
   --brandbrowser-muted: color-mix(in srgb, currentColor 72%, transparent);
@@ -73,7 +78,8 @@
   }
 }
 
-#firefox-view-button {
+#firefox-view-button,
+#alltabs-button {
   display: none !important;
 }
 
@@ -313,63 +319,102 @@
   content: "▾ ";
 }
 
-#brandbrowser-active-pill {
-  appearance: none;
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  max-inline-size: min(26vw, 23em);
-  margin: 3px 5px;
-  padding: 3px 7px;
-  border: 1px solid var(--brandbrowser-border);
-  border-radius: var(--brandbrowser-button-radius);
-  background-color: color-mix(in srgb, var(--brandbrowser-accent) 19%, transparent);
-  color: inherit;
-  color-scheme: var(--toolbar-color-scheme, inherit);
-  font: menu;
-  text-shadow: none;
-  font-weight: 650;
-  cursor: pointer;
+:root[brandbrowser-active][brandbrowser-tint-chrome] {
+  /* Interpolate the accent so every gradient stop follows the brand switch. */
+  transition: --brandbrowser-accent 200ms ease;
+  --brandbrowser-tint-ink: light-dark(
+    color-mix(in srgb, var(--brandbrowser-accent) 75%, #f5f6fc),
+    color-mix(in srgb, var(--brandbrowser-accent) 59%, #131520)
+  );
+  --brandbrowser-tint-surface: var(--toolbox-background-color, Canvas);
+  --brandbrowser-tint-border: color-mix(in srgb, var(--brandbrowser-accent) 64%, transparent);
+  --brandbrowser-tint-glow: color-mix(in srgb, var(--brandbrowser-accent) 35%, transparent);
+  --brandbrowser-tint-scheme: var(--toolbar-color-scheme, inherit);
 }
 
-#brandbrowser-active-pill:hover {
-  background-image: linear-gradient(var(--brandbrowser-button-hover), var(--brandbrowser-button-hover));
+:root[brandbrowser-active][brandbrowser-tint-chrome][lwtheme-brighttext] {
+  --brandbrowser-tint-scheme: dark;
 }
 
-#brandbrowser-active-pill:active {
-  background-image: linear-gradient(var(--brandbrowser-button-active), var(--brandbrowser-button-active));
+:root[brandbrowser-active][brandbrowser-tint-chrome] #navigator-toolbox,
+:root[brandbrowser-active][brandbrowser-tint-chrome] #brandbrowser-rail {
+  color-scheme: var(--brandbrowser-tint-scheme);
+  background-image:
+    radial-gradient(ellipse 68% 100% at 7% 0%, color-mix(in srgb, var(--brandbrowser-tint-ink) 56%, transparent), transparent 76%),
+    radial-gradient(ellipse 54% 108% at 100% 22%, color-mix(in srgb, var(--brandbrowser-tint-ink) 44%, transparent), transparent 78%),
+    linear-gradient(135deg, color-mix(in srgb, var(--brandbrowser-tint-ink) 18%, transparent), transparent 82%);
+  background-repeat: no-repeat;
+  background-size: 100% 100%;
+  color: var(--toolbox-text-color, CanvasText);
 }
 
-:root[lwtheme] #brandbrowser-active-pill {
-  color-scheme: var(--toolbar-color-scheme, inherit);
+:root:not([lwtheme])[brandbrowser-active][brandbrowser-tint-chrome] #navigator-toolbox,
+:root:not([lwtheme])[brandbrowser-active][brandbrowser-tint-chrome] #brandbrowser-rail {
+  background-color: color-mix(in srgb, var(--brandbrowser-tint-ink) 12%, var(--brandbrowser-tint-surface));
 }
 
-#brandbrowser-active-pill > .brandbrowser-avatar {
-  inline-size: 20px;
-  block-size: 20px;
-  border-radius: 6px;
-  font-size: 10px;
+:root[lwtheme][brandbrowser-active][brandbrowser-tint-chrome] #navigator-toolbox,
+:root[lwtheme][brandbrowser-active][brandbrowser-tint-chrome] #brandbrowser-rail {
+  background-color: transparent;
+
+  &:-moz-window-inactive {
+    color: var(--toolbox-text-color-inactive, var(--toolbox-text-color));
+  }
 }
 
-.brandbrowser-pill-name,
-.brandbrowser-pill-handle {
-  min-inline-size: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+:root[lwtheme][theme-image-in-toolbox][brandbrowser-active][brandbrowser-tint-chrome] #navigator-toolbox,
+:root[lwtheme][theme-image-in-toolbox][brandbrowser-active][brandbrowser-tint-chrome] #brandbrowser-rail {
+  background-color: transparent;
+  background-image:
+    radial-gradient(ellipse 68% 100% at 7% 0%, color-mix(in srgb, var(--brandbrowser-tint-ink) 56%, transparent), transparent 76%),
+    radial-gradient(ellipse 54% 108% at 100% 22%, color-mix(in srgb, var(--brandbrowser-tint-ink) 44%, transparent), transparent 78%),
+    linear-gradient(135deg, color-mix(in srgb, var(--brandbrowser-tint-ink) 18%, transparent), transparent 82%),
+    var(--toolbox-background-image, none);
+  background-repeat: no-repeat, no-repeat, no-repeat, var(--toolbox-background-repeat, no-repeat);
+  background-position: 0 0, 0 0, 0 0, var(--toolbox-background-position, 0 0);
+  background-size: 100% 100%, 100% 100%, 100% 100%, var(--toolbox-background-size, auto);
 }
 
-.brandbrowser-pill-handle {
-  color: var(--brandbrowser-muted);
-  font-size: .88em;
-  font-weight: 450;
+:root[brandbrowser-active][brandbrowser-tint-chrome] #brandbrowser-rail {
+  transition: none;
 }
 
-.brandbrowser-pill-status:empty {
-  display: none;
+:root[brandbrowser-active][brandbrowser-tint-chrome] #nav-bar {
+  background-color: color-mix(in srgb, var(--toolbar-background-color, Canvas) 78%, transparent);
+  background-image: linear-gradient(
+    color-mix(in srgb, var(--brandbrowser-tint-ink) 13%, transparent),
+    color-mix(in srgb, var(--brandbrowser-tint-ink) 33%, transparent)
+  );
+  border-color: var(--brandbrowser-tint-border);
+  box-shadow: inset 0 -1px var(--brandbrowser-tint-border);
+  backdrop-filter: blur(18px) saturate(1.35);
 }
 
-:root[brandbrowser-active] #TabsToolbar {
+:root[brandbrowser-active][brandbrowser-tint-chrome] #tabbrowser-tabs .tab-background[selected],
+:root[brandbrowser-active][brandbrowser-tint-chrome] #tabbrowser-tabs .tabbrowser-tab[selected] .tab-background {
+  background-color: color-mix(in srgb, var(--brandbrowser-tint-ink) 26%, var(--brandbrowser-tint-surface));
+  background-image: linear-gradient(transparent, color-mix(in srgb, var(--brandbrowser-tint-ink) 18%, transparent));
+  border-color: var(--brandbrowser-accent);
+  outline-color: var(--brandbrowser-accent);
+  box-shadow: inset 0 0 0 1px var(--brandbrowser-accent),
+    0 0 14px var(--brandbrowser-tint-glow);
+}
+
+:root[brandbrowser-active][brandbrowser-tint-chrome] #urlbar-background {
+  border-color: var(--brandbrowser-tint-border) !important;
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--brandbrowser-accent) 22%, transparent);
+}
+
+:root[brandbrowser-active][brandbrowser-tint-chrome] #urlbar[focused] #urlbar-background {
+  border-color: var(--brandbrowser-accent) !important;
+  outline-color: var(--brandbrowser-accent);
+  --focus-outline-color: var(--brandbrowser-accent);
+  box-shadow: 0 0 0 1px var(--brandbrowser-accent),
+    0 0 0 4px color-mix(in srgb, var(--brandbrowser-accent) 24%, transparent),
+    0 0 18px var(--brandbrowser-tint-glow);
+}
+
+:root[brandbrowser-active][brandbrowser-tint-chrome] #TabsToolbar {
   box-shadow: inset 0 -2px var(--brandbrowser-accent);
 }
 
@@ -386,14 +431,12 @@
 }
 
 #brandbrowser-curtain[hidden],
-#brandbrowser-active-pill[hidden],
 .brandbrowser-dialog [hidden],
 .brandbrowser-drawer [hidden] {
   display: none !important;
 }
 
 #brandbrowser-rail :focus-visible,
-#brandbrowser-active-pill:focus-visible,
 .brandbrowser-dialog :focus-visible,
 .brandbrowser-drawer :focus-visible {
   outline: var(--focus-outline, 2px solid var(--focus-outline-color, AccentColor));
@@ -542,6 +585,23 @@
 .brandbrowser-dialog-actions {
   justify-content: flex-end;
   margin-block-start: 14px;
+}
+
+.brandbrowser-color-inputs {
+  display: flex;
+  align-items: end;
+  gap: 8px;
+}
+
+.brandbrowser-color-inputs > .brandbrowser-field {
+  flex: 1;
+}
+
+.brandbrowser-dialog .brandbrowser-color-inputs input[type="color"] {
+  inline-size: 42px;
+  block-size: 32px;
+  padding: 2px;
+  cursor: pointer;
 }
 
 .brandbrowser-path-field,
@@ -714,6 +774,52 @@
   font-size: .88em;
 }
 
+@media -moz-pref('brandbrowser.tabsOnBottom') and (not -moz-pref('sidebar.verticalTabs')) {
+  #navigator-toolbox {
+    display: flex;
+    flex-direction: column;
+  }
+
+  #toolbar-menubar {
+    order: 0;
+  }
+
+  #nav-bar {
+    order: 1;
+    z-index: 2;
+  }
+
+  #PersonalToolbar {
+    order: 2;
+  }
+
+  #TabsToolbar {
+    order: 3;
+  }
+
+  :root[customtitlebar] #toolbar-menubar:is([autohide]:not([autohide="false"]), [collapsed]:not([collapsed="false"])) ~ #nav-bar > .titlebar-buttonbox-container {
+    display: flex;
+  }
+
+  @media (-moz-platform: macos) {
+    :root[customtitlebar] #nav-bar > .titlebar-buttonbox-container {
+      display: flex;
+    }
+  }
+
+  :root[customtitlebar] #TabsToolbar > :is(.titlebar-buttonbox-container, .titlebar-spacer) {
+    display: none;
+  }
+
+  :root[customtitlebar] #nav-bar {
+    -moz-window-dragging: drag;
+  }
+
+  :root[customtitlebar] #TabsToolbar {
+    -moz-window-dragging: no-drag;
+  }
+}
+
 @media -moz-pref("sidebar.verticalTabs") {
   #brandbrowser-rail {
     color-scheme: inherit;
@@ -722,7 +828,8 @@
 
 @media (prefers-reduced-motion: reduce) {
   #brandbrowser-rail,
-  .brandbrowser-drawer {
+  .brandbrowser-drawer,
+  :root[brandbrowser-active][brandbrowser-tint-chrome] {
     transition: none;
   }
 }
@@ -732,5 +839,38 @@
   .brandbrowser-dialog button.brandbrowser-brand-option[aria-selected="true"] {
     outline: 2px solid Highlight;
     outline-offset: -2px;
+  }
+
+  :root[brandbrowser-active][brandbrowser-tint-chrome] :is(#navigator-toolbox, #brandbrowser-rail, #nav-bar, #TabsToolbar),
+  :root[brandbrowser-active][brandbrowser-tint-chrome] #tabbrowser-tabs .tab-background[selected],
+  :root[brandbrowser-active][brandbrowser-tint-chrome] #tabbrowser-tabs .tabbrowser-tab[selected] .tab-background {
+    background-color: Canvas !important;
+    background-image: none !important;
+    color: CanvasText;
+    text-shadow: none;
+    box-shadow: none;
+    backdrop-filter: none;
+  }
+
+  :root[brandbrowser-active][brandbrowser-tint-chrome] #urlbar-background {
+    background-color: Field !important;
+    background-image: none !important;
+    color: FieldText;
+    text-shadow: none;
+    box-shadow: none;
+    backdrop-filter: none;
+  }
+
+  :root[brandbrowser-active][brandbrowser-tint-chrome] #tabbrowser-tabs .tab-background[selected],
+  :root[brandbrowser-active][brandbrowser-tint-chrome] #tabbrowser-tabs .tabbrowser-tab[selected] .tab-background,
+  :root[brandbrowser-active][brandbrowser-tint-chrome] #urlbar[focused] #urlbar-background {
+    border-color: Highlight !important;
+    box-shadow: none;
+    outline: 2px solid Highlight;
+    outline-offset: -2px;
+  }
+
+  :root[brandbrowser-active][brandbrowser-tint-chrome] #TabsToolbar {
+    border-block-end: 2px solid Highlight;
   }
 }

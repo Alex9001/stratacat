@@ -8,8 +8,15 @@ import { PrivateBrowsingUtils } from "resource://gre/modules/PrivateBrowsingUtil
 
 const HTML = "http://www.w3.org/1999/xhtml";
 const ACTIVE_BRAND_KEY = "brandbrowser-active-brand";
+const ACTIVE_THEME_PREF = "extensions.activeThemeID";
 const HIDDEN = "brand-hidden";
-const DEFAULT_ACCENT = "#7569e8";
+const DEFAULT_ACCENT = "#7c5cff";
+const TINTABLE_THEME_IDS = new Set([
+  "cyber-brand@cyberbrand.net",
+  "default-theme@mozilla.org",
+  "firefox-compact-dark@mozilla.org",
+  "firefox-compact-light@mozilla.org",
+]);
 const CURTAIN_TIMEOUT_MS = 500;
 const NEW_TAB_COMMANDS = new Set([
   "cmd_newNavigatorTab", "cmd_newNavigatorTabNoEvent", "tabs-newtab-button", "new-tab-button",
@@ -96,10 +103,20 @@ export class BrandWindowController {
     this.createdNodes = [];
     this.chromeReady = false;
     this.hasExplicitBrandSwitch = false;
+    this.activeThemeObserver = {
+      observe: (_subject, topic, data) => {
+        if (!this.destroyed) {
+          if (topic === "nsPref:changed" && data === ACTIVE_THEME_PREF) {
+            this.updateChromeTint();
+          }
+        }
+      },
+    };
   }
 
   async init(initialBrandUuid) {
     const { window, document, browser } = this;
+    this.observeActiveThemePref();
     this.listen(window, "unload", () => this.destroy(), { once: true });
     this.listen(window, "SSWindowStateReady", () => this.restoreSessionBrand());
     await Promise.all([this.refreshBrands(), SessionStore.promiseInitialized]);
@@ -113,14 +130,9 @@ export class BrandWindowController {
     style.href = this.contentBase + "brandbrowser.css";
 
     const browserBox = document.getElementById("browser");
-    const toolbox = document.getElementById("nav-bar-customization-target");
     this.contentBox = document.getElementById("tabbrowser-tabbox");
     this.contentBox.classList.add("brandbrowser-content-box");
     const railRoot = this.mount(browserBox, "nav", "brandbrowser-rail", true);
-    this.pill = this.mount(toolbox, "button", "brandbrowser-active-pill", true);
-    this.pill.type = "button";
-    this.label(this.pill, "active-pill");
-    this.listen(this.pill, "click", () => this.dialogs.openQuickSwitcher());
     this.curtain = this.mount(this.contentBox, "div", "brandbrowser-curtain");
     this.curtain.hidden = true;
     this.curtain.setAttribute("aria-hidden", "true");
@@ -661,6 +673,26 @@ export class BrandWindowController {
     return /^#[\da-f]{6}$/i.test(brand?.accent) ? brand.accent : DEFAULT_ACCENT;
   }
 
+  observeActiveThemePref() {
+    try {
+      Services.prefs?.addObserver?.(ACTIVE_THEME_PREF, this.activeThemeObserver);
+    } catch {}
+    this.updateChromeTint();
+  }
+
+  updateChromeTint() {
+    let themeId = "";
+    try {
+      themeId = Services.prefs?.getStringPref?.(ACTIVE_THEME_PREF, "") ?? "";
+    } catch {
+      themeId = "";
+    }
+    this.document.documentElement.toggleAttribute(
+      "brandbrowser-tint-chrome",
+      TINTABLE_THEME_IDS.has(themeId),
+    );
+  }
+
   renderChrome() {
     const brand = this.activeBrand;
     const root = this.document.documentElement;
@@ -668,36 +700,6 @@ export class BrandWindowController {
     root.style.setProperty("--brandbrowser-accent", this.accent(brand));
     this.updateTitle();
     this.rail.render();
-    this.renderPill();
-  }
-
-  renderPill() {
-    const brand = this.activeBrand;
-    this.pill.hidden = !brand;
-    this.pill.replaceChildren();
-    if (!brand) {
-      return;
-    }
-    const name = this.element("span", "brandbrowser-pill-name");
-    name.textContent = brand.name;
-    this.pill.append(this.avatar(brand), name);
-    const handles = [...new Set((brand.socialTemplates ?? [])
-      .map(template => template.expectedHandle).filter(Boolean))];
-    if (handles.length) {
-      const handle = this.element("span", "brandbrowser-pill-handle");
-      handle.textContent = handles[0];
-      handle.title = handles.join(" · ");
-      this.pill.append(handle);
-    }
-    this.pillBadge = this.element("span", "brandbrowser-pill-status");
-    this.pill.append(this.pillBadge);
-    this.updatePillStatus();
-  }
-
-  updatePillStatus() {
-    if (this.activeBrand && this.pillBadge) {
-      this.pillBadge.replaceChildren(...this.badges(this.activeBrand, true));
-    }
   }
 
   avatar(brand) {
@@ -705,8 +707,11 @@ export class BrandWindowController {
     avatar.setAttribute("aria-hidden", "true");
     avatar.style.setProperty("--brandbrowser-avatar-accent", this.accent(brand));
     const initials = (brand.name ?? "").trim().split(/\s+/u).slice(0, 2)
-      .map(word => Array.from(word)[0] ?? "").join("").toLocaleUpperCase();
-    avatar.textContent = brand.icon || initials || "?";
+      .map(word => Array.from(word.toLocaleUpperCase())[0] ?? "").join("");
+    const icon = String(brand.icon ?? "").trim();
+    // Legacy container icon names such as "circle" fall back to initials.
+    const customSymbol = Array.from(icon).length <= 2 ? icon : "";
+    avatar.textContent = customSymbol || initials || "?";
     const url = this.avatarURL(brand.avatar);
     if (url) {
       const image = this.element("img");
@@ -770,7 +775,6 @@ export class BrandWindowController {
         }
         this.tabStatus = status;
         this.rail.updateStatus();
-        this.updatePillStatus();
       });
     }
   }
@@ -781,20 +785,18 @@ export class BrandWindowController {
     }
   }
 
-  badges(brand, routeOnly = false) {
+  badges(brand) {
     const status = this.backend.getBrandStatus?.(brand.uuid) ?? {};
     const tabs = this.tabStatus?.get(brand.uuid);
     const types = [];
-    if (!routeOnly) {
-      if (status.audio || tabs?.audio) {
-        types.push("audio");
-      }
-      if (status.capture || tabs?.capture) {
-        types.push("capture");
-      }
-      if (status.upload) {
-        types.push("upload");
-      }
+    if (status.audio || tabs?.audio) {
+      types.push("audio");
+    }
+    if (status.capture || tabs?.capture) {
+      types.push("capture");
+    }
+    if (status.upload) {
+      types.push("upload");
     }
     if (brand.route?.type && brand.route.type !== "direct") {
       const reported = status.vpn;
@@ -894,6 +896,9 @@ export class BrandWindowController {
     }
     this.destroyed = true;
     this.abort.abort();
+    try {
+      Services.prefs?.removeObserver?.(ACTIVE_THEME_PREF, this.activeThemeObserver);
+    } catch {}
     this.unsubscribe?.();
     this.titleObserver?.disconnect();
     this.window.cancelAnimationFrame(this.curtainFrame ?? 0);
@@ -910,6 +915,7 @@ export class BrandWindowController {
     }
     const root = this.document.documentElement;
     root.removeAttribute("brandbrowser-active");
+    root.removeAttribute("brandbrowser-tint-chrome");
     root.style.removeProperty("--brandbrowser-accent");
     if (this.document.title === this.renderedTitle) {
       this.document.title = this.baseTitle;

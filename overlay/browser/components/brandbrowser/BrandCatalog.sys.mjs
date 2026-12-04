@@ -21,6 +21,16 @@ const AVATAR_DIRECTORY = "avatars";
 const ROUTE_DIRECTORY = "routes";
 const BRAND_FILES_DIRECTORY = "brand-files";
 const DEFAULT_BRAND_NAME = "Default Brand";
+export const BRAND_COLOR_PALETTE = Object.freeze([
+  "#7c5cff",
+  "#00c2ff",
+  "#ff3d9a",
+  "#10c98f",
+  "#ff8a1e",
+  "#3b82f6",
+  "#f43f5e",
+  "#eab308",
+]);
 const CONTAINER_COLORS = [
   "blue",
   "turquoise",
@@ -81,6 +91,23 @@ function containerColorForBrand(name, accent) {
 function containerIconForBrand(icon) {
   let candidate = String(icon ?? "circle").toLowerCase();
   return CONTAINER_ICONS.has(candidate) ? candidate : "circle";
+}
+
+function isHexAccent(value) {
+  return typeof value === "string" && /^#[\da-f]{6}$/i.test(value);
+}
+
+export function nextBrandPaletteAccent(brands) {
+  const used = new Set(
+    brands.map((brand) => {
+      const accent = String(brand.accent ?? "").toLowerCase();
+      return isHexAccent(accent) ? accent : BRAND_COLOR_PALETTE[0];
+    }),
+  );
+  return (
+    BRAND_COLOR_PALETTE.find((color) => !used.has(color)) ??
+    BRAND_COLOR_PALETTE[brands.length % BRAND_COLOR_PALETTE.length]
+  );
 }
 
 function numericUserContextId(value) {
@@ -515,6 +542,9 @@ export const BrandCatalog = {
   async _save(draft, uuid = null) {
     const old = uuid ? await this.assertBrandWritable(uuid) : null;
     const brand = { ...old, ...draft };
+    if (old && draft.accent === undefined) {
+      brand.accent = old.accent;
+    }
     brand.uuid = old?.uuid ?? newBrandUuid();
     brand.name = String(brand.name ?? "").trim();
     if (!brand.name) {
@@ -536,9 +566,16 @@ export const BrandCatalog = {
     const position =
       old?.position ??
       Math.max(-1, ...this.getCachedBrands().map((b) => b.position)) + 1;
+    if (!old && !isHexAccent(brand.accent)) {
+      brand.accent = nextBrandPaletteAccent(
+        this.getCachedBrands().filter(
+          (candidate) => !this.isDeletionPendingCached(candidate.uuid),
+        ),
+      );
+    }
     const presentation = JSON.stringify({
       icon: brand.icon ?? "circle",
-      accent: brand.accent ?? "#0060df",
+      accent: brand.accent,
       avatar: brand.avatar || null,
       socialTemplates: brand.socialTemplates ?? [],
       pinned: !!brand.pinned,
