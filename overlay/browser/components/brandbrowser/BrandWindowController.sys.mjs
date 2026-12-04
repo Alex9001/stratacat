@@ -2,6 +2,7 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
+import { BrowserWindowTracker } from "resource:///modules/BrowserWindowTracker.sys.mjs";
 import { SessionStore } from "resource:///modules/sessionstore/SessionStore.sys.mjs";
 import { PrivateBrowsingUtils } from "resource://gre/modules/PrivateBrowsingUtils.sys.mjs";
 
@@ -10,7 +11,9 @@ const ACTIVE_BRAND_KEY = "brandbrowser-active-brand";
 const HIDDEN = "brand-hidden";
 const DEFAULT_ACCENT = "#7569e8";
 const CURTAIN_TIMEOUT_MS = 500;
-const NEW_TAB_COMMANDS = new Set(["cmd_newNavigatorTab", "cmd_newNavigatorTabNoEvent"]);
+const NEW_TAB_COMMANDS = new Set([
+  "cmd_newNavigatorTab", "cmd_newNavigatorTabNoEvent", "tabs-newtab-button", "new-tab-button",
+]);
 const REOPEN_COMMANDS = new Set(["History:UndoCloseTab", "History:RestoreLastClosedTabOrWindowOrSession"]);
 const controllers = new WeakMap();
 const initialBrands = new WeakMap();
@@ -50,6 +53,10 @@ const BADGES = {
  * hashed avatar to a trusted local URL.
  */
 export class BrandWindowController {
+  static forWindow(window) {
+    return controllers.get(window) ?? null;
+  }
+
   static async attach(window, backend, options) {
     if (PrivateBrowsingUtils.isWindowPrivate(window)) {
       return null;
@@ -88,6 +95,7 @@ export class BrandWindowController {
     this.abort = new window.AbortController();
     this.createdNodes = [];
     this.chromeReady = false;
+    this.hasExplicitBrandSwitch = false;
   }
 
   async init(initialBrandUuid) {
@@ -144,8 +152,25 @@ export class BrandWindowController {
     const saved = this.savedWindowBrand();
     const uuid = [initialBrandUuid, saved, this.brandOfTab(browser.selectedTab)]
       .find(candidate => this.isAvailable(candidate));
+    const targetUuid = uuid ?? this.availableBrands[0]?.uuid ?? null;
+    const selectedTab = browser.selectedTab;
+    const startupPlaceholder = browser.tabs.length === 1 &&
+      Number(selectedTab?.getAttribute("usercontextid")) === 0 &&
+      ["about:blank", "about:newtab"].includes(selectedTab?.linkedBrowser?.currentURI?.spec)
+      ? selectedTab : null;
     this.chromeReady = true;
-    this.switchBrand(uuid ?? this.availableBrands[0]?.uuid ?? null);
+    const switched = this.switchBrand(targetUuid, {
+      explicit: targetUuid !== null && targetUuid === initialBrandUuid,
+    });
+    if (switched && targetUuid !== null && startupPlaceholder &&
+        browser.selectedTab !== startupPlaceholder && browser.tabs.length > 1) {
+      browser.removeTab(startupPlaceholder, {
+        animate: false,
+        skipPermitUnload: true,
+        skipSessionStore: true,
+        closeWindowWithLastTab: false,
+      });
+    }
     this.renderChrome();
 
     this.unsubscribe = this.backend.subscribe?.(kind => {
@@ -255,9 +280,6 @@ export class BrandWindowController {
         this.contexts.set(id, brand.uuid);
       }
     }
-    if (this.chromeReady) {
-      this.restoreSessionBrand();
-    }
     for (const uuid of this.selectedTabs.keys()) {
       if (uuid !== null && !this.brandsByUuid.has(uuid)) {
         this.selectedTabs.delete(uuid);
@@ -265,7 +287,7 @@ export class BrandWindowController {
     }
     if (this.rail) {
       if (!this.isAvailable(this.active_brand_uuid)) {
-        this.switchBrand(this.availableBrands[0]?.uuid ?? null);
+        this.switchBrand(this.availableBrands[0]?.uuid ?? null, { explicit: false });
       }
       this.applyTabFilter();
       this.ensureSelectedTab();
@@ -283,12 +305,16 @@ export class BrandWindowController {
   }
 
   restoreSessionBrand() {
+    // Late session state may still contain a previous brand if its write failed.
+    if (!this.chromeReady || this.hasExplicitBrandSwitch) {
+      return false;
+    }
     const uuid = this.savedWindowBrand();
-    if (!this.chromeReady || !this.isAvailable(uuid) || uuid === this.active_brand_uuid) {
+    if (!this.isAvailable(uuid) || uuid === this.active_brand_uuid) {
       return false;
     }
     try {
-      return this.switchBrand(uuid);
+      return this.switchBrand(uuid, { explicit: false });
     } catch (error) {
       this.hideCurtain();
       this.run(() => {
@@ -340,7 +366,7 @@ export class BrandWindowController {
     return this.browser.addWebTab(safeURL, options);
   }
 
-  switchBrand(uuid, { newTab = false, url, focusURLBar = false } = {}) {
+  switchBrand(uuid, { newTab = false, url, focusURLBar = false, explicit = true } = {}) {
     if (this.destroyed || (uuid !== null && !this.isAvailable(uuid))) {
       this.hideCurtain();
       return false;
@@ -368,7 +394,7 @@ export class BrandWindowController {
       this.browser.selectedTab = tab;
       if (this.browser.selectedTab !== tab) {
         // Firefox may defer selection while showing its tab-sharing warning.
-        this.pendingSelection = { uuid, tab, focusURLBar };
+        this.pendingSelection = { uuid, tab, focusURLBar, explicit };
         this.hideCurtain();
         return false;
       }
@@ -379,7 +405,7 @@ export class BrandWindowController {
       this.selectingBrandTab = false;
     }
     try {
-      this.commitSelection(uuid, tab, focusURLBar);
+      this.commitSelection(uuid, tab, focusURLBar, explicit);
     } catch (error) {
       this.hideCurtain();
       throw error;
@@ -387,7 +413,7 @@ export class BrandWindowController {
     return true;
   }
 
-  commitSelection(uuid, tab, focusURLBar) {
+  commitSelection(uuid, tab, focusURLBar, explicit) {
     const changed = this.active_brand_uuid !== uuid;
     this.active_brand_uuid = uuid;
     this.applyTabFilter();
@@ -396,6 +422,7 @@ export class BrandWindowController {
       this.setCurtainTarget(tab);
     }
     if (changed) {
+      this.hasExplicitBrandSwitch ||= explicit;
       try {
         this.browser.clearMultiSelectedTabs();
       } catch {
@@ -454,12 +481,12 @@ export class BrandWindowController {
           break;
         }
         if (tab === this.pendingSelection?.tab) {
-          const { uuid, focusURLBar } = this.pendingSelection;
+          const { uuid, focusURLBar, explicit } = this.pendingSelection;
           this.pendingSelection = null;
           if ((uuid === null || this.isAvailable(uuid)) && this.belongsTo(tab, uuid)) {
             this.curtain.hidden = false;
             try {
-              this.commitSelection(uuid, tab, focusURLBar);
+              this.commitSelection(uuid, tab, focusURLBar, explicit);
             } catch (error) {
               this.hideCurtain();
               this.run(() => {
@@ -519,12 +546,15 @@ export class BrandWindowController {
     if (!this.activeBrand || event.defaultPrevented) {
       return;
     }
-    const id = event.target.getAttribute?.("command") ?? event.target.id;
-    if (NEW_TAB_COMMANDS.has(id) || REOPEN_COMMANDS.has(id)) {
+    const { target } = event;
+    const id = target?.getAttribute?.("command") || target?.id;
+    const newTab = NEW_TAB_COMMANDS.has(id) ||
+      target?.closest?.("#tabs-newtab-button, #new-tab-button");
+    if (newTab || REOPEN_COMMANDS.has(id)) {
       event.preventDefault();
       event.stopImmediatePropagation();
       if (!this.dialogs.isOpen) {
-        this.run(() => NEW_TAB_COMMANDS.has(id) ? this.newTab() : this.reopenTab());
+        this.run(() => newTab ? this.newTab() : this.reopenTab());
       }
     }
   }
@@ -807,8 +837,10 @@ export class BrandWindowController {
     }
     const args = Cc["@mozilla.org/supports-string;1"].createInstance(Ci.nsISupportsString);
     args.data = "about:blank";
-    const window = this.window.OpenBrowserWindow({ args });
-    if (window.closed) {
+    const window = typeof this.window.OpenBrowserWindow === "function"
+      ? this.window.OpenBrowserWindow({ args })
+      : BrowserWindowTracker.openWindow?.({ openerWindow: this.window, args });
+    if (!window || window.closed) {
       return;
     }
     initialBrands.set(window, uuid);
@@ -828,18 +860,10 @@ export class BrandWindowController {
       initialBrands.delete(window);
       return;
     }
-    const browser = window.gBrowser;
-    const initialTab = browser.tabs[0];
-    const controller = await BrandWindowController.attach(window, this.backend, {
+    await BrandWindowController.attach(window, this.backend, {
       contentBase: this.contentBase,
       localeResource: this.localeResource,
     });
-    if (!window.closed && controller?.belongsTo(browser.selectedTab, uuid) &&
-        initialTab?.isConnected && !initialTab.closing &&
-        Number(initialTab.getAttribute("usercontextid")) === 0 &&
-        initialTab.linkedBrowser?.currentURI?.spec === "about:blank") {
-      browser.removeTab(initialTab, { animate: false, skipSessionStore: true });
-    }
   }
 
   async pickFile(titleId, { folder = false, extension } = {}) {

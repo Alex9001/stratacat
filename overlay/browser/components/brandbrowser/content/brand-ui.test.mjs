@@ -279,6 +279,16 @@ class TestElement extends TestEventTarget {
     return false;
   }
 
+  closest(selector) {
+    const selectors = selector.split(",").map(part => part.trim());
+    for (let node = this; node; node = node.parentElement) {
+      if (selectors.includes("#" + node.id)) {
+        return node;
+      }
+    }
+    return null;
+  }
+
   setAttribute(name, value) {
     this.attributes.set(name, String(value));
   }
@@ -467,8 +477,8 @@ class TestBrowser extends TestEventTarget {
     }
     if (this._selectedTab === tab) {
       this._selectedTab = this.tabs[0] ?? null;
-      this.tabpanels.selectedIndex = 0;
     }
+    this.tabpanels.selectedIndex = this.tabs.indexOf(this._selectedTab);
   }
 
   hideTab(tab) {
@@ -597,6 +607,7 @@ function installTestGlobals() {
   const sessionStore = createSessionStore();
   globalThis.Services = services;
   globalThis.SessionStore = sessionStore;
+  globalThis.BrowserWindowTracker = {};
   globalThis.PrivateBrowsingUtils = { isWindowPrivate: () => false };
   globalThis.Cc = {
     "@mozilla.org/supports-string;1": {
@@ -611,9 +622,9 @@ installTestGlobals();
 const controllerSource = readFileSync(CONTROLLER_PATH, "utf8")
   .replace(/^import \{[^\n]+\n/gm, "")
   .replace("export class BrandWindowController", "class BrandWindowController") +
-  "\nglobalThis.__brandUiTestModule = { BrandWindowController, controllers, initialBrands };";
+  "\nglobalThis.__brandUiTestModule = { BrandWindowController, initialBrands };";
 vm.runInThisContext(controllerSource, { filename: CONTROLLER_PATH });
-const { BrandWindowController, controllers, initialBrands } = globalThis.__brandUiTestModule;
+const { BrandWindowController, initialBrands } = globalThis.__brandUiTestModule;
 
 function baseBrands() {
   return [
@@ -760,6 +771,41 @@ test("startup and brand switches update the UI when window state is unavailable"
   assert.equal(window.document.title, "[Beta] - Page title");
 });
 
+test("brand notifications and late window state preserve an explicit brand switch", async t => {
+  const { sessionStore } = installTestGlobals();
+  const window = createBrowserWindow();
+  const backend = createBackend();
+  let notify;
+  backend.subscribe = listener => {
+    notify = listener;
+    return () => {};
+  };
+  sessionStore.setCustomWindowValue(window, ACTIVE_KEY, "brand-a");
+  const controller = await BrandWindowController.attach(window, backend);
+  t.after(() => controller.destroy());
+
+  sessionStore.setCustomWindowValue(window, ACTIVE_KEY, "brand-b");
+  await controller.refreshBrands();
+  assert.equal(controller.active_brand_uuid, "brand-a");
+
+  sessionStore.setCustomWindowValue(window, ACTIVE_KEY, "brand-a");
+  sessionStore.setCustomWindowValue = () => {
+    throw new Error("SessionStore is not tracking this window");
+  };
+
+  assert.equal(controller.switchBrand("brand-b"), true);
+  const selected = window.gBrowser.selectedTab;
+  notify("brands");
+  await flushMicrotasks();
+  await controller.refreshTask;
+
+  assert.equal(controller.active_brand_uuid, "brand-b");
+  assert.equal(window.gBrowser.selectedTab, selected);
+  window.dispatchEvent(new TestEvent("SSWindowStateReady"));
+  assert.equal(controller.active_brand_uuid, "brand-b");
+  assert.equal(window.gBrowser.selectedTab, selected);
+});
+
 test("reopening a closed tab tolerates an untracked window", async t => {
   const { controller, browser, sessionStore } = await setupController();
   t.after(() => controller.destroy());
@@ -773,12 +819,38 @@ test("reopening a closed tab tolerates an untracked window", async t => {
   assert.equal(browser.selectedTab, selected);
 });
 
+test("initial brand attach removes a lone startup placeholder and preserves a web tab", async t => {
+  installTestGlobals();
+  for (const url of ["about:blank", "about:newtab", "https://unbranded.example/"]) {
+    const window = createBrowserWindow();
+    const browser = window.gBrowser;
+    const initial = browser.selectedTab;
+    initial.linkedBrowser.currentURI.spec = url;
+
+    assert.equal(BrandWindowController.forWindow(window), null);
+    const controller = await BrandWindowController.attach(window, createBackend());
+    t.after(() => controller.destroy());
+    assert.equal(BrandWindowController.forWindow(window), controller);
+    assert.equal(contextId(browser.selectedTab), 1);
+    if (url.startsWith("about:")) {
+      assert.deepEqual(browser.tabs, [browser.selectedTab]);
+      assert.equal(initial.isConnected, false);
+    } else {
+      assert.ok(browser.tabs.includes(initial));
+      assert.equal(initial.getAttribute("brand-hidden"), "true");
+      assert.equal(initial.hidden, false);
+    }
+    controller.destroy();
+    assert.equal(BrandWindowController.forWindow(window), null);
+  }
+});
+
 test("brand filtering uses only the brand-hidden attribute", async () => {
   const { controller, browser } = await setupController();
   const alpha = browser.tabs.find(tab => contextId(tab) === 1);
-  const unbranded = browser.tabs.find(tab => contextId(tab) === 0);
+  const unbranded = browser.addWebTab("https://unbranded.example/", { userContextId: 0 });
+  browser.tabContainer.dispatchEvent(new TestEvent("TabOpen", { target: unbranded }));
   assert.ok(alpha);
-  assert.ok(unbranded);
   assert.equal(alpha.getAttribute("brand-hidden"), null);
   assert.equal(unbranded.getAttribute("brand-hidden"), "true");
 
@@ -787,8 +859,34 @@ test("brand filtering uses only the brand-hidden attribute", async () => {
   assert.equal(beta.getAttribute("brand-hidden"), null);
   assert.equal(alpha.getAttribute("brand-hidden"), "true");
   assert.equal(alpha.hidden, false);
+  assert.equal(unbranded.hidden, false);
   assert.equal(browser.hideTabCalls, 0);
   controller.destroy();
+});
+
+test("new-tab commands on both Firefox buttons and their children use the active brand", async t => {
+  const { controller, window, browser } = await setupController();
+  t.after(() => controller.destroy());
+  assert.equal(controller.switchBrand("brand-b"), true);
+  const initialTabCount = browser.tabs.length;
+  for (const id of ["tabs-newtab-button", "new-tab-button"]) {
+    const button = controller.element("button");
+    button.id = id;
+    button.setAttribute("command", "");
+    const icon = controller.element("span");
+    button.append(icon);
+    for (const target of [button, icon]) {
+      const previous = browser.selectedTab;
+      const event = new TestEvent("command", { target });
+      window.dispatchEvent(event);
+      assert.equal(event.defaultPrevented, true);
+      assert.equal(event.__stopImmediatePropagation, true);
+      await flushMicrotasks();
+      assert.notEqual(browser.selectedTab, previous);
+      assert.equal(contextId(browser.selectedTab), 2);
+    }
+  }
+  assert.equal(browser.tabs.length, initialTabCount + 4);
 });
 
 test("switch curtain closes for missing browsers and non-matching tabs", async () => {
@@ -966,7 +1064,8 @@ test("brand editor retry after a post-save failure edits the saved brand", async
 test("openInNewWindow waits for startup, ignores document unload, and removes initial blank tab", async () => {
   const { controller, services, windows } = await setupController();
   const openedWindows = [];
-  controller.window.OpenBrowserWindow = () => {
+  controller.window.OpenBrowserWindow = ({ args }) => {
+    assert.equal(args.data, "about:blank");
     const opened = createBrowserWindow();
     openedWindows.push(opened);
     windows.push(opened);
@@ -991,7 +1090,7 @@ test("openInNewWindow waits for startup, ignores document unload, and removes in
   await openedPromise;
   assert.equal(settled, true);
   assert.equal(initialBrands.get(opened), undefined);
-  assert.ok(controllers.get(opened));
+  assert.ok(BrandWindowController.forWindow(opened));
   assert.equal(opened.gBrowser.tabs.some(tab => contextId(tab) === 0), false);
   const beta = opened.gBrowser.tabs.find(tab => contextId(tab) === 2);
   assert.ok(beta);
@@ -1003,10 +1102,32 @@ test("openInNewWindow waits for startup, ignores document unload, and removes in
   closing.closed = true;
   services.obs.notifyObservers(closing, "domwindowclosed");
   await closedPromise;
-  assert.equal(controllers.get(closing), undefined);
+  assert.equal(BrandWindowController.forWindow(closing), null);
 
-  controllers.get(opened)?.destroy();
+  BrandWindowController.forWindow(opened).destroy();
   controller.destroy();
+});
+
+test("openInNewWindow falls back to BrowserWindowTracker when the window opener is unavailable", async t => {
+  const { controller, services, window } = await setupController();
+  t.after(() => controller.destroy());
+  await controller.openInNewWindow("brand-b");
+
+  const opened = createBrowserWindow();
+  BrowserWindowTracker.openWindow = ({ openerWindow, args }) => {
+    assert.equal(openerWindow, window);
+    assert.equal(args.data, "about:blank");
+    return opened;
+  };
+  const openedPromise = controller.openInNewWindow("brand-b");
+  services.obs.notifyObservers(opened, "browser-delayed-startup-finished");
+  await openedPromise;
+
+  const attached = BrandWindowController.forWindow(opened);
+  assert.ok(attached);
+  t.after(() => attached.destroy());
+  assert.equal(attached.active_brand_uuid, "brand-b");
+  assert.deepEqual(opened.gBrowser.tabs.map(contextId), [2]);
 });
 
 test("drawer opens the active brand library, filters history, and reveals downloads", async () => {
@@ -1047,4 +1168,23 @@ test("drawer opens the active brand library, filters history, and reveals downlo
   await flushMicrotasks();
   assert.equal(revealed, "/tmp/brand-alpha");
   controller.destroy();
+});
+
+test("refreshing the open drawer without an active brand closes it without fetching", async t => {
+  const { controller, backend } = await setupController();
+  t.after(() => controller.destroy());
+  controller.drawer.toggle();
+  await flushMicrotasks();
+  assert.equal(controller.drawer.isOpen, true);
+  let requests = 0;
+  backend.getBrandLibrary = async () => {
+    requests++;
+  };
+  controller.active_brand_uuid = null;
+
+  await controller.drawer.refresh();
+
+  assert.equal(requests, 0);
+  assert.equal(controller.drawer.isOpen, false);
+  assert.equal(controller.drawer.root.inert, true);
 });

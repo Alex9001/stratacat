@@ -117,6 +117,10 @@ var BrandDrawer = class {
     }
     const { controller } = this;
     const brand = controller.activeBrand;
+    if (!brand) {
+      this.close(false);
+      return;
+    }
     const version = ++this.version;
     this.failed = false;
     this.render();
