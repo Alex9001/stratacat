@@ -82,15 +82,72 @@ add_task(async function glueLocksIsolationAndUrlbarPrefs() {
     ["permissions.isolateBy.userContext", true],
     ["signon.autofillForms", false],
     ["network.proxy.failover_direct", false],
+    ["network.trr.mode", 5],
     ["media.peerconnection.ice.default_address_only", true],
     ["media.peerconnection.ice.proxy_only_if_behind_proxy", true],
     ["browser.urlbar.suggest.openpage", false],
     ["browser.urlbar.suggest.bookmark", false],
     ["browser.urlbar.suggest.history", false],
     ["browser.urlbar.suggest.topsites", false],
+    ["browser.urlbar.suggest.engines", false],
+    ["browser.urlbar.quicksuggest.enabled", false],
+    ["browser.urlbar.quicksuggest.online.enabled", false],
+    ["browser.urlbar.trending.featureGate", false],
+    ["browser.urlbar.weather.featureGate", false],
+
+    ["browser.ml.enable", false],
+    ["browser.ml.chat.enabled", false],
+    ["browser.ml.chat.sidebar", false],
+    ["browser.ml.chat.page", false],
+    ["browser.ml.chat.menu", false],
+    ["browser.ml.chat.shortcuts", false],
+    ["browser.ml.linkPreview.enabled", false],
+    ["browser.smartwindow.enabled", false],
+    ["browser.tabs.groups.smart.enabled", false],
+    ["browser.tabs.groups.smart.userEnabled", false],
+    ["browser.preferences.aiControls", false],
+    ["browser.ai.control.default", "blocked"],
+    ["browser.ai.control.sidebarChatbot", "blocked"],
+    ["browser.ai.control.smartTabGroups", "blocked"],
+    ["browser.ai.control.linkPreviewKeyPoints", "blocked"],
+    ["browser.ai.control.smartWindow", "blocked"],
+    ["browser.ai.control.pdfjsAltText", "blocked"],
+    ["browser.ai.control.translations", "blocked"],
+    ["extensions.ml.enabled", false],
+    ["pdfjs.enableAltText", false],
+    ["pdfjs.enableAltTextModelDownload", false],
+    ["browser.translations.enable", false],
+
+    ["browser.preferences.experimental.hidden", true],
+    ["browser.preferences.moreFromMozilla", false],
+    ["nimbus.rollouts.enabled", false],
+    ["app.normandy.enabled", false],
+    ["app.shield.optoutstudies.enabled", false],
+    ["toolkit.telemetry.unified", false],
+    ["toolkit.telemetry.enabled", false],
+    ["toolkit.telemetry.archive.enabled", false],
+    ["datareporting.healthreport.uploadEnabled", false],
+    ["datareporting.policy.dataSubmissionEnabled", false],
+    ["datareporting.usage.uploadEnabled", false],
+    ["browser.ping-centre.telemetry", false],
+    ["browser.discovery.enabled", false],
+    ["extensions.pocket.enabled", false],
+    ["extensions.getAddons.showPane", false],
+    ["extensions.htmlaboutaddons.recommendations.enabled", false],
+    ["browser.shopping.experience2023.enabled", false],
+    ["browser.vpn_promo.enabled", false],
+    ["sidebar.main.tools", ""],
   ]) {
     ok(Services.prefs.prefIsLocked(name), `${name} is locked`);
-    is(Services.prefs.getBoolPref(name), expected);
+    let actual;
+    if (typeof expected === "boolean") {
+      actual = Services.prefs.getBoolPref(name);
+    } else if (typeof expected === "string") {
+      actual = Services.prefs.getStringPref(name);
+    } else {
+      actual = Services.prefs.getIntPref(name);
+    }
+    is(actual, expected, `${name} has the expected value`);
   }
   ok(
     !Services.prefs.prefIsLocked("signon.rememberSignons"),
