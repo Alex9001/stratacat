@@ -395,6 +395,28 @@ add_task(async function cyberBrandStudioIsRegisteredAsDefaultUnlockedTheme() {
   );
 });
 
+add_task(async function tabAndDistributionAddonDefaultsAreUnlocked() {
+  const defaultPrefs = Services.prefs.getDefaultBranch("");
+  is(
+    defaultPrefs.getBoolPref("browser.tabs.insertRelatedAfterCurrent"),
+    false,
+    "Related tabs are not inserted after the current tab by default",
+  );
+  ok(
+    !Services.prefs.prefIsLocked("browser.tabs.insertRelatedAfterCurrent"),
+    "Users can change where related tabs are inserted",
+  );
+  is(
+    defaultPrefs.getBoolPref("extensions.installDistroAddons"),
+    true,
+    "Distribution add-on installation is enabled by default",
+  );
+  ok(
+    !Services.prefs.prefIsLocked("extensions.installDistroAddons"),
+    "Distribution add-on installation is unlocked",
+  );
+});
+
 add_task(async function firefoxHomeDisabledAndNewTabsAreBlank() {
   const controller = await awaitBrandController();
   const userContextId = controller.activeBrand?.userContextId ?? 0;
