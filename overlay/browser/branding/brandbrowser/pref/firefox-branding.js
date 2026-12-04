@@ -173,6 +173,9 @@ pref("browser.contentblocking.report.hide_vpn_banner", true);
 pref("browser.contentblocking.report.vpn.enabled", false);
 pref("browser.contentblocking.report.show_mobile_app", false);
 
+// Use the standard Firefox User-Agent for addons.mozilla.org and social platforms.
+pref("general.useragent.compatMode.firefox", true);
+
 // Keep AMO installs available; only suppress Mozilla discovery and recommendation surfaces.
 pref("browser.discovery.enabled", false);
 pref("browser.discovery.containers.enabled", false);

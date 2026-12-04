@@ -77,6 +77,23 @@ add_task(async function replayTombstoneAndKeepUnrelatedBrand() {
 
 add_task(async function glueLocksIsolationAndUrlbarPrefs() {
   await awaitBrandController();
+  ok(
+    /\bFirefox\/\d+/.test(navigator.userAgent),
+    "User-Agent advertises Firefox for AMO compatibility",
+  );
+  ok(
+    !/BrandBrowser/.test(navigator.userAgent),
+    "User-Agent omits custom BrandBrowser token",
+  );
+  is(
+    Services.prefs.getBoolPref("extensions.webapi.enabled"),
+    true,
+    "AMO WebAPI is enabled",
+  );
+  ok(
+    window.AddonManagerPermissions.isHostPermitted("addons.mozilla.org"),
+    "addons.mozilla.org can use mozAddonManager",
+  );
   for (const [name, expected] of [
     ["privacy.userContext.enabled", true],
     ["permissions.isolateBy.userContext", true],
