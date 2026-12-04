@@ -27,7 +27,6 @@ const locks = {
   "layout.css.visited_links_enabled": false,
   "browser.zoom.siteSpecific": false,
   "signon.autofillForms": false,
-  "signon.rememberSignons": false,
   "network.proxy.failover_direct": false,
   "network.proxy.allow_hijacking_localhost": false,
   "network.proxy.socks_remote_dns": true,
@@ -37,7 +36,8 @@ const locks = {
   "network.prefetch-next": false,
   "network.predictor.enabled": false,
   "network.http.speculative-parallel-limit": 0,
-  "media.peerconnection.ice.proxy_only": true,
+  "media.peerconnection.ice.default_address_only": true,
+  "media.peerconnection.ice.proxy_only_if_behind_proxy": true,
   "media.peerconnection.ice.no_host": true,
   "browser.urlbar.suggest.openpage": false,
   "browser.urlbar.suggest.bookmark": false,
@@ -111,6 +111,9 @@ export const BrandBrowserGlue = {
       );
     }
     return this._windows.get(win);
+  },
+  getWindowController(win) {
+    return this._windows.get(win) ?? null;
   },
   shutdown() {
     return (this._shutdownPromise ??= this._shutdown());

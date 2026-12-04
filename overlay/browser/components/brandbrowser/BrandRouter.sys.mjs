@@ -205,7 +205,14 @@ export const BrandRouter = {
 
   handleEvent(event) {
     const tab = event.target;
-    const win = tab.ownerGlobal;
+    const win =
+      tab?.ownerGlobal ??
+      tab?.documentGlobal ??
+      tab?.ownerDocument?.defaultView ??
+      event.currentTarget;
+    if (!win || typeof win !== "object") {
+      return;
+    }
     const id = contextIdFromBrowserLike(tab);
     if (event.type === "TabOpen" && this.isContextBlocked(id)) {
       try {
@@ -277,7 +284,8 @@ export const BrandRouter = {
   activeWindowUserContextId(window = null) {
     let browserWindow = window ?? Services.wm.getMostRecentBrowserWindow();
     let tab = browserWindow?.gBrowser?.selectedTab;
-    return contextIdFromBrowserLike(tab);
+    const id = contextIdFromBrowserLike(tab);
+    return this.isContextBlocked(id) ? 0 : id;
   },
 
   getWindowUserContextId(win) {
