@@ -16,10 +16,30 @@ die() {
 # shellcheck source=../upstream.lock
 source "$repo_dir/upstream.lock"
 archive="$build_dir/downloads/$UPSTREAM_TARBALL"
+ublock_xpi="$build_dir/downloads/$UBLOCK_ORIGIN_XPI"
 
 verify_archive() {
     printf '%s  %s\n' "$UPSTREAM_SHA256" "$1" | sha256sum --check --status
 }
+
+verify_ublock_xpi() {
+    printf '%s  %s\n' "$UBLOCK_ORIGIN_SHA256" "$1" | sha256sum --check --status
+}
+
+ensure_ublock_xpi() (
+    if [[ -f "$ublock_xpi" ]] && verify_ublock_xpi "$ublock_xpi"; then
+        return 0
+    fi
+
+    mkdir -p -- "$(dirname -- "$ublock_xpi")"
+    local download
+    download=$(mktemp "$(dirname -- "$ublock_xpi")/$UBLOCK_ORIGIN_XPI.part.XXXXXXXX")
+    trap 'rm -f -- "$download"' EXIT
+    curl --fail --location --silent --show-error --retry 3 --output "$download" "$UBLOCK_ORIGIN_URL" ||
+        die "Failed to download $UBLOCK_ORIGIN_XPI"
+    verify_ublock_xpi "$download" || die "SHA-256 mismatch for $UBLOCK_ORIGIN_XPI"
+    mv -fT -- "$download" "$ublock_xpi"
+)
 
 select_source() {
     local series="$patch_dir/series" patch patch_id

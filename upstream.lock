@@ -7,3 +7,9 @@ UPSTREAM_TARBALL=firefox-153.8.0esr.source.tar.xz
 UPSTREAM_URL=https://releases.mozilla.org/pub/firefox/releases/153.8.0esr/source/firefox-153.8.0esr.source.tar.xz
 UPSTREAM_SHA256=824d5e0bbcae30825ee4ec3267d21018b01d33ac2fda50065de8c41153d4ec85
 UPSTREAM_EXTRACTED_DIR=firefox-153.8.0
+
+UBLOCK_ORIGIN_ID="uBlock0@raymondhill.net"
+UBLOCK_ORIGIN_VERSION="1.77.4"
+UBLOCK_ORIGIN_XPI="uBlock0@raymondhill.net.xpi"
+UBLOCK_ORIGIN_URL="https://addons.mozilla.org/firefox/downloads/file/5316374/ublock_origin-1.77.4.xpi"
+UBLOCK_ORIGIN_SHA256="5ffd52b863d5a02a639423e90252f7a7f8866c5599e360970f4d1f69dfc4b74a"
