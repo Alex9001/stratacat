@@ -180,6 +180,18 @@ add_task(async function glueLocksIsolationAndUrlbarPrefs() {
 });
 
 add_task(async function cyberBrandStudioIsRegisteredAsDefaultUnlockedTheme() {
+  await awaitBrandController();
+  const { AddonManager } = ChromeUtils.importESModule(
+    "resource://gre/modules/AddonManager.sys.mjs",
+  );
+  const addon = await AddonManager.getAddonByID("cyber-brand@cyberbrand.net");
+  ok(addon, "CYBER BRAND Studio is installed");
+  is(
+    addon?.name,
+    "CYBER BRAND Studio",
+    "The installed theme has the expected name",
+  );
+  is(addon?.isActive, true, "CYBER BRAND Studio is active");
   const { BuiltInThemeConfig } = ChromeUtils.importESModule(
     "resource:///modules/BuiltInThemeConfig.sys.mjs",
   );

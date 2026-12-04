@@ -12,6 +12,8 @@ import { BrandTunnelManager } from "resource:///modules/brandbrowser/BrandTunnel
 
 const lazy = {};
 ChromeUtils.defineESModuleGetters(lazy, {
+  AddonManager: "resource://gre/modules/AddonManager.sys.mjs",
+  BuiltInThemes: "resource:///modules/BuiltInThemes.sys.mjs",
   BrandUrlbarProvider:
     "resource:///modules/brandbrowser/BrandUrlbarProvider.sys.mjs",
   BrandWindowController:
@@ -144,6 +146,34 @@ export const BrandBrowserGlue = {
       this._provider = lazy.BrandUrlbarProvider;
       this._provider.register();
     });
+    await attempt("DefaultTheme", () => this._ensureDefaultTheme());
+  },
+  async _ensureDefaultTheme() {
+    const appliedPref = "brandbrowser.defaultThemeApplied";
+    if (Services.prefs.getBoolPref(appliedPref, false)) {
+      return;
+    }
+    const themeId = "cyber-brand@cyberbrand.net";
+    const activeThemeId = Services.prefs.getStringPref(
+      "extensions.activeThemeID",
+      "default-theme@mozilla.org",
+    );
+    if (
+      activeThemeId !== "default-theme@mozilla.org" &&
+      activeThemeId !== themeId
+    ) {
+      Services.prefs.setBoolPref(appliedPref, true);
+      return;
+    }
+    await lazy.AddonManager.readyPromise;
+    await lazy.BuiltInThemes.ensureBuiltInThemes();
+    const addon = await lazy.AddonManager.getAddonByID(themeId);
+    if (addon && !addon.isActive) {
+      await addon.enable();
+    }
+    if (addon?.isActive) {
+      Services.prefs.setBoolPref(appliedPref, true);
+    }
   },
   observe(win, topic) {
     if (topic === windowTopic) {
