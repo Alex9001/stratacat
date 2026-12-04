@@ -157,6 +157,10 @@ class TestStyle {
     this.properties.set(name, String(value));
   }
 
+  getPropertyValue(name) {
+    return this.properties.get(name) ?? "";
+  }
+
   removeProperty(name) {
     this.properties.delete(name);
   }
@@ -543,10 +547,100 @@ function loadUiFile(url, ui) {
   const source = readFileSync(path.join(CONTENT_DIR, file), "utf8");
   const className = file.match(/^brand-(rail|dialogs|drawer)\.js$/)?.[1];
   const exportName = { rail: "BrandRail", dialogs: "BrandDialogs", drawer: "BrandDrawer" }[className];
-  const context = vm.createContext({ ui });
+  const context = vm.createContext({
+    ui,
+    ChromeUtils: {
+      importESModule(specifier) {
+        assert.equal(specifier, "resource:///modules/brandbrowser/BrandCatalog.sys.mjs");
+        return loadCatalog();
+      },
+    },
+  });
   vm.runInContext(`${source}\nui.${exportName} = ${exportName};`, context, {
     filename: path.join(CONTENT_DIR, file),
   });
+}
+
+function loadCatalog() {
+  const catalogPath = path.resolve(CONTENT_DIR, "../BrandCatalog.sys.mjs");
+  const source = readFileSync(catalogPath, "utf8")
+    .replace(/^import\s+[\s\S]*?from\s+"[^"]+";\n/gm, "")
+    .replace(/^export\s+/gm, "");
+  const identityService = {
+    _dataReady: false,
+    ensureDataReady() {
+      this._dataReady = true;
+    },
+    getPublicIdentities() {
+      return [];
+    },
+    getPrivateUserContextIds() {
+      return [];
+    },
+    ensureBrandIdentity() {},
+    async flushNow() {},
+    remove() {},
+  };
+  let uuidCounter = 0;
+  const context = vm.createContext({
+    ChromeUtils: {
+      defineESModuleGetters(target, specs) {
+        for (const key of Object.keys(specs)) {
+          Object.defineProperty(target, key, {
+            get: () => key === "ContextualIdentityService" ? identityService : {},
+          });
+        }
+      },
+    },
+    Services: {
+      uuid: {
+        generateUUID() {
+          const uuid = ++uuidCounter;
+          return { toString: () => `{test-uuid-${uuid}}` };
+        },
+      },
+      prefs: {
+        getStringPref: (_name, fallback = "") => fallback,
+        setStringPref() {},
+        savePrefFile() {},
+      },
+      obs: { notifyObservers() {} },
+    },
+    PathUtils: {
+      profileDir: "/tmp/brand-catalog-test",
+      join: (...parts) => parts.join("/"),
+    },
+    CATALOG_DDL: "",
+    allocateNextUserContextId() {
+      return 6;
+    },
+    console,
+  });
+  vm.runInContext(
+    `${source}\nthis.__catalogTestModule = { BRAND_COLOR_PALETTE, nextBrandPaletteAccent, BrandCatalog };`,
+    context,
+    { filename: catalogPath },
+  );
+  return context.__catalogTestModule;
+}
+
+async function saveBrandPresentation(catalog, cachedBrands, draft = {}, uuid, retiredContextIds = []) {
+  const presentations = [];
+  catalog._db = {
+    executeTransaction: async operation => operation(),
+    execute: async (sql, params = {}) => {
+      if (sql.includes("INSERT OR REPLACE INTO brand_rail")) {
+        presentations.push(JSON.parse(params.presentation));
+      }
+      return [];
+    },
+  };
+  catalog._brandCache = new Map(cachedBrands.map(brand => [brand.uuid, brand]));
+  catalog._retiredContextIds = new Set(retiredContextIds);
+  catalog._refresh = async () => {};
+  catalog.notifyListeners = () => {};
+  await catalog._save({ name: "Test Brand", ...draft }, uuid);
+  return presentations.at(-1);
 }
 
 function createSessionStore() {
@@ -574,7 +668,44 @@ function createSessionStore() {
 function installTestGlobals() {
   const windows = [];
   const observerListeners = new Map();
+  const prefValues = new Map([["extensions.activeThemeID", "cyber-brand@cyberbrand.net"]]);
+  const prefObservers = [];
+  const notifyPrefObservers = name => {
+    for (const { observed, observer } of [...prefObservers]) {
+      if (observed !== name) {
+        continue;
+      }
+      if (typeof observer === "function") {
+        observer(null, "nsPref:changed", name);
+      } else {
+        observer.observe?.(null, "nsPref:changed", name);
+      }
+    }
+  };
   const services = {
+    prefs: {
+      getStringPref(name, fallback = "") {
+        return prefValues.has(name) ? prefValues.get(name) : fallback;
+      },
+      setStringPref(name, value) {
+        prefValues.set(name, String(value));
+        notifyPrefObservers(name);
+      },
+      addObserver(name, observer) {
+        if (!prefObservers.some(entry => entry.observed === name && entry.observer === observer)) {
+          prefObservers.push({ observed: name, observer });
+        }
+      },
+      removeObserver(name, observer) {
+        const index = prefObservers.findIndex(entry => entry.observed === name && entry.observer === observer);
+        if (index !== -1) {
+          prefObservers.splice(index, 1);
+        }
+      },
+      observerCount() {
+        return prefObservers.length;
+      },
+    },
     obs: {
       addObserver(observer, topic) {
         if (!observerListeners.has(topic)) {
@@ -752,7 +883,7 @@ test("startup and brand switches update the UI when window state is unavailable"
   t.after(() => controller.destroy());
   assert.equal(controller.active_brand_uuid, "brand-a");
   assert.equal(window.document.title, "[Alpha]");
-  assert.match(controller.pill.textContent, /Alpha/);
+  assert.equal(window.document.getElementById("brandbrowser-active-pill"), null);
 
   controller.drawer.toggle();
   controller.drawer.search.value = "Alpha history";
@@ -767,7 +898,8 @@ test("startup and brand switches update the UI when window state is unavailable"
   assert.equal(clearAttempts, 1);
   assert.deepEqual(writes, ["brand-a", "brand-b"]);
   assert.equal(controller.drawer.search.value, "");
-  assert.match(controller.pill.textContent, /Beta/);
+  assert.equal(window.document.getElementById("brandbrowser-active-pill"), null);
+  assert.equal(window.document.documentElement.style.getPropertyValue("--brandbrowser-accent"), "#16877c");
   assert.equal(window.document.title, "[Beta] - Page title");
 });
 
@@ -990,7 +1122,230 @@ test("TabSelect hides the curtain if committing a deferred selection fails", asy
   assert.equal(controller.dialogs.isOpen, true);
 });
 
-test("Brand Browser chrome uses Firefox sidebar theme tokens and hides Firefox View", () => {
+test("catalog palette chooses distinct studio colors and cycles by brand count", async () => {
+  const {
+    BRAND_COLOR_PALETTE,
+    nextBrandPaletteAccent,
+    BrandCatalog: catalog,
+  } = loadCatalog();
+  assert.deepEqual([...BRAND_COLOR_PALETTE], [
+    "#7c5cff",
+    "#00c2ff",
+    "#ff3d9a",
+    "#10c98f",
+    "#ff8a1e",
+    "#3b82f6",
+    "#f43f5e",
+    "#eab308",
+  ]);
+  assert.equal(nextBrandPaletteAccent([]), "#7c5cff");
+  assert.equal(
+    nextBrandPaletteAccent([{ accent: "#7c5cff" }, { accent: "#00c2ff" }]),
+    "#ff3d9a",
+  );
+  const cachedBrands = accents => accents.map((accent, index) => ({
+    uuid: "cached-" + index,
+    name: "Cached " + index,
+    userContextId: 20 + index,
+    position: index,
+    accent,
+  }));
+  const allUsed = BRAND_COLOR_PALETTE.map(accent => ({ accent }));
+  assert.equal(nextBrandPaletteAccent(allUsed), "#7c5cff");
+  assert.equal(nextBrandPaletteAccent([...allUsed, { accent: "#123456" }]), "#00c2ff");
+  assert.equal(nextBrandPaletteAccent([{ accent: "blue" }]), "#00c2ff");
+
+  assert.equal((await saveBrandPresentation(catalog, [])).accent, "#7c5cff");
+  assert.equal(
+    (await saveBrandPresentation(catalog, cachedBrands(["#7C5CFF", "#00c2ff"]))).accent,
+    "#ff3d9a",
+  );
+  assert.equal(
+    (await saveBrandPresentation(catalog, cachedBrands(BRAND_COLOR_PALETTE))).accent,
+    "#7c5cff",
+  );
+  assert.equal(
+    (await saveBrandPresentation(catalog, cachedBrands([...BRAND_COLOR_PALETTE, "#123456"]))).accent,
+    "#00c2ff",
+  );
+  assert.equal((await saveBrandPresentation(catalog, [], { accent: "#123456" })).accent, "#123456");
+  assert.equal((await saveBrandPresentation(catalog, [], { accent: "blue" })).accent, "#7c5cff");
+  assert.equal(
+    (await saveBrandPresentation(catalog, cachedBrands(["blue"]))).accent,
+    "#00c2ff",
+    "a legacy non-hex accent reserves the first palette color",
+  );
+  const retiredBrands = cachedBrands(["#7c5cff"]);
+  assert.equal(
+    (await saveBrandPresentation(catalog, retiredBrands, {}, undefined, [retiredBrands[0].userContextId])).accent,
+    "#7c5cff",
+    "a color retired with a pending deletion remains available for a new brand",
+  );
+  const legacyBrands = cachedBrands(["blue"]);
+  catalog.assertBrandWritable = async uuid => catalog.getCachedBrand(uuid);
+  assert.equal(
+    (await saveBrandPresentation(catalog, legacyBrands, {}, legacyBrands[0].uuid)).accent,
+    "blue",
+  );
+  assert.equal(
+    (await saveBrandPresentation(catalog, legacyBrands, { accent: undefined }, legacyBrands[0].uuid)).accent,
+    "blue",
+    "an undefined editor accent preserves the saved accent",
+  );
+});
+
+test("active brand tint tracks brand switches and theme preference changes", async t => {
+  const { controller, window, services } = await setupController();
+  t.after(() => controller.destroy());
+  const root = window.document.documentElement;
+  assert.equal(root.hasAttribute("brandbrowser-active"), true);
+  assert.equal(root.hasAttribute("brandbrowser-tint-chrome"), true);
+  assert.equal(root.style.getPropertyValue("--brandbrowser-accent"), "#7569e8");
+  assert.equal(services.prefs.observerCount(), 1);
+
+  assert.equal(controller.switchBrand("brand-b"), true);
+  assert.equal(root.style.getPropertyValue("--brandbrowser-accent"), "#16877c");
+  assert.equal(root.hasAttribute("brandbrowser-tint-chrome"), true);
+
+  services.prefs.setStringPref("extensions.activeThemeID", "third-party@example.com");
+  assert.equal(root.hasAttribute("brandbrowser-tint-chrome"), false);
+  for (const theme of [
+    "firefox-compact-dark@mozilla.org",
+    "firefox-compact-light@mozilla.org",
+    "default-theme@mozilla.org",
+  ]) {
+    services.prefs.setStringPref("extensions.activeThemeID", theme);
+    assert.equal(root.hasAttribute("brandbrowser-tint-chrome"), true, theme);
+  }
+
+  controller.destroy();
+  assert.equal(services.prefs.observerCount(), 0);
+  assert.equal(root.hasAttribute("brandbrowser-tint-chrome"), false);
+  assert.equal(root.hasAttribute("brandbrowser-active"), false);
+  assert.equal(root.style.getPropertyValue("--brandbrowser-accent"), "");
+  controller.activeThemeObserver.observe(null, "nsPref:changed", "extensions.activeThemeID");
+  assert.equal(root.hasAttribute("brandbrowser-tint-chrome"), false, "late preference notifications are ignored");
+});
+
+test("chrome tint setup tolerates a missing or partial preference service", async () => {
+  for (const [prefs, tint] of [
+    [undefined, false],
+    [{}, false],
+    [{ getStringPref: () => "default-theme@mozilla.org" }, true],
+  ]) {
+    const mocks = installTestGlobals();
+    mocks.services.prefs = prefs;
+    const window = createBrowserWindow();
+    mocks.windows.push(window);
+    const controller = new BrandWindowController(window, createBackend());
+    try {
+      await controller.init();
+      assert.equal(window.document.documentElement.hasAttribute("brandbrowser-tint-chrome"), tint);
+    } finally {
+      controller.destroy();
+    }
+  }
+});
+
+test("rail avatars ignore legacy container icons and use crisp monograms", async t => {
+  const { controller } = await setupController();
+  t.after(() => controller.destroy());
+  for (const icon of [
+    "circle",
+    "briefcase",
+    "dollar",
+    "fence",
+    "gift",
+    "vacation",
+    "food",
+    "fruit",
+    "pet",
+    "tree",
+    "chill",
+    "cart",
+    "travel",
+  ]) {
+    assert.equal(
+      controller.avatar({ name: "Delta Bravo", icon, accent: "#7c5cff" }).textContent,
+      "DB",
+      `${icon} falls back to initials`,
+    );
+  }
+  assert.equal(controller.avatar({ name: "Delta Bravo", icon: "★", accent: "#7c5cff" }).textContent, "★");
+  assert.equal(controller.avatar({ name: "Delta Bravo", icon: "◆", accent: "#7c5cff" }).textContent, "◆");
+  assert.equal(controller.avatar({ name: "Delta Bravo", icon: "sparkle", accent: "#7c5cff" }).textContent, "DB");
+  const avatar = "data:image/png;base64,iVBORw0KGgo=";
+  assert.equal(controller.avatar({ name: "Delta Bravo", icon: "circle", avatar }).children[0].src, avatar);
+});
+
+test("brand editor normalizes legacy container icons to monograms", async t => {
+  const { controller } = await setupController({
+    brands: [{ uuid: "brand-a", name: "Alpha", userContextId: 1, accent: "#7c5cff", icon: "circle" }],
+  });
+  t.after(() => controller.destroy());
+
+  controller.dialogs.openEditor(controller.brands[0]);
+  const dialog = controller.dialogs.dialog;
+  assert.ok(dialog?.open);
+  const icon = findElement(dialog, element => element.localName === "select");
+  assert.ok(icon);
+  assert.equal(icon.value, "");
+  assert.equal(icon.children.some(option => option.value === "circle"), false);
+  assert.equal(icon.children[0].getAttribute("data-l10n-id"), "brandbrowser-icon-monogram");
+});
+
+test("brand editor pre-fills distinct palette colors and synchronizes color controls", async t => {
+  const { controller, backend } = await setupController({
+    brands: [
+      { uuid: "brand-a", name: "Alpha", userContextId: 1, accent: "#7c5cff" },
+      { uuid: "brand-b", name: "Beta", userContextId: 2, accent: "#00c2ff" },
+    ],
+  });
+  t.after(() => controller.destroy());
+
+  controller.dialogs.openEditor();
+  const dialog = controller.dialogs.dialog;
+  assert.ok(dialog?.open);
+  const color = findElement(dialog, element =>
+    element.localName === "input" && element.type === "text" && element.pattern === "#[0-9a-fA-F]{6}"
+  );
+  const picker = findElement(dialog, element => element.localName === "input" && element.type === "color");
+  assert.ok(color);
+  assert.ok(picker);
+  assert.equal(color.value, "#ff3d9a");
+  assert.equal(picker.value, "#ff3d9a");
+
+  const swatches = descendants(dialog).filter(element => element.classList.contains("brandbrowser-swatch"));
+  assert.equal(swatches.length, 8);
+  assert.deepEqual(swatches.map(swatch => swatch.getAttribute("data-l10n-id")), [
+    "brandbrowser-color-violet",
+    "brandbrowser-color-cyan",
+    "brandbrowser-color-pink",
+    "brandbrowser-color-emerald",
+    "brandbrowser-color-orange",
+    "brandbrowser-color-blue",
+    "brandbrowser-color-rose",
+    "brandbrowser-color-yellow",
+  ]);
+
+  swatches[4].click();
+  assert.equal(color.value, "#ff8a1e");
+  assert.equal(picker.value, "#ff8a1e");
+  picker.value = "#10c98f";
+  picker.dispatchEvent(new TestEvent("input"));
+  assert.equal(color.value, "#10c98f");
+  color.value = "#3b82f6";
+  color.dispatchEvent(new TestEvent("input"));
+  assert.equal(picker.value, "#3b82f6");
+  const name = findElement(dialog, element => element.autofocus);
+  name.value = "Custom accent";
+  findElement(dialog, element => element.localName === "form")
+    .dispatchEvent(new TestEvent("submit"));
+  await flushMicrotasks();
+  assert.equal(backend.state.brands.at(-1).accent, "#3b82f6");
+});
+
+test("Brand Browser chrome uses sidebar theme tokens, tinting, and hidden stock buttons", () => {
   const css = readFileSync(path.join(CONTENT_DIR, "brandbrowser.css"), "utf8");
   for (const token of [
     "--sidebar-background-color",
@@ -1006,11 +1361,10 @@ test("Brand Browser chrome uses Firefox sidebar theme tokens and hides Firefox V
     '[lwt-sidebar="light"]',
     '[lwt-sidebar="dark"]',
     ":-moz-window-inactive",
-    "linear-gradient(var(--brandbrowser-button-hover)",
   ]) {
     assert.ok(css.includes(required), `includes ${required}`);
   }
-  assert.match(css, /#firefox-view-button\s*\{\s*display:\s*none\s*!important\s*;/);
+  assert.match(css, /#firefox-view-button,\s*#alltabs-button\s*\{\s*display:\s*none\s*!important\s*;/);
 
   const extractRuleBody = pattern => {
     const match = pattern.exec(css);
@@ -1030,13 +1384,13 @@ test("Brand Browser chrome uses Firefox sidebar theme tokens and hides Firefox V
     assert.fail(`unterminated rule matching ${pattern}`);
   };
 
-  const railAndPillRule = extractRuleBody(/#brandbrowser-rail,\s*#brandbrowser-active-pill\s*\{/);
-  assert.match(railAndPillRule, /--brandbrowser-badge-ring:\s*var\(--toolbar-background-color,\s*var\(--toolbox-background-color,\s*Canvas\)\);/);
-  assert.match(railAndPillRule, /color:\s*inherit;/);
-  assert.match(railAndPillRule, /color-scheme:\s*var\(--toolbar-color-scheme,\s*inherit\);/);
-  assert.doesNotMatch(railAndPillRule, /background-color\s*:/);
-  assert.doesNotMatch(railAndPillRule, /--sidebar-text-color/);
-  assert.doesNotMatch(railAndPillRule, /lwt-sidebar/);
+  const railTokenRule = extractRuleBody(/#brandbrowser-rail\s*\{\s*--brandbrowser-border/);
+  assert.match(railTokenRule, /--brandbrowser-badge-ring:\s*var\(--toolbar-background-color,\s*var\(--toolbox-background-color,\s*Canvas\)\);/);
+  assert.match(railTokenRule, /color:\s*inherit;/);
+  assert.match(railTokenRule, /color-scheme:\s*var\(--toolbar-color-scheme,\s*inherit\);/);
+  assert.doesNotMatch(railTokenRule, /background-color\s*:/);
+  assert.doesNotMatch(railTokenRule, /--sidebar-text-color/);
+  assert.doesNotMatch(railTokenRule, /lwt-sidebar/);
 
   const panelRule = extractRuleBody(/\.brandbrowser-dialog,\s*\.brandbrowser-drawer\s*\{/);
   for (const required of [
@@ -1053,7 +1407,7 @@ test("Brand Browser chrome uses Firefox sidebar theme tokens and hides Firefox V
     assert.ok(panelRule.includes(required), `panel rule includes ${required}`);
   }
 
-  const railRule = extractRuleBody(/^#brandbrowser-rail\s*\{/m);
+  const railRule = extractRuleBody(/^#brandbrowser-rail\s*\{\s*box-sizing/m);
   assert.match(railRule, /background-color:\s*transparent;/);
   assert.doesNotMatch(css, /--brandbrowser-rail-bg/);
 
@@ -1080,10 +1434,82 @@ test("Brand Browser chrome uses Firefox sidebar theme tokens and hides Firefox V
     css,
     /@media\s+-moz-pref\("sidebar\.verticalTabs"\)\s*\{\s*#brandbrowser-rail\s*\{\s*color-scheme:\s*inherit;\s*\}\s*\}/
   );
-  assert.match(css, /#brandbrowser-active-pill\s*\{[^}]*background-color:\s*color-mix\(in srgb,\s*var\(--brandbrowser-accent\)\s+19%,\s*transparent\);[^}]*color:\s*inherit;[^}]*color-scheme:\s*var\(--toolbar-color-scheme,\s*inherit\);[^}]*text-shadow:\s*none\s*;/);
-  assert.match(css, /:root\[lwtheme\]\s+#brandbrowser-active-pill\s*\{\s*color-scheme:\s*var\(--toolbar-color-scheme,\s*inherit\);\s*\}/);
-  assert.match(css, /#brandbrowser-active-pill:hover\s*\{\s*background-image:\s*linear-gradient\(var\(--brandbrowser-button-hover\),\s*var\(--brandbrowser-button-hover\)\)\s*;/);
-  assert.match(css, /#brandbrowser-active-pill:active\s*\{\s*background-image:\s*linear-gradient\(var\(--brandbrowser-button-active\),\s*var\(--brandbrowser-button-active\)\)\s*;/);
+  assert.doesNotMatch(css, /brandbrowser-active-pill/);
+  for (const required of [
+    ":root[brandbrowser-active][brandbrowser-tint-chrome]",
+    "@property --brandbrowser-accent",
+    "transition: --brandbrowser-accent 200ms ease",
+    "[lwtheme-brighttext]",
+    "radial-gradient(",
+    "#navigator-toolbox,",
+    "#brandbrowser-rail {",
+    "#nav-bar {",
+    ".tab-background[selected]",
+    "#urlbar[focused] #urlbar-background",
+    "backdrop-filter: blur(18px) saturate(1.35);",
+    "prefers-reduced-motion: reduce",
+    "forced-colors: active",
+  ]) {
+    assert.ok(css.includes(required), `includes chrome tint fragment ${required}`);
+  }
+
+  const baseTintRule = extractRuleBody(/:root\[brandbrowser-active\]\[brandbrowser-tint-chrome\]\s+#navigator-toolbox,\s*:root\[brandbrowser-active\]\[brandbrowser-tint-chrome\]\s+#brandbrowser-rail\s*\{/);
+  assert.match(baseTintRule, /radial-gradient\(/);
+  assert.match(baseTintRule, /linear-gradient\(135deg/);
+  assert.doesNotMatch(baseTintRule, /background-color\s*:/);
+
+  const opaqueTintRule = extractRuleBody(/:root:not\(\[lwtheme\]\)\[brandbrowser-active\]\[brandbrowser-tint-chrome\]\s+#navigator-toolbox,\s*:root:not\(\[lwtheme\]\)\[brandbrowser-active\]\[brandbrowser-tint-chrome\]\s+#brandbrowser-rail\s*\{/);
+  assert.match(opaqueTintRule, /background-color:\s*color-mix\(in srgb, var\(--brandbrowser-tint-ink\) 12%, var\(--brandbrowser-tint-surface\)\);/);
+
+  const lightweightTintRule = extractRuleBody(/:root\[lwtheme\]\[brandbrowser-active\]\[brandbrowser-tint-chrome\]\s+#navigator-toolbox,\s*:root\[lwtheme\]\[brandbrowser-active\]\[brandbrowser-tint-chrome\]\s+#brandbrowser-rail\s*\{/);
+  assert.match(lightweightTintRule, /background-color:\s*transparent;/);
+  assert.doesNotMatch(lightweightTintRule, /--brandbrowser-tint-surface/);
+
+  const themeImageTintRule = extractRuleBody(/:root\[lwtheme\]\[theme-image-in-toolbox\]\[brandbrowser-active\]\[brandbrowser-tint-chrome\]\s+#navigator-toolbox,\s*:root\[lwtheme\]\[theme-image-in-toolbox\]\[brandbrowser-active\]\[brandbrowser-tint-chrome\]\s+#brandbrowser-rail\s*\{/);
+  assert.match(themeImageTintRule, /background-color:\s*transparent;/);
+  const linearAuroraIndex = themeImageTintRule.indexOf("linear-gradient(135deg");
+  const themeImageIndex = themeImageTintRule.indexOf("var(--toolbox-background-image, none)");
+  assert.ok(linearAuroraIndex !== -1, "theme-image tint rule includes the linear aurora layer");
+  assert.ok(themeImageIndex > linearAuroraIndex, "the theme image is layered beneath the aurora wash");
+  assert.match(themeImageTintRule, /background-repeat:\s*no-repeat,\s*no-repeat,\s*no-repeat,\s*var\(--toolbox-background-repeat,\s*no-repeat\);/);
+  assert.match(themeImageTintRule, /background-position:\s*0 0,\s*0 0,\s*0 0,\s*var\(--toolbox-background-position,\s*0 0\);/);
+  assert.match(themeImageTintRule, /background-size:\s*100% 100%,\s*100% 100%,\s*100% 100%,\s*var\(--toolbox-background-size,\s*auto\);/);
+
+  assert.match(
+    css,
+    /:root\[lwtheme\]\[brandbrowser-active\]\[brandbrowser-tint-chrome\]\s+#navigator-toolbox,\s*:root\[lwtheme\]\[brandbrowser-active\]\[brandbrowser-tint-chrome\]\s+#brandbrowser-rail\s*\{\s*background-color:\s*transparent;\s*&:-moz-window-inactive\s*\{\s*color:\s*var\(--toolbox-text-color-inactive,\s*var\(--toolbox-text-color\)\);\s*\}\s*\}/,
+  );
+
+  assert.match(css, /:root\[brandbrowser-active\]\[brandbrowser-tint-chrome\]\s+#tabbrowser-tabs\s+\.tab-background\[selected\],/);
+  const selectedTabRule = extractRuleBody(/:root\[brandbrowser-active\]\[brandbrowser-tint-chrome\]\s+#tabbrowser-tabs\s+\.tab-background\[selected\],\s*:root\[brandbrowser-active\]\[brandbrowser-tint-chrome\]\s+#tabbrowser-tabs\s+\.tabbrowser-tab\[selected\]\s+\.tab-background\s*\{/);
+  assert.match(selectedTabRule, /border-color:\s*var\(--brandbrowser-accent\);/);
+  assert.match(selectedTabRule, /outline-color:\s*var\(--brandbrowser-accent\);/);
+  const urlbarFocusRule = extractRuleBody(/:root\[brandbrowser-active\]\[brandbrowser-tint-chrome\]\s+#urlbar\[focused\]\s+#urlbar-background\s*\{/);
+  assert.match(urlbarFocusRule, /outline-color:\s*var\(--brandbrowser-accent\);/);
+  assert.match(urlbarFocusRule, /--focus-outline-color:\s*var\(--brandbrowser-accent\);/);
+
+  const forcedColors = css.slice(css.indexOf("@media (forced-colors: active)"));
+  assert.match(forcedColors, /#tabbrowser-tabs\s+\.tab-background\[selected\]/);
+  assert.match(forcedColors, /#urlbar-background\s*\{\s*background-color:\s*Field\s*!important;\s*background-image:\s*none\s*!important;\s*color:\s*FieldText;/);
+
+  assert.ok(
+    css.includes("@media -moz-pref('brandbrowser.tabsOnBottom') and (not -moz-pref('sidebar.verticalTabs'))"),
+    "includes the tabs-on-bottom media query",
+  );
+  for (const [selector, order] of [
+    ["#toolbar-menubar", 0],
+    ["#nav-bar", 1],
+    ["#PersonalToolbar", 2],
+    ["#TabsToolbar", 3],
+  ]) {
+    assert.match(css, new RegExp(`${selector}\\s*\\{\\s*order:\\s*${order};`), `${selector} has order ${order}`);
+  }
+  assert.match(css, /#nav-bar\s*\{\s*order:\s*1;\s*z-index:\s*2;/);
+  assert.match(css, /:root\[customtitlebar\]\s+#toolbar-menubar:is\(\[autohide\]:not\(\[autohide="false"\]\),\s*\[collapsed\]:not\(\[collapsed="false"\]\)\)\s*~\s*#nav-bar\s*>\s*\.titlebar-buttonbox-container\s*\{\s*display:\s*flex;/);
+  assert.match(css, /@media\s+\(-moz-platform:\s*macos\)\s*\{\s*:root\[customtitlebar\]\s+#nav-bar\s*>\s*\.titlebar-buttonbox-container\s*\{\s*display:\s*flex;/);
+  assert.match(css, /:root\[customtitlebar\]\s+#TabsToolbar\s*>\s*:is\(\.titlebar-buttonbox-container,\s*\.titlebar-spacer\)\s*\{\s*display:\s*none;/);
+  assert.match(css, /:root\[customtitlebar\]\s+#nav-bar\s*\{\s*-moz-window-dragging:\s*drag;/);
+  assert.match(css, /:root\[customtitlebar\]\s+#TabsToolbar\s*\{\s*-moz-window-dragging:\s*no-drag;/);
   assert.match(css, /\.brandbrowser-drawer\s+\.brandbrowser-library-row\s*\{[^}]*background-color:\s*var\(--brandbrowser-surface\)\s*;/);
   assert.doesNotMatch(css, /image\(var\(--/);
   assert.doesNotMatch(css, /#(?:e9e9ef|202129)\b/i);
@@ -1121,7 +1547,8 @@ test("brand editor retry after a post-save failure edits the saved brand", async
   const originalSave = backend.saveBrand;
   backend.saveBrand = async (draft, uuid) => {
     saveCalls.push({ draft: { ...draft }, uuid });
-    return originalSave(draft, uuid ?? "brand-c");
+    // Simulate another window claiming the editor's suggested color before saving.
+    return originalSave(uuid ? draft : { ...draft, accent: "#00c2ff" }, uuid ?? "brand-c");
   };
   const originalRefresh = controller.refreshBrands.bind(controller);
   let failRefresh = true;
@@ -1148,13 +1575,16 @@ test("brand editor retry after a post-save failure edits the saved brand", async
   await flushMicrotasks();
   assert.equal(saveCalls.length, 1);
   assert.equal(saveCalls[0].uuid, undefined);
+  assert.equal(saveCalls[0].draft.accent, undefined);
   assert.equal(dialog.open, true);
   assert.equal(dialog.firstElementChild.getAttribute("data-l10n-id"), "brandbrowser-edit-title");
+  assert.equal(findElement(dialog, element => element.type === "color").value, "#00c2ff");
 
   form.dispatchEvent(new TestEvent("submit", { cancelable: true }));
   await flushMicrotasks();
   assert.equal(saveCalls.length, 2);
   assert.equal(saveCalls[1].uuid, "brand-c");
+  assert.equal(saveCalls[1].draft.accent, undefined);
   assert.equal(backend.state.brands.filter(brand => brand.uuid === "brand-c").length, 1);
   assert.equal(dialog.open, false);
   controller.destroy();

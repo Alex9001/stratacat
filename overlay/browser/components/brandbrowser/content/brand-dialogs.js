@@ -4,6 +4,14 @@
 
 "use strict";
 
+const { BRAND_COLOR_PALETTE, nextBrandPaletteAccent } = ChromeUtils.importESModule(
+  "resource:///modules/brandbrowser/BrandCatalog.sys.mjs",
+);
+const SWATCH_LABELS = [
+  "color-violet", "color-cyan", "color-pink", "color-emerald",
+  "color-orange", "color-blue", "color-rose", "color-yellow",
+];
+
 var BrandDialogs = class {
   constructor(controller) {
     this.controller = controller;
@@ -144,28 +152,46 @@ var BrandDialogs = class {
     name.autofocus = true;
     name.addEventListener("input", () => name.setCustomValidity(""));
     const group = this.input("text", brand?.group, 60);
+    const rawIcon = String(brand?.icon ?? "").trim();
+    const initialIcon = Array.from(rawIcon).length <= 2 ? rawIcon : "";
     const icon = this.select([
       ["icon-monogram", ""], [null, "★", "★"], [null, "◆", "◆"],
       [null, "✿", "✿"], [null, "✦", "✦"], [null, "●", "●"],
-    ], brand?.icon);
-    if (brand?.icon && !icon.value) {
+    ], initialIcon);
+    if (initialIcon && !icon.value) {
       const option = controller.element("option");
-      option.value = option.textContent = brand.icon;
+      option.value = option.textContent = initialIcon;
       icon.add(option);
-      icon.value = brand.icon;
+      icon.value = initialIcon;
     }
-    const color = this.input("text", controller.accent(brand), 7);
+    const initialColor = brand ? controller.accent(brand) : nextBrandPaletteAccent(controller.brands);
+    const color = this.input("text", initialColor, 7);
     color.pattern = "#[0-9a-fA-F]{6}";
     color.required = true;
     color.spellcheck = false;
+    const colorPicker = controller.label(this.input("color", initialColor), "color-picker");
+    let colorEdited = false;
+    const setColor = hex => {
+      color.value = colorPicker.value = hex.toLowerCase();
+      updateAvatar();
+    };
+    color.addEventListener("input", () => {
+      colorEdited = true;
+      if (/^#[\da-f]{6}$/i.test(color.value)) {
+        colorPicker.value = color.value.toLowerCase();
+      }
+    });
+    colorPicker.addEventListener("input", () => {
+      colorEdited = true;
+      setColor(colorPicker.value);
+    });
+    const colorInputs = controller.element("div", "brandbrowser-color-inputs");
+    colorInputs.append(this.field("custom-color", color), colorPicker);
     const colorOptions = controller.element("div", "brandbrowser-swatches");
-    for (const [id, hex] of [
-      ["color-violet", "#7569e8"], ["color-blue", "#387dd9"], ["color-teal", "#16877c"],
-      ["color-gold", "#bd7924"], ["color-red", "#c74d59"], ["color-slate", "#66788b"],
-    ]) {
-      const swatch = controller.button(id, () => {
-        color.value = hex;
-        updateAvatar();
+    for (const [index, hex] of BRAND_COLOR_PALETTE.entries()) {
+      const swatch = controller.button(SWATCH_LABELS[index], () => {
+        colorEdited = true;
+        setColor(hex);
       }, "brandbrowser-swatch");
       swatch.style.setProperty("--brandbrowser-swatch", hex);
       colorOptions.append(swatch);
@@ -217,7 +243,7 @@ var BrandDialogs = class {
     const photoRow = controller.element("div", "brandbrowser-photo-row");
     photoRow.append(avatarPreview, this.field("photo", photo), removePhoto);
     identity.append(this.field("name", name), this.field("group", group),
-      this.field("icon", icon), this.field("custom-color", color), colorOptions, photoRow);
+      this.field("icon", icon), colorInputs, colorOptions, photoRow);
 
     const social = this.socialEditor(brand?.socialTemplates ?? []);
     const paths = this.section("folder-section");
@@ -251,12 +277,15 @@ var BrandDialogs = class {
         name: name.value.trim(),
         group: group.value.trim(),
         icon: icon.value,
-        accent: color.value.toLowerCase(),
         uploadDir: upload.value,
         downloadDir: download.value,
         socialTemplates: social.getValue(),
         route: routeValue,
       };
+      // Let the catalog choose the default at save time across all windows.
+      if (brand || colorEdited) {
+        draft.accent = color.value.toLowerCase();
+      }
       const pending = photoPending;
       this.submit(dialog, save, cancel, fields, async () => {
         draft.avatar = pending ? await pending : avatar;
@@ -271,6 +300,7 @@ var BrandDialogs = class {
         if (!brandUuid && saved?.uuid) {
           // A retry after a refresh or switch failure must edit the saved brand.
           brandUuid = saved.uuid;
+          setColor(controller.accent(saved));
           controller.label(dialog.firstElementChild, "edit-title");
         }
         await controller.refreshBrands();

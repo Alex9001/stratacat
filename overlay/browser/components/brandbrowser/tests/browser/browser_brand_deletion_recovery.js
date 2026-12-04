@@ -138,6 +138,7 @@ add_task(async function glueLocksIsolationAndUrlbarPrefs() {
 
     ["browser.preferences.experimental.hidden", true],
     ["browser.preferences.moreFromMozilla", false],
+    ["browser.settings-redesign.promo.dismissed", true],
     ["nimbus.rollouts.enabled", false],
     ["app.normandy.enabled", false],
     ["app.shield.optoutstudies.enabled", false],
@@ -174,9 +175,124 @@ add_task(async function glueLocksIsolationAndUrlbarPrefs() {
   );
   ok(document.getElementById("brandbrowser-rail"), "The brand rail is mounted");
   ok(
-    document.getElementById("brandbrowser-active-pill"),
-    "The active brand pill is mounted",
+    !document.getElementById("brandbrowser-active-pill"),
+    "The active brand pill is not mounted",
   );
+  await BrowserTestUtils.waitForCondition(
+    () => document.getElementById("brandbrowser-stylesheet")?.sheet,
+    "The Brand Browser stylesheet is loaded",
+  );
+  const allTabsButton = document.getElementById("alltabs-button");
+  ok(allTabsButton, "The all-tabs button exists in the browser markup");
+  is(
+    window.getComputedStyle(allTabsButton).display,
+    "none",
+    "The all-tabs button is hidden",
+  );
+});
+
+add_task(async function tabsOnBottomOrdersToolbarsAndAvoidsDuplicateWindowControls() {
+  await awaitBrandController();
+  const tabsOnBottomPref = "brandbrowser.tabsOnBottom";
+  const verticalTabsPref = "sidebar.verticalTabs";
+  const root = document.documentElement;
+  const toolbox = document.getElementById("navigator-toolbox");
+  const menubar = document.getElementById("toolbar-menubar");
+  const navBar = document.getElementById("nav-bar");
+  const personalToolbar = document.getElementById("PersonalToolbar");
+  const tabsToolbar = document.getElementById("TabsToolbar");
+  Assert.ok(
+    toolbox && menubar && navBar && personalToolbar && tabsToolbar,
+    "The navigator toolbox toolbars exist",
+  );
+  const navButtonBox = navBar.querySelector(
+    ":scope > .titlebar-buttonbox-container",
+  );
+  Assert.ok(navButtonBox, "The nav-bar window controls exist");
+
+  const prefs = [tabsOnBottomPref, verticalTabsPref].map((name) => ({
+    name,
+    hadUserValue: Services.prefs.prefHasUserValue(name),
+    value: Services.prefs.getBoolPref(name, false),
+  }));
+  const attributes = [
+    [root, "customtitlebar"],
+    [menubar, "autohide"],
+    [menubar, "collapsed"],
+  ].map(([element, name]) => ({
+    element,
+    name,
+    hadValue: element.hasAttribute(name),
+    value: element.getAttribute(name),
+  }));
+  const restoreAttribute = ({ element, name, hadValue, value }) => {
+    if (hadValue) {
+      element.setAttribute(name, value);
+    } else {
+      element.removeAttribute(name);
+    }
+  };
+  const isMac = Services.appinfo.OS === "Darwin";
+
+  try {
+    Services.prefs.setBoolPref(verticalTabsPref, false);
+    Services.prefs.setBoolPref(tabsOnBottomPref, true);
+    root.setAttribute("customtitlebar", "");
+    menubar.removeAttribute("collapsed");
+
+    for (const autohide of ["true", "false"]) {
+      menubar.setAttribute("autohide", autohide);
+      const expectedDisplay =
+        autohide === "true" || isMac ? "flex" : "none";
+      const layoutMatches = () =>
+        window.getComputedStyle(toolbox).display === "flex" &&
+        window.getComputedStyle(toolbox).flexDirection === "column" &&
+        window.getComputedStyle(menubar).order === "0" &&
+        window.getComputedStyle(navBar).order === "1" &&
+        window.getComputedStyle(navBar).zIndex === "2" &&
+        window.getComputedStyle(personalToolbar).order === "2" &&
+        window.getComputedStyle(tabsToolbar).order === "3" &&
+        window.getComputedStyle(navButtonBox).display === expectedDisplay;
+      await BrowserTestUtils.waitForCondition(
+        layoutMatches,
+        `tabs-on-bottom layout applies with autohide="${autohide}"`,
+      );
+
+      is(
+        window.getComputedStyle(toolbox).flexDirection,
+        "column",
+        `The toolbox is a column with autohide="${autohide}"`,
+      );
+      for (const [element, order] of [
+        [menubar, "0"],
+        [navBar, "1"],
+        [personalToolbar, "2"],
+        [tabsToolbar, "3"],
+      ]) {
+        is(
+          window.getComputedStyle(element).order,
+          order,
+          `${element.id} has computed order ${order} with autohide="${autohide}"`,
+        );
+      }
+      is(
+        window.getComputedStyle(navButtonBox).display,
+        expectedDisplay,
+        `nav-bar window controls display with autohide="${autohide}"`,
+      );
+    }
+  } finally {
+    for (const attribute of attributes) {
+      restoreAttribute(attribute);
+    }
+    for (const pref of prefs) {
+      if (pref.hadUserValue) {
+        Services.prefs.setBoolPref(pref.name, pref.value);
+      } else {
+        Services.prefs.clearUserPref(pref.name);
+      }
+    }
+  }
 });
 
 add_task(async function cyberBrandStudioIsRegisteredAsDefaultUnlockedTheme() {
@@ -192,6 +308,10 @@ add_task(async function cyberBrandStudioIsRegisteredAsDefaultUnlockedTheme() {
     "The installed theme has the expected name",
   );
   is(addon?.isActive, true, "CYBER BRAND Studio is active");
+  ok(
+    document.documentElement.hasAttribute("brandbrowser-tint-chrome"),
+    "CYBER BRAND Studio enables dynamic brand chrome tinting",
+  );
   const { BuiltInThemeConfig } = ChromeUtils.importESModule(
     "resource:///modules/BuiltInThemeConfig.sys.mjs",
   );
