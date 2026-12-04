@@ -65,7 +65,13 @@ add_task(async function gURLBarIntegratesScopedProvider() {
   const { UrlbarTestUtils } = ChromeUtils.importESModule(
     "resource://testing-common/UrlbarTestUtils.sys.mjs",
   );
-  UrlbarTestUtils.init(globalThis);
+  UrlbarTestUtils.init({
+    Assert,
+    info,
+    registerCleanupFunction,
+    EventUtils,
+    SimpleTest,
+  });
   const a = await testBrand("Urlbar active");
   const b = await testBrand("Urlbar other");
   const loadBrandTab = async (brand, slug) => {

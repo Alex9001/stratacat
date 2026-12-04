@@ -1,5 +1,7 @@
 add_task(async function unloaderKeepsEvictingAfterFirstDiscard() {
   const brand = await testBrand("Unloadable");
+  await switchToBrand(brand);
+  await removeOtherTabs(gBrowser.selectedTab);
   const tabs = [brandTab(brand), brandTab(brand)];
   try {
     for (const [i, tab] of tabs.entries()) {
