@@ -990,6 +990,35 @@ test("TabSelect hides the curtain if committing a deferred selection fails", asy
   assert.equal(controller.dialogs.isOpen, true);
 });
 
+test("Brand Browser chrome uses Firefox sidebar theme tokens and hides Firefox View", () => {
+  const css = readFileSync(path.join(CONTENT_DIR, "brandbrowser.css"), "utf8");
+  for (const token of [
+    "--sidebar-background-color",
+    "--sidebar-text-color",
+    "--sidebar-border-color",
+    "--toolbarbutton-background-color-hover",
+    "--toolbarbutton-background-color-active",
+  ]) {
+    assert.match(css, new RegExp(`var\\(\\s*${token}\\s*[,)]`), `uses ${token}`);
+  }
+  for (const required of [
+    "[lwtheme]",
+    '[lwt-sidebar="light"]',
+    '[lwt-sidebar="dark"]',
+    ":-moz-window-inactive",
+    "linear-gradient(var(--brandbrowser-button-hover)",
+  ]) {
+    assert.ok(css.includes(required), `includes ${required}`);
+  }
+  assert.match(css, /#firefox-view-button\s*\{\s*display:\s*none\s*!important\s*;/);
+  assert.match(css, /#brandbrowser-active-pill\s*\{[^}]*text-shadow:\s*none\s*;/);
+  assert.match(css, /#brandbrowser-active-pill:hover\s*\{\s*background-image:\s*linear-gradient\(var\(--brandbrowser-button-hover\),\s*var\(--brandbrowser-button-hover\)\)\s*;/);
+  assert.match(css, /#brandbrowser-active-pill:active\s*\{\s*background-image:\s*linear-gradient\(var\(--brandbrowser-button-active\),\s*var\(--brandbrowser-button-active\)\)\s*;/);
+  assert.match(css, /\.brandbrowser-drawer\s+\.brandbrowser-library-row\s*\{[^}]*background-color:\s*var\(--brandbrowser-surface\)\s*;/);
+  assert.doesNotMatch(css, /image\(var\(--/);
+  assert.doesNotMatch(css, /#(?:e9e9ef|202129)\b/i);
+});
+
 test("rail dragleave ignores bubbling into children and clears only outside exits", async () => {
   const { controller } = await setupController();
   const button = findElement(controller.rail.root, element =>
