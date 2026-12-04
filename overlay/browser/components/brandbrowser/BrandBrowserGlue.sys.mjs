@@ -77,6 +77,7 @@ const locks = {
 
   "browser.preferences.experimental.hidden": true,
   "browser.preferences.moreFromMozilla": false,
+  "browser.settings-redesign.promo.dismissed": true,
   "nimbus.rollouts.enabled": false,
   "app.normandy.enabled": false,
   "app.shield.optoutstudies.enabled": false,
@@ -94,6 +95,7 @@ const locks = {
   "extensions.htmlaboutaddons.local_model_management": false,
   "browser.shopping.experience2023.enabled": false,
   "browser.vpn_promo.enabled": false,
+  "browser.ipProtection.enabled": false,
   "sidebar.main.tools": "",
 };
 

@@ -99,6 +99,7 @@ pref("messaging-system.rsexperimentloader.collection_id", "");
 pref("browser.preferences.experimental", false);
 pref("browser.preferences.experimental.hidden", true);
 pref("browser.preferences.moreFromMozilla", false);
+pref("browser.settings-redesign.promo.dismissed", true);
 
 // Disable the machine-learning runtime and every AI feature surface.
 pref("browser.preferences.aiControls", false);
@@ -297,4 +298,5 @@ pref("browser.contentblocking.category", "standard");
 pref("extensions.activeThemeID", "cyber-brand@cyberbrand.net");
 
 pref("brandbrowser.guard_containers", true);
+pref("brandbrowser.tabsOnBottom", false);
 pref("brandbrowser.version", "1.0.0");

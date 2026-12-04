@@ -1,0 +1,136 @@
+diff --git a/browser/components/preferences/main.js b/browser/components/preferences/main.js
+--- a/browser/components/preferences/main.js
++++ b/browser/components/preferences/main.js
+@@ -620,8 +620,8 @@
+     l10nId: "is-default-browser-2",
+     control: "moz-promo",
+     controlAttrs: {
+-      imagesrc: "chrome://global/skin/illustrations/kit-happy.svg",
+-      imagedisplay: "cover",
++      imagesrc: "chrome://branding/content/about-logo.png",
++      imagedisplay: "padded",
+     },
+   };
+ 
+@@ -642,8 +642,8 @@
+       },
+     ],
+     controlAttrs: {
+-      imagesrc: "chrome://global/skin/illustrations/kit-concerned.svg",
+-      imagedisplay: "cover",
++      imagesrc: "chrome://branding/content/about-logo.png",
++      imagedisplay: "padded",
+     },
+   };
+ 
+diff --git a/browser/components/preferences/preferences.js b/browser/components/preferences/preferences.js
+--- a/browser/components/preferences/preferences.js
++++ b/browser/components/preferences/preferences.js
+@@ -315,7 +315,7 @@
+   home: {
+     l10nId: "home-section",
+     iconSrc: "chrome://browser/skin/home.svg",
+-    groupIds: ["defaultBrowserHome", "startupHome", "homepage", "home"],
++    groupIds: ["defaultBrowserHome", "startupHome", "homepage"],
+     module: "chrome://browser/content/preferences/config/home-startup.mjs",
+     replaces: "home",
+   },
+@@ -416,9 +416,6 @@
+     iconSrc: "chrome://browser/skin/fxa/avatar-empty.svg",
+     groupIds: [
+       "defaultBrowserSync",
+-      "accountDisabled",
+-      "account",
+-      "sync",
+       "importBrowserData",
+       "profiles",
+       "backup",
+@@ -442,7 +439,6 @@
+       "pageNavigation",
+       "media",
+       "performance",
+-      "recommendations",
+     ],
+     iconSrc: "chrome://global/skin/icons/cursor-arrow.svg",
+     module: "chrome://browser/content/preferences/config/tabs-browsing.mjs",
+diff --git a/browser/components/preferences/config/account-sync.mjs b/browser/components/preferences/config/account-sync.mjs
+--- a/browser/components/preferences/config/account-sync.mjs
++++ b/browser/components/preferences/config/account-sync.mjs
+@@ -819,7 +819,7 @@
+   }),
+   accountDisabled: {
+     inProgress: true,
+-    hidden: accountsEnabled,
++    hidden: true,
+     items: [
+       {
+         id: "fxaAccountDisabled",
+diff --git a/browser/components/preferences/config/tabs-browsing.mjs b/browser/components/preferences/config/tabs-browsing.mjs
+--- a/browser/components/preferences/config/tabs-browsing.mjs
++++ b/browser/components/preferences/config/tabs-browsing.mjs
+@@ -102,6 +102,8 @@
+   // Browser layout
+   { id: "sidebar.verticalTabs", type: "bool" },
+   { id: "sidebar.revamp", type: "bool" },
++  { id: "brandbrowser.tabsOnBottom", type: "bool" },
++  { id: "browser.tabs.inTitlebar", type: "int" },
+ ]);
+ 
+ if (lazy.AppConstants.platform === "win") {
+@@ -566,6 +568,21 @@
+   },
+ });
+ 
++Preferences.addSetting({
++  id: "browserLayoutTabsOnBottom",
++  pref: "brandbrowser.tabsOnBottom",
++  deps: ["browserLayoutRadioGroup"],
++  disabled: ({ browserLayoutRadioGroup }) =>
++    browserLayoutRadioGroup.value === "true",
++});
++
++Preferences.addSetting({
++  id: "browserLayoutShowTitleBar",
++  pref: "browser.tabs.inTitlebar",
++  get: val => (val === 2 ? !Services.appinfo.drawInTitlebar : val === 0),
++  set: checked => (checked ? 0 : 1),
++});
++
+ SettingGroupManager.registerGroups({
+   browserLayout: {
+     subcategory: "layout",
+@@ -602,6 +619,14 @@
+       {
+         id: "browserLayoutShowSidebar",
+         l10nId: "browser-layout-show-sidebar2",
++      },
++      {
++        id: "browserLayoutTabsOnBottom",
++        l10nId: "browser-layout-tabs-on-bottom",
++      },
++      {
++        id: "browserLayoutShowTitleBar",
++        l10nId: "browser-layout-show-titlebar",
+       },
+     ],
+   },
+diff --git a/browser/locales/en-US/browser/preferences/preferences.ftl b/browser/locales/en-US/browser/preferences/preferences.ftl
+--- a/browser/locales/en-US/browser/preferences/preferences.ftl
++++ b/browser/locales/en-US/browser/preferences/preferences.ftl
+@@ -364,7 +364,15 @@
+ 
+ browser-layout-show-sidebar2 =
+     .label = Show sidebar
+-    .description = Quickly access bookmarks, tabs from your phone, AI chatbots, and more without leaving your main view.
++    .description = Quickly access bookmarks, history, and tools without leaving your main view.
++
++browser-layout-tabs-on-bottom =
++    .label = Show tabs on bottom
++    .description = Place horizontal tabs below the address bar.
++
++browser-layout-show-titlebar =
++    .label = Show title bar
++    .description = Display the system window title bar above the toolbar.
+ 
+ page-navigation-group =
+     .label = Page navigation
