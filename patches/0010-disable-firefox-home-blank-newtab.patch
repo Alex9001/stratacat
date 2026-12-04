@@ -135,3 +135,14 @@
        },
      });
  
+--- a/browser/actors/AboutNewTabParent.sys.mjs
++++ b/browser/actors/AboutNewTabParent.sys.mjs
+@@ -51,7 +51,7 @@
+     }
+ 
+     const sh = this.browsingContext.sessionHistory;
+-    if (!sh || sh.count > 1) {
++    if (!sh || sh.count !== 1) {
+       return;
+     }
+ 
