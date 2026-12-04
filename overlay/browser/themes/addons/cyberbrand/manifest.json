@@ -1,0 +1,148 @@
+{
+  "manifest_version": 2,
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "cyber-brand@cyberbrand.net"
+    }
+  },
+  "name": "CYBER BRAND Studio",
+  "description": "An obsidian aurora theme with electric violet, cyber magenta, and plasma cyan accents.",
+  "author": "CYBER BRAND",
+  "homepage_url": "https://cyberbrand.net/",
+  "version": "1.0.0",
+  "icons": {
+    "32": "icon.svg"
+  },
+  "theme": {
+    "images": {
+      "additional_backgrounds": [
+        "backdrop-light.webp"
+      ]
+    },
+    "colors": {
+      "frame": "#f1effc",
+      "frame_inactive": "#e6e1f8",
+      "tab_background_text": "#16122e",
+      "tab_background_separator": "rgba(22, 18, 46, 0.18)",
+      "tab_selected": "rgba(255, 255, 255, 0.86)",
+      "tab_text": "#16122e",
+      "tab_line": "#2ee6ff",
+      "tab_loading": "#ff3d9a",
+      "toolbar": "hsla(252, 70%, 99%, 0.72)",
+      "toolbar_text": "#16122e",
+      "toolbar_field": "rgba(255, 255, 255, 0.78)",
+      "toolbar_field_text": "#16122e",
+      "toolbar_field_border": "rgba(124, 92, 255, 0.30)",
+      "toolbar_field_focus": "rgba(255, 255, 255, 0.94)",
+      "toolbar_field_text_focus": "#16122e",
+      "toolbar_field_border_focus": "#2ee6ff",
+      "toolbar_field_highlight": "rgba(46, 230, 255, 0.20)",
+      "toolbar_field_highlight_text": "#16122e",
+      "toolbar_top_separator": "rgba(22, 18, 46, 0.10)",
+      "toolbar_bottom_separator": "rgba(124, 92, 255, 0.24)",
+      "toolbar_vertical_separator": "rgba(22, 18, 46, 0.14)",
+      "icons": "#372d66",
+      "icons_attention": "#7c5cff",
+      "button_background_hover": "rgba(124, 92, 255, 0.12)",
+      "button_background_active": "rgba(255, 61, 154, 0.16)",
+      "popup": "rgba(252, 251, 255, 0.96)",
+      "popup_text": "#16122e",
+      "popup_border": "rgba(124, 92, 255, 0.28)",
+      "popup_highlight": "rgba(46, 230, 255, 0.20)",
+      "popup_highlight_text": "#16122e",
+      "ntp_background": "#f8f7ff",
+      "ntp_card_background": "rgba(255, 255, 255, 0.82)",
+      "ntp_text": "#16122e",
+      "sidebar": "rgba(248, 247, 255, 0.90)",
+      "sidebar_text": "#16122e",
+      "sidebar_border": "rgba(124, 92, 255, 0.26)",
+      "sidebar_highlight": "rgba(124, 92, 255, 0.14)",
+      "sidebar_highlight_text": "#16122e",
+      "focus_outline": "#7c5cff"
+    },
+    "properties": {
+      "additional_backgrounds_alignment": [
+        "left top"
+      ],
+      "additional_backgrounds_tiling": [
+        "no-repeat"
+      ],
+      "additional_backgrounds_size": [
+        "cover"
+      ],
+      "color_scheme": "light",
+      "content_color_scheme": "light",
+      "zap_gradient": "linear-gradient(90deg, #7c5cff 0%, #ff3d9a 52%, #2ee6ff 100%)"
+    }
+  },
+  "dark_theme": {
+    "images": {
+      "additional_backgrounds": [
+        "backdrop-dark.webp"
+      ]
+    },
+    "colors": {
+      "frame": "#080814",
+      "frame_inactive": "#101022",
+      "tab_background_text": "#f4f3ff",
+      "tab_background_separator": "rgba(244, 243, 255, 0.16)",
+      "tab_selected": "rgba(30, 28, 54, 0.88)",
+      "tab_text": "#f4f3ff",
+      "tab_line": "#2ee6ff",
+      "tab_loading": "#ff3d9a",
+      "toolbar": "hsla(246, 46%, 10%, 0.72)",
+      "toolbar_text": "#f4f3ff",
+      "toolbar_field": "rgba(14, 13, 30, 0.82)",
+      "toolbar_field_text": "#f4f3ff",
+      "toolbar_field_border": "rgba(124, 92, 255, 0.38)",
+      "toolbar_field_focus": "rgba(24, 22, 44, 0.94)",
+      "toolbar_field_text_focus": "#f4f3ff",
+      "toolbar_field_border_focus": "#2ee6ff",
+      "toolbar_field_highlight": "rgba(124, 92, 255, 0.34)",
+      "toolbar_field_highlight_text": "#f4f3ff",
+      "toolbar_top_separator": "rgba(244, 243, 255, 0.08)",
+      "toolbar_bottom_separator": "rgba(46, 230, 255, 0.18)",
+      "toolbar_vertical_separator": "rgba(244, 243, 255, 0.14)",
+      "icons": "#f4f3ff",
+      "icons_attention": "#2ee6ff",
+      "button_background_hover": "rgba(124, 92, 255, 0.20)",
+      "button_background_active": "rgba(46, 230, 255, 0.18)",
+      "popup": "rgba(16, 15, 32, 0.97)",
+      "popup_text": "#f4f3ff",
+      "popup_border": "rgba(124, 92, 255, 0.42)",
+      "popup_highlight": "rgba(124, 92, 255, 0.34)",
+      "popup_highlight_text": "#f4f3ff",
+      "ntp_background": "#080814",
+      "ntp_card_background": "rgba(20, 19, 40, 0.86)",
+      "ntp_text": "#f4f3ff",
+      "sidebar": "rgba(12, 11, 26, 0.94)",
+      "sidebar_text": "#f4f3ff",
+      "sidebar_border": "rgba(124, 92, 255, 0.34)",
+      "sidebar_highlight": "rgba(124, 92, 255, 0.30)",
+      "sidebar_highlight_text": "#f4f3ff",
+      "focus_outline": "#2ee6ff"
+    },
+    "properties": {
+      "additional_backgrounds_alignment": [
+        "left top"
+      ],
+      "additional_backgrounds_tiling": [
+        "no-repeat"
+      ],
+      "additional_backgrounds_size": [
+        "cover"
+      ],
+      "color_scheme": "dark",
+      "content_color_scheme": "dark",
+      "zap_gradient": "linear-gradient(90deg, #7c5cff 0%, #ff3d9a 52%, #2ee6ff 100%)"
+    }
+  },
+  "theme_experiment": {
+    "colors": {
+      "focus_outline": "--focus-outline-color"
+    },
+    "properties": {
+      "zap_gradient": "--panel-separator-zap-gradient"
+    }
+  }
+}
