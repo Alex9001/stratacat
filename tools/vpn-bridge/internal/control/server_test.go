@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -243,6 +244,168 @@ func TestControlServerRejectsMissingTunnelAndBadJSON(t *testing.T) {
 	}
 }
 
+func TestControlServerRejectsReservedTunnelIDs(t *testing.T) {
+	client := handlerClient{controlHandler(t)}
+	for _, id := range []string{"start", "stop", "status", "restart", "validate", "health", "StArT", "STOP", "Status", "RESTART", "Validate", "Health"} {
+		t.Run(id, func(t *testing.T) {
+			start := StartTunnelRequest{ID: id, Type: "wireguard", Config: "valid"}
+			action := TunnelActionRequest{ID: id}
+			for _, req := range []struct {
+				method string
+				path   string
+				body   any
+			}{
+				{http.MethodPost, "/tunnels", start},
+				{http.MethodPost, "/tunnels/start", start},
+				{http.MethodGet, "/tunnels/" + id, nil},
+				{http.MethodGet, "/tunnels/" + id + "/status", nil},
+				{http.MethodPost, "/tunnels/" + id + "/start", nil},
+				{http.MethodPost, "/tunnels/" + id + "/stop", nil},
+				{http.MethodPost, "/tunnels/stop", action},
+				{http.MethodPost, "/tunnels/status", action},
+				{http.MethodGet, "/tunnels/status?id=" + id, nil},
+			} {
+				status, body := doJSON(t, client, req.method, req.path, req.body, testToken)
+				if status != http.StatusBadRequest || !strings.Contains(string(body), "tunnel ID is reserved") {
+					t.Errorf("%s %s = %d %s, want 400 reserved tunnel ID", req.method, req.path, status, body)
+				}
+			}
+		})
+	}
+}
+
+func listenTestUnixSocket(t *testing.T, path string) *net.UnixListener {
+	t.Helper()
+	listener, err := net.ListenUnix("unix", &net.UnixAddr{Name: path, Net: "unix"})
+	if err != nil {
+		if errors.Is(err, syscall.EPERM) || errors.Is(err, syscall.EACCES) {
+			t.Skipf("UNIX sockets unavailable: %v", err)
+		}
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = listener.Close() })
+	return listener
+}
+
+func TestControlServerRecoversStaleSocket(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "control.sock")
+	stale := listenTestUnixSocket(t, path)
+	stale.SetUnlinkOnClose(false)
+	if err := stale.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Lstat(path); err != nil {
+		t.Fatal(err)
+	}
+
+	server, err := NewServer(ServerConfig{Token: testToken, UnixSocket: path}, newFakeController())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := server.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = server.Close(context.Background()) })
+	current, err := os.Lstat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if current.Mode() != os.ModeSocket|0o600 {
+		t.Fatalf("expected a 0600 socket, got %v", current.Mode())
+	}
+	conn, err := net.DialTimeout("unix", path, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn.Close()
+}
+
+func TestRemoveStaleUnixSocketReturnsEarlyWhenProbeCannotSeePath(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "control.sock")
+	stale := listenTestUnixSocket(t, path)
+	stale.SetUnlinkOnClose(false)
+	if err := stale.Close(); err != nil {
+		t.Fatal(err)
+	}
+	original, err := os.Lstat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dial := func(network, address string, timeout time.Duration) (net.Conn, error) {
+		if network != "unix" || address != path || timeout != 200*time.Millisecond {
+			t.Errorf("dial arguments = %q %q %v", network, address, timeout)
+		}
+		return nil, &os.SyscallError{Syscall: "connect", Err: syscall.ENOENT}
+	}
+	if err := removeStaleUnixSocketWithDial(path, dial); err != nil {
+		t.Fatal(err)
+	}
+	current, err := os.Lstat(path)
+	if err != nil || !os.SameFile(original, current) {
+		t.Fatalf("ENOENT probe changed the socket: %v", err)
+	}
+}
+
+func TestListenUnix0600RefusesActiveSocket(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "control.sock")
+	listenTestUnixSocket(t, path)
+	original, err := os.Lstat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	listener, _, _, err := listenUnix0600(path)
+	if err == nil {
+		listener.Close()
+		t.Fatal("replacing an active UNIX socket unexpectedly succeeded")
+	}
+	if !strings.Contains(err.Error(), "active listener") {
+		t.Fatalf("expected an active listener error, got %v", err)
+	}
+	current, err := os.Lstat(path)
+	if err != nil || !os.SameFile(original, current) {
+		t.Fatalf("active socket was changed: %v", err)
+	}
+	conn, err := net.DialTimeout("unix", path, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn.Close()
+}
+
+func TestListenUnix0600PreservesNonSockets(t *testing.T) {
+	for _, entry := range []struct {
+		name   string
+		create func(string) error
+	}{
+		{"file", func(path string) error { return os.WriteFile(path, []byte("keep this file"), 0o600) }},
+		{"directory", func(path string) error { return os.Mkdir(path, 0o700) }},
+		{"symlink", func(path string) error { return os.Symlink("absent", path) }},
+	} {
+		t.Run(entry.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "control.sock")
+			if err := entry.create(path); err != nil {
+				t.Fatal(err)
+			}
+			original, err := os.Lstat(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			listener, _, _, err := listenUnix0600(path)
+			if err == nil {
+				listener.Close()
+				t.Fatal("replacing a non-socket unexpectedly succeeded")
+			}
+			if !strings.Contains(err.Error(), "occupied by a non-socket") {
+				t.Fatalf("expected a non-socket error, got %v", err)
+			}
+			current, err := os.Lstat(path)
+			if err != nil || !os.SameFile(original, current) {
+				t.Fatalf("existing %s was changed: %v", entry.name, err)
+			}
+		})
+	}
+}
+
 func TestControlServerUnixSocketUses0600(t *testing.T) {
 	socketPath := filepath.Join(t.TempDir(), "control.sock")
 	server, err := NewServer(ServerConfig{Token: testToken, UnixSocket: socketPath}, newFakeController())
@@ -277,11 +440,50 @@ func TestControlServerUnixSocketUses0600(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	if err := server.Close(ctx); err != nil && !errors.Is(err, http.ErrServerClosed) {
+	if err := server.Close(ctx); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Lstat(socketPath); !os.IsNotExist(err) {
 		t.Fatalf("socket cleanup err = %v", err)
+	}
+}
+
+type shutdownTestListener struct {
+	accepting chan struct{}
+	shutdown  <-chan struct{}
+	closed    atomic.Bool
+}
+
+func (l *shutdownTestListener) Accept() (net.Conn, error) {
+	close(l.accepting)
+	// Keep Serve registered until Shutdown attempts to close the listener.
+	<-l.shutdown
+	return nil, net.ErrClosed
+}
+
+func (l *shutdownTestListener) Close() error {
+	if l.closed.Swap(true) {
+		return net.ErrClosed
+	}
+	return nil
+}
+
+func (l *shutdownTestListener) Addr() net.Addr { return &net.UnixAddr{Net: "unix", Name: "test"} }
+
+func TestControlServerCloseWithRegisteredListener(t *testing.T) {
+	server, err := NewServer(ServerConfig{Token: testToken}, newFakeController())
+	if err != nil {
+		t.Fatal(err)
+	}
+	shutdown := make(chan struct{})
+	listener := &shutdownTestListener{accepting: make(chan struct{}), shutdown: shutdown}
+	server.listener = listener
+	server.http.RegisterOnShutdown(func() { close(shutdown) })
+	go func() { _ = server.http.Serve(listener) }()
+	<-listener.accepting
+
+	if err := server.Close(context.Background()); err != nil {
+		t.Fatalf("close registered listener: %v", err)
 	}
 }
 

@@ -66,7 +66,7 @@ func TestManagerRejectsInvalidIDsAndDoesNotLeakSecrets(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, id := range []string{"", "../x", "bad id", "-hidden"} {
+	for _, id := range []string{"", "../x", "bad id", "-hidden", "start", "stop", "status", "restart", "validate", "health", "StArT", "STOP", "Status", "RESTART", "Validate", "Health"} {
 		_, err := manager.StartTunnel(context.Background(), StartTunnelRequest{ID: id, Type: "wireguard", Config: validWireGuardForManager()})
 		if !errors.Is(err, ErrInvalidRequest) {
 			t.Fatalf("StartTunnel id %q error = %v, want invalid request", id, err)
