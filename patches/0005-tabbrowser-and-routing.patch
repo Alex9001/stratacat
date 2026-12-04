@@ -158,7 +158,9 @@
        aTab._endRemoveArgs = [closeWindow, newTab];
  
        // swapBrowsersAndCloseOther will take care of closing the window without animation.
-@@ -5903,11 +6017,20 @@
+@@ -5901,13 +6015,22 @@
+       aTab._mouseleave();
+ 
        if (newTab) {
 -        this.addTrustedTab(BROWSER_NEW_TAB_URL, {
 +        let replacementTab = this.addTrustedTab(BROWSER_NEW_TAB_URL, {
@@ -206,13 +208,15 @@
          Services.prefs.getBoolPref("browser.tabs.selectOwnerOnClose")
        ) {
          return aTab.owner;
-@@ -6288,5 +6419,5 @@
+@@ -6288,7 +6419,7 @@
        // Try to find a remaining tab that comes after the given tab
        let remainingTabs = Array.prototype.filter.call(
          this.visibleTabs,
 -        tab => !excludeTabs.has(tab)
 +        tab => !excludeTabs.has(tab) && !isTabBrandBlocked(tab)
        );
+ 
+       let tab = this.tabContainer.findNextTab(aTab, {
 @@ -6309,9 +6440,13 @@
  
        // If no qualifying visible tab was found, see if there is a tab in
