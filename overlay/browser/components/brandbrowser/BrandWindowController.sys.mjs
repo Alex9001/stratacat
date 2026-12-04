@@ -168,7 +168,8 @@ export class BrandWindowController {
     const selectedTab = browser.selectedTab;
     const startupPlaceholder = browser.tabs.length === 1 &&
       Number(selectedTab?.getAttribute("usercontextid")) === 0 &&
-      ["about:blank", "about:newtab"].includes(selectedTab?.linkedBrowser?.currentURI?.spec)
+      ["about:blank", "about:newtab", "about:home", "chrome://browser/content/blanktab.html"]
+        .includes(selectedTab?.linkedBrowser?.currentURI?.spec)
       ? selectedTab : null;
     this.chromeReady = true;
     const switched = this.switchBrand(targetUuid, {

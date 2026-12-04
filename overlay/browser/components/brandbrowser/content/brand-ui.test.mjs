@@ -953,10 +953,12 @@ test("reopening a closed tab tolerates an untracked window", async t => {
 
 test("initial brand attach removes a lone startup placeholder and preserves a web tab", async t => {
   installTestGlobals();
-  for (const url of ["about:blank", "about:newtab", "https://unbranded.example/"]) {
+  for (const url of ["about:blank", "about:newtab", "about:home",
+    "chrome://browser/content/blanktab.html", "https://unbranded.example/"]) {
     const window = createBrowserWindow();
     const browser = window.gBrowser;
     const initial = browser.selectedTab;
+    assert.equal(contextId(initial), 0);
     initial.linkedBrowser.currentURI.spec = url;
 
     assert.equal(BrandWindowController.forWindow(window), null);
@@ -964,7 +966,7 @@ test("initial brand attach removes a lone startup placeholder and preserves a we
     t.after(() => controller.destroy());
     assert.equal(BrandWindowController.forWindow(window), controller);
     assert.equal(contextId(browser.selectedTab), 1);
-    if (url.startsWith("about:")) {
+    if (url !== "https://unbranded.example/") {
       assert.deepEqual(browser.tabs, [browser.selectedTab]);
       assert.equal(initial.isConnected, false);
     } else {

@@ -96,6 +96,8 @@ const locks = {
   "browser.shopping.experience2023.enabled": false,
   "browser.vpn_promo.enabled": false,
   "browser.ipProtection.enabled": false,
+  "browser.newtabpage.enabled": false,
+  "browser.startup.homepage.abouthome_cache.enabled": false,
   "sidebar.main.tools": "",
 };
 

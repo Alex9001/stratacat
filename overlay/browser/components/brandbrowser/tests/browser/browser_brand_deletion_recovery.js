@@ -156,6 +156,8 @@ add_task(async function glueLocksIsolationAndUrlbarPrefs() {
     ["extensions.htmlaboutaddons.local_model_management", false],
     ["browser.shopping.experience2023.enabled", false],
     ["browser.vpn_promo.enabled", false],
+    ["browser.newtabpage.enabled", false],
+    ["browser.startup.homepage.abouthome_cache.enabled", false],
     ["sidebar.main.tools", ""],
   ]) {
     ok(Services.prefs.prefIsLocked(name), `${name} is locked`);
@@ -391,4 +393,121 @@ add_task(async function cyberBrandStudioIsRegisteredAsDefaultUnlockedTheme() {
     !Services.prefs.prefIsLocked("extensions.activeThemeID"),
     "Users can switch away from CYBER BRAND Studio in about:addons",
   );
+});
+
+add_task(async function firefoxHomeDisabledAndNewTabsAreBlank() {
+  const controller = await awaitBrandController();
+  const userContextId = controller.activeBrand?.userContextId ?? 0;
+  const defaultPrefs = Services.prefs.getDefaultBranch("");
+  is(
+    defaultPrefs.getIntPref("browser.startup.page"),
+    1,
+    "Startup opens the homepage by default",
+  );
+  is(
+    defaultPrefs.getStringPref("browser.startup.homepage"),
+    "chrome://browser/content/blanktab.html",
+    "The default homepage is the blank tab document",
+  );
+  is(
+    defaultPrefs.getBoolPref(
+      "browser.startup.homepage.abouthome_cache.enabled",
+    ),
+    false,
+    "The about:home startup cache is disabled by default",
+  );
+  is(
+    defaultPrefs.getBoolPref("browser.newtabpage.enabled"),
+    false,
+    "Firefox Home is disabled by default",
+  );
+  is(
+    Services.prefs.getBoolPref("browser.newtabpage.enabled"),
+    false,
+    "Firefox Home is effectively disabled",
+  );
+  is(
+    Services.prefs.getBoolPref(
+      "browser.startup.homepage.abouthome_cache.enabled",
+    ),
+    false,
+    "The about:home startup cache is effectively disabled",
+  );
+  ok(
+    !Services.prefs.prefIsLocked("browser.startup.page"),
+    "Users can restore previous sessions at startup",
+  );
+  ok(
+    !Services.prefs.prefIsLocked("browser.startup.homepage"),
+    "Users can choose a custom homepage URL",
+  );
+
+  for (const url of ["about:newtab", "about:home", "controller.createTab"]) {
+    const tab = url === "controller.createTab"
+      ? controller.createTab(controller.active_brand_uuid)
+      : BrowserTestUtils.addTab(gBrowser, "about:blank", {
+          userContextId,
+          skipAnimation: true,
+        });
+    testTabs.add(tab);
+    try {
+      if (url === "controller.createTab") {
+        if (!(
+          !tab.linkedBrowser.webProgress.isLoadingDocument &&
+          tab.linkedBrowser.currentURI?.spec === "about:newtab"
+        )) {
+          await BrowserTestUtils.browserLoaded(tab.linkedBrowser);
+        }
+      } else {
+        const loaded = BrowserTestUtils.browserLoaded(tab.linkedBrowser);
+        BrowserTestUtils.startLoadingURIString(tab.linkedBrowser, url);
+        await loaded;
+      }
+      is(
+        tab.linkedBrowser.currentURI.spec,
+        url === "controller.createTab" ? "about:newtab" : url,
+        `${url} keeps the expected current URI`,
+      );
+      const page = await SpecialPowers.spawn(tab.linkedBrowser, [], () => {
+        const activityStreamSelectors = [
+          "body.activity-stream",
+          "#root",
+          "[data-section-id]",
+          ".top-sites",
+          ".topstories",
+          ".ds-card",
+          ".customize-menu",
+          "script[src='about:home?jscache']",
+        ].join(", ");
+        const activityStreamMarkup = content.document.querySelector(
+          activityStreamSelectors,
+        );
+        return {
+          bodyChildren: content.document.body?.childElementCount ?? -1,
+          bodyText: content.document.body?.textContent.trim() ?? "missing body",
+          colorScheme: content.document.querySelector(
+            "meta[name='color-scheme']",
+          )?.content,
+          hasActivityStreamMarkup: !!activityStreamMarkup,
+          scriptCount: content.document.querySelectorAll("script").length,
+        };
+      });
+      is(
+        page.colorScheme,
+        "light dark",
+        `${url} uses the light/dark blank tab color scheme`,
+      );
+      is(page.bodyChildren, 0, `${url} has an empty body`);
+      is(page.bodyText, "", `${url} has no visible homepage content`);
+      is(page.scriptCount, 0, `${url} has no Activity Stream scripts`);
+      ok(
+        !page.hasActivityStreamMarkup,
+        `${url} has no Activity Stream or Firefox Home markup`,
+      );
+    } finally {
+      if (tab.isConnected) {
+        await BrowserTestUtils.removeTab(tab, { skipPermitUnload: true });
+      }
+    }
+  }
 });
