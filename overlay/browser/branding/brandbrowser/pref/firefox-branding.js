@@ -190,6 +190,7 @@ pref("browser.urlbar.suggest.history", false);
 pref("browser.urlbar.suggest.bookmark", false);
 pref("browser.urlbar.suggest.openpage", false);
 pref("browser.urlbar.suggest.engines", false);
+pref("browser.urlbar.suggest.quickactions", false);
 pref("browser.urlbar.suggest.addons", false);
 pref("browser.urlbar.suggest.amp", false);
 pref("browser.urlbar.suggest.flightStatus", false);

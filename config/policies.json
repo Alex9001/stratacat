@@ -56,6 +56,7 @@
     },
     "DisableTelemetry": true,
     "DisableFirefoxStudies": true,
+    "DisableRemoteImprovements": true,
     "DisablePocket": true,
     "DisableAccounts": true,
     "DisableFirefoxAccounts": true,
@@ -207,6 +208,10 @@
         "Status": "locked"
       },
       "browser.urlbar.suggest.engines": {
+        "Value": false,
+        "Status": "locked"
+      },
+      "browser.urlbar.suggest.quickactions": {
         "Value": false,
         "Status": "locked"
       },
