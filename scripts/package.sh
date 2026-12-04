@@ -44,6 +44,15 @@ install -Dm644 -- "$repo_dir/config/policies.json" "$app_dir/distribution/polici
 if [[ -f "$repo_dir/packaging/brand-browser.desktop" ]]; then
     install -m644 -- "$repo_dir/packaging/brand-browser.desktop" "$app_dir/brand-browser.desktop"
 fi
+branding_dir="$repo_dir/overlay/browser/branding/brandbrowser"
+for size in 16 22 24 32 48 64 128 256; do
+    icon="$branding_dir/default${size}.png"
+    [[ -f "$icon" ]] || die "Missing $icon"
+    install -Dm644 -- "$icon" "$app_dir/icons/hicolor/${size}x${size}/apps/brand-browser.png"
+done
+svg_icon="$branding_dir/content/about-logo.svg"
+[[ -f "$svg_icon" ]] || die "Missing $svg_icon"
+install -Dm644 -- "$svg_icon" "$app_dir/icons/hicolor/scalable/apps/brand-browser.svg"
 install -m644 -- "$repo_dir/LICENSE" "$repo_dir/THIRD_PARTY_NOTICES.md" "$app_dir/"
 
 artifact="brand-browser-1.0-linux-$(uname -m).tar.xz"
