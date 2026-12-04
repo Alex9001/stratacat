@@ -1011,7 +1011,77 @@ test("Brand Browser chrome uses Firefox sidebar theme tokens and hides Firefox V
     assert.ok(css.includes(required), `includes ${required}`);
   }
   assert.match(css, /#firefox-view-button\s*\{\s*display:\s*none\s*!important\s*;/);
-  assert.match(css, /#brandbrowser-active-pill\s*\{[^}]*text-shadow:\s*none\s*;/);
+
+  const extractRuleBody = pattern => {
+    const match = pattern.exec(css);
+    assert.ok(match, `missing rule matching ${pattern}`);
+    const openBrace = css.indexOf("{", match.index);
+    let depth = 0;
+    for (let index = openBrace; index < css.length; index++) {
+      if (css[index] === "{") {
+        depth++;
+      } else if (css[index] === "}") {
+        depth--;
+        if (depth === 0) {
+          return css.slice(openBrace + 1, index);
+        }
+      }
+    }
+    assert.fail(`unterminated rule matching ${pattern}`);
+  };
+
+  const railAndPillRule = extractRuleBody(/#brandbrowser-rail,\s*#brandbrowser-active-pill\s*\{/);
+  assert.match(railAndPillRule, /--brandbrowser-badge-ring:\s*var\(--toolbar-background-color,\s*var\(--toolbox-background-color,\s*Canvas\)\);/);
+  assert.match(railAndPillRule, /color:\s*inherit;/);
+  assert.match(railAndPillRule, /color-scheme:\s*var\(--toolbar-color-scheme,\s*inherit\);/);
+  assert.doesNotMatch(railAndPillRule, /background-color\s*:/);
+  assert.doesNotMatch(railAndPillRule, /--sidebar-text-color/);
+  assert.doesNotMatch(railAndPillRule, /lwt-sidebar/);
+
+  const panelRule = extractRuleBody(/\.brandbrowser-dialog,\s*\.brandbrowser-drawer\s*\{/);
+  for (const required of [
+    "--brandbrowser-panel-bg: var(--sidebar-background-color,",
+    "--brandbrowser-text: var(--sidebar-text-color,",
+    "background-color: var(--brandbrowser-panel-bg);",
+    "color: var(--brandbrowser-text);",
+    "--brandbrowser-toolbox-bg: var(--toolbox-background-color);",
+    "--brandbrowser-toolbox-bg: var(--toolbox-background-color-inactive, var(--toolbox-background-color));",
+    "--brandbrowser-toolbox-text: var(--toolbox-text-color-inactive, var(--toolbox-text-color));",
+    ':root[lwt-sidebar="light"] &',
+    ':root[lwt-sidebar="dark"] &',
+  ]) {
+    assert.ok(panelRule.includes(required), `panel rule includes ${required}`);
+  }
+
+  const railRule = extractRuleBody(/^#brandbrowser-rail\s*\{/m);
+  assert.match(railRule, /background-color:\s*transparent;/);
+  assert.doesNotMatch(css, /--brandbrowser-rail-bg/);
+
+  assert.match(
+    css,
+    /:root\[lwtheme\]\s+#browser\s*\{\s*background-color:\s*transparent;\s*color:\s*var\(--toolbox-text-color\);\s*&:-moz-window-inactive\s*\{\s*color:\s*var\(--toolbox-text-color-inactive,\s*var\(--toolbox-text-color\)\);\s*\}\s*\}/
+  );
+  assert.match(
+    css,
+    /:root\[lwtheme\]\s+#brandbrowser-rail\s*\{\s*color-scheme:\s*inherit;\s*--brandbrowser-badge-ring:\s*var\(--toolbox-background-color,\s*Canvas\);\s*&:-moz-window-inactive\s*\{\s*--brandbrowser-badge-ring:\s*var\(--toolbox-background-color-inactive,\s*var\(--toolbox-background-color,\s*Canvas\)\);\s*\}\s*\}/
+  );
+  assert.match(css, /:root\[lwtheme\]\s+\.brandbrowser-rail-action\s*\{\s*color:\s*inherit;\s*\}/);
+  assert.match(
+    css,
+    /\.brandbrowser-rail-action\s*\{\s*inline-size:\s*34px;\s*block-size:\s*32px;\s*font:\s*inherit;\s*font-size:\s*20px;\s*color:\s*var\(--toolbarbutton-icon-fill,\s*inherit\);\s*\}/
+  );
+  assert.match(
+    css,
+    /:root\[lwtheme\]\[theme-image-in-toolbox\]\s+#brandbrowser-rail\s*\{\s*background-color:\s*var\(--toolbox-background-color\);\s*background-image:\s*var\(--toolbox-background-image\);\s*background-repeat:\s*var\(--toolbox-background-repeat\);\s*background-position:\s*var\(--toolbox-background-position\);\s*background-size:\s*var\(--toolbox-background-size\);\s*&:-moz-window-inactive\s*\{\s*background-color:\s*var\(--toolbox-background-color-inactive,\s*var\(--toolbox-background-color\)\);\s*\}\s*\}/
+  );
+  assert.doesNotMatch(css, /linear-gradient\(var\(--toolbar-background-color\)/);
+  assert.match(css, /\.brandbrowser-badge\s*\{[^}]*border:\s*1px solid var\(--brandbrowser-badge-ring\);/);
+  assert.match(
+    css,
+    /@media\s+-moz-pref\("sidebar\.verticalTabs"\)\s*\{\s*#brandbrowser-rail\s*\{\s*color-scheme:\s*inherit;\s*\}\s*\}/
+  );
+  assert.match(css, /#brandbrowser-active-pill\s*\{[^}]*background-color:\s*color-mix\(in srgb,\s*var\(--brandbrowser-accent\)\s+19%,\s*transparent\);[^}]*color:\s*inherit;[^}]*color-scheme:\s*var\(--toolbar-color-scheme,\s*inherit\);[^}]*text-shadow:\s*none\s*;/);
+  assert.match(css, /:root\[lwtheme\]\s+#brandbrowser-active-pill\s*\{\s*color-scheme:\s*var\(--toolbar-color-scheme,\s*inherit\);\s*\}/);
   assert.match(css, /#brandbrowser-active-pill:hover\s*\{\s*background-image:\s*linear-gradient\(var\(--brandbrowser-button-hover\),\s*var\(--brandbrowser-button-hover\)\)\s*;/);
   assert.match(css, /#brandbrowser-active-pill:active\s*\{\s*background-image:\s*linear-gradient\(var\(--brandbrowser-button-active\),\s*var\(--brandbrowser-button-active\)\)\s*;/);
   assert.match(css, /\.brandbrowser-drawer\s+\.brandbrowser-library-row\s*\{[^}]*background-color:\s*var\(--brandbrowser-surface\)\s*;/);

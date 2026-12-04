@@ -8,25 +8,41 @@
 }
 
 #brandbrowser-rail,
-#brandbrowser-active-pill,
+#brandbrowser-active-pill {
+  --brandbrowser-border: var(--chrome-content-separator-color,
+    var(--sidebar-border-color, color-mix(in srgb, currentColor 18%, transparent)));
+  --brandbrowser-muted: color-mix(in srgb, currentColor 72%, transparent);
+  --brandbrowser-button-radius: var(--toolbarbutton-border-radius, var(--border-radius-medium, 6px));
+  --brandbrowser-button-hover: var(--toolbarbutton-background-color-hover,
+    color-mix(in srgb, currentColor 9%, transparent));
+  --brandbrowser-button-active: var(--toolbarbutton-background-color-active,
+    color-mix(in srgb, currentColor 16%, transparent));
+  --brandbrowser-badge-ring: var(--toolbar-background-color,
+    var(--toolbox-background-color, Canvas));
+
+  color: inherit;
+  color-scheme: var(--toolbar-color-scheme, inherit);
+  text-shadow: none;
+}
+
 .brandbrowser-dialog,
 .brandbrowser-drawer {
-  --brandbrowser-rail-bg: var(--sidebar-background-color,
+  --brandbrowser-panel-bg: var(--sidebar-background-color,
     var(--brandbrowser-toolbox-bg, var(--toolbar-background-color, Canvas)));
   --brandbrowser-text: var(--sidebar-text-color,
     var(--brandbrowser-toolbox-text, var(--toolbar-text-color, CanvasText)));
   --brandbrowser-border: var(--sidebar-border-color,
     var(--chrome-content-separator-color, color-mix(in srgb, currentColor 16%, transparent)));
-  --brandbrowser-muted: color-mix(in srgb, var(--brandbrowser-text) 70%, var(--brandbrowser-rail-bg));
-  --brandbrowser-surface: color-mix(in srgb, currentColor 6%, var(--brandbrowser-rail-bg));
-  --brandbrowser-highlight: color-mix(in srgb, var(--brandbrowser-accent) 19%, var(--brandbrowser-rail-bg));
+  --brandbrowser-muted: color-mix(in srgb, var(--brandbrowser-text) 70%, var(--brandbrowser-panel-bg));
+  --brandbrowser-surface: color-mix(in srgb, currentColor 6%, var(--brandbrowser-panel-bg));
+  --brandbrowser-highlight: color-mix(in srgb, var(--brandbrowser-accent) 19%, var(--brandbrowser-panel-bg));
   --brandbrowser-button-radius: var(--toolbarbutton-border-radius, var(--border-radius-medium, 6px));
   --brandbrowser-button-hover: var(--toolbarbutton-background-color-hover,
     color-mix(in srgb, currentColor 9%, transparent));
   --brandbrowser-button-active: var(--toolbarbutton-background-color-active,
     color-mix(in srgb, currentColor 16%, transparent));
 
-  background-color: var(--brandbrowser-rail-bg);
+  background-color: var(--brandbrowser-panel-bg);
   color: var(--brandbrowser-text);
 
   :root[lwtheme] & {
@@ -45,6 +61,15 @@
 
   :root[lwt-sidebar="dark"] & {
     color-scheme: dark;
+  }
+}
+
+:root[lwtheme] #browser {
+  background-color: transparent;
+  color: var(--toolbox-text-color);
+
+  &:-moz-window-inactive {
+    color: var(--toolbox-text-color-inactive, var(--toolbox-text-color));
   }
 }
 
@@ -69,9 +94,35 @@
   min-inline-size: 52px;
   min-block-size: 0;
   border-inline-end: 1px solid var(--brandbrowser-border);
+  background-color: transparent;
   font: menu;
   text-shadow: none;
   transition: background-color var(--inactive-window-transition, 0s);
+}
+
+:root[lwtheme] #brandbrowser-rail {
+  color-scheme: inherit;
+  --brandbrowser-badge-ring: var(--toolbox-background-color, Canvas);
+
+  &:-moz-window-inactive {
+    --brandbrowser-badge-ring: var(--toolbox-background-color-inactive, var(--toolbox-background-color, Canvas));
+  }
+}
+
+:root[lwtheme] .brandbrowser-rail-action {
+  color: inherit;
+}
+
+:root[lwtheme][theme-image-in-toolbox] #brandbrowser-rail {
+  background-color: var(--toolbox-background-color);
+  background-image: var(--toolbox-background-image);
+  background-repeat: var(--toolbox-background-repeat);
+  background-position: var(--toolbox-background-position);
+  background-size: var(--toolbox-background-size);
+
+  &:-moz-window-inactive {
+    background-color: var(--toolbox-background-color-inactive, var(--toolbox-background-color));
+  }
 }
 
 .brandbrowser-rail-list {
@@ -115,6 +166,7 @@
   block-size: 32px;
   font: inherit;
   font-size: 20px;
+  color: var(--toolbarbutton-icon-fill, inherit);
 }
 
 .brandbrowser-rail-action:disabled {
@@ -209,7 +261,7 @@
   box-sizing: border-box;
   inline-size: 13px;
   block-size: 13px;
-  border: 1px solid var(--brandbrowser-rail-bg);
+  border: 1px solid var(--brandbrowser-badge-ring);
   border-radius: 50%;
   background: #505467;
   color: #fff;
@@ -271,6 +323,9 @@
   padding: 3px 7px;
   border: 1px solid var(--brandbrowser-border);
   border-radius: var(--brandbrowser-button-radius);
+  background-color: color-mix(in srgb, var(--brandbrowser-accent) 19%, transparent);
+  color: inherit;
+  color-scheme: var(--toolbar-color-scheme, inherit);
   font: menu;
   text-shadow: none;
   font-weight: 650;
@@ -283,6 +338,10 @@
 
 #brandbrowser-active-pill:active {
   background-image: linear-gradient(var(--brandbrowser-button-active), var(--brandbrowser-button-active));
+}
+
+:root[lwtheme] #brandbrowser-active-pill {
+  color-scheme: var(--toolbar-color-scheme, inherit);
 }
 
 #brandbrowser-active-pill > .brandbrowser-avatar {
@@ -653,6 +712,12 @@
 
 .brandbrowser-library-row time {
   font-size: .88em;
+}
+
+@media -moz-pref("sidebar.verticalTabs") {
+  #brandbrowser-rail {
+    color-scheme: inherit;
+  }
 }
 
 @media (prefers-reduced-motion: reduce) {
