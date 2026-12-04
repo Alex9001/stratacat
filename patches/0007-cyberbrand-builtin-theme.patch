@@ -49,3 +49,15 @@ diff --git a/toolkit/mozapps/extensions/internal/XPIDatabase.sys.mjs b/toolkit/m
        let defaultFluentId = `extension-${addonIdPrefix}-${aProp}`;
        let fluentId =
          updatedAddonFluentIds.get(defaultFluentId) || defaultFluentId;
+diff --git a/toolkit/mozapps/extensions/test/browser/browser_verify_l10n_strings.js b/toolkit/mozapps/extensions/test/browser/browser_verify_l10n_strings.js
+--- a/toolkit/mozapps/extensions/test/browser/browser_verify_l10n_strings.js
++++ b/toolkit/mozapps/extensions/test/browser/browser_verify_l10n_strings.js
+@@ -24,7 +24,7 @@
+   ok(!!standardBuiltInThemes.length, "Standard built-in themes should exist");
+ 
+   for (let standardTheme of standardBuiltInThemes) {
+-    let l10nId = standardTheme.id.replace("@mozilla.org", "");
++    let l10nId = standardTheme.id.replace(/@(mozilla\.org|cyberbrand\.net)$/, "");
+     for (let prop of ["name", "description"]) {
+       let defaultFluentId = `extension-${l10nId}-${prop}`;
+       let fluentId =
