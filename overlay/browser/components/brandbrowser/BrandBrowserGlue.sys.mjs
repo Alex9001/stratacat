@@ -44,6 +44,7 @@ const locks = {
   "browser.urlbar.suggest.history": false,
   "browser.urlbar.suggest.topsites": false,
   "browser.urlbar.suggest.engines": false,
+  "browser.urlbar.suggest.quickactions": false,
   "browser.urlbar.quicksuggest.enabled": false,
   "browser.urlbar.quicksuggest.online.enabled": false,
   "browser.urlbar.trending.featureGate": false,
