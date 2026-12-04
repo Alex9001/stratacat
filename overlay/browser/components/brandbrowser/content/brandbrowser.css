@@ -4,12 +4,52 @@
 
 :root {
   --brandbrowser-accent: #7569e8;
-  --brandbrowser-border: color-mix(in srgb, CanvasText 16%, Canvas);
-  --brandbrowser-muted: color-mix(in srgb, CanvasText 70%, Canvas);
-  --brandbrowser-surface: color-mix(in srgb, CanvasText 6%, Canvas);
-  --brandbrowser-highlight: color-mix(in srgb, var(--brandbrowser-accent) 19%, Canvas);
-  --brandbrowser-rail-bg: light-dark(#e9e9ef, #202129);
   --brandbrowser-error: light-dark(#a42a3f, #ffabb6);
+}
+
+#brandbrowser-rail,
+#brandbrowser-active-pill,
+.brandbrowser-dialog,
+.brandbrowser-drawer {
+  --brandbrowser-rail-bg: var(--sidebar-background-color,
+    var(--brandbrowser-toolbox-bg, var(--toolbar-background-color, Canvas)));
+  --brandbrowser-text: var(--sidebar-text-color,
+    var(--brandbrowser-toolbox-text, var(--toolbar-text-color, CanvasText)));
+  --brandbrowser-border: var(--sidebar-border-color,
+    var(--chrome-content-separator-color, color-mix(in srgb, currentColor 16%, transparent)));
+  --brandbrowser-muted: color-mix(in srgb, var(--brandbrowser-text) 70%, var(--brandbrowser-rail-bg));
+  --brandbrowser-surface: color-mix(in srgb, currentColor 6%, var(--brandbrowser-rail-bg));
+  --brandbrowser-highlight: color-mix(in srgb, var(--brandbrowser-accent) 19%, var(--brandbrowser-rail-bg));
+  --brandbrowser-button-radius: var(--toolbarbutton-border-radius, var(--border-radius-medium, 6px));
+  --brandbrowser-button-hover: var(--toolbarbutton-background-color-hover,
+    color-mix(in srgb, currentColor 9%, transparent));
+  --brandbrowser-button-active: var(--toolbarbutton-background-color-active,
+    color-mix(in srgb, currentColor 16%, transparent));
+
+  background-color: var(--brandbrowser-rail-bg);
+  color: var(--brandbrowser-text);
+
+  :root[lwtheme] & {
+    --brandbrowser-toolbox-bg: var(--toolbox-background-color);
+    --brandbrowser-toolbox-text: var(--toolbox-text-color);
+
+    &:-moz-window-inactive {
+      --brandbrowser-toolbox-bg: var(--toolbox-background-color-inactive, var(--toolbox-background-color));
+      --brandbrowser-toolbox-text: var(--toolbox-text-color-inactive, var(--toolbox-text-color));
+    }
+  }
+
+  :root[lwt-sidebar="light"] & {
+    color-scheme: light;
+  }
+
+  :root[lwt-sidebar="dark"] & {
+    color-scheme: dark;
+  }
+}
+
+#firefox-view-button {
+  display: none !important;
 }
 
 .tabbrowser-tab[brand-hidden='true'] {
@@ -24,14 +64,14 @@
   box-sizing: border-box;
   display: flex;
   flex-direction: column;
-  flex: 0 0 56px;
-  inline-size: 56px;
-  min-inline-size: 56px;
+  flex: 0 0 52px;
+  inline-size: 52px;
+  min-inline-size: 52px;
   min-block-size: 0;
-  background: var(--brandbrowser-rail-bg);
-  color: CanvasText;
   border-inline-end: 1px solid var(--brandbrowser-border);
   font: menu;
+  text-shadow: none;
+  transition: background-color var(--inactive-window-transition, 0s);
 }
 
 .brandbrowser-rail-list {
@@ -56,21 +96,23 @@
   place-items: center;
   position: relative;
   appearance: none;
+  padding: 0;
   border: 0;
-  background: transparent;
+  border-radius: var(--brandbrowser-button-radius);
+  background-color: transparent;
   color: inherit;
   cursor: pointer;
 }
 
 .brandbrowser-rail-brand {
-  inline-size: 100%;
-  block-size: 48px;
+  inline-size: calc(100% - 8px);
+  margin-inline: 4px;
+  block-size: 44px;
 }
 
 .brandbrowser-rail-action {
   inline-size: 34px;
   block-size: 32px;
-  border-radius: 9px;
   font: inherit;
   font-size: 20px;
 }
@@ -82,11 +124,17 @@
 
 .brandbrowser-rail-brand:hover,
 .brandbrowser-rail-action:not(:disabled):hover {
-  background: color-mix(in srgb, CanvasText 9%, transparent);
+  background-color: var(--brandbrowser-button-hover);
+}
+
+.brandbrowser-rail-brand:active,
+.brandbrowser-rail-action:not(:disabled):active {
+  background-color: var(--brandbrowser-button-active);
 }
 
 .brandbrowser-rail-brand[aria-current="true"] {
-  background: color-mix(in srgb, var(--brandbrowser-accent) 20%, transparent);
+  background-color: color-mix(in srgb, var(--brandbrowser-accent) 18%,
+    var(--toolbarbutton-background-color-active, transparent));
 }
 
 .brandbrowser-rail-brand[aria-current="true"]::before {
@@ -95,7 +143,7 @@
   inset-block: 7px;
   inset-inline-start: 0;
   inline-size: 3px;
-  border-radius: 0 4px 4px 0;
+  border-radius: 4px;
   background: var(--brandbrowser-accent);
 }
 
@@ -222,12 +270,19 @@
   margin: 3px 5px;
   padding: 3px 7px;
   border: 1px solid var(--brandbrowser-border);
-  border-radius: 10px;
-  background: var(--brandbrowser-highlight);
-  color: CanvasText;
+  border-radius: var(--brandbrowser-button-radius);
   font: menu;
+  text-shadow: none;
   font-weight: 650;
   cursor: pointer;
+}
+
+#brandbrowser-active-pill:hover {
+  background-image: linear-gradient(var(--brandbrowser-button-hover), var(--brandbrowser-button-hover));
+}
+
+#brandbrowser-active-pill:active {
+  background-image: linear-gradient(var(--brandbrowser-button-active), var(--brandbrowser-button-active));
 }
 
 #brandbrowser-active-pill > .brandbrowser-avatar {
@@ -268,7 +323,7 @@
   position: absolute;
   z-index: 3;
   inset: 0;
-  background: var(--brandbrowser-highlight);
+  background: color-mix(in srgb, var(--brandbrowser-accent) 19%, Canvas);
 }
 
 #brandbrowser-curtain[hidden],
@@ -282,17 +337,16 @@
 #brandbrowser-active-pill:focus-visible,
 .brandbrowser-dialog :focus-visible,
 .brandbrowser-drawer :focus-visible {
-  outline: 2px solid AccentColor;
+  outline: var(--focus-outline, 2px solid var(--focus-outline-color, AccentColor));
   outline-offset: -2px;
 }
 
 .brandbrowser-dialog,
 .brandbrowser-drawer {
   box-sizing: border-box;
-  background: Canvas;
-  color: CanvasText;
   font: menu;
   line-height: 1.45;
+  text-shadow: none;
 }
 
 .brandbrowser-dialog {
@@ -302,7 +356,7 @@
   padding: 20px;
   border: 1px solid var(--brandbrowser-border);
   border-block-start: 3px solid var(--brandbrowser-accent);
-  border-radius: 14px;
+  border-radius: var(--border-radius-large, 14px);
   box-shadow: 0 18px 60px rgb(0 0 0 / 35%);
 }
 
@@ -382,16 +436,20 @@
 .brandbrowser-drawer button {
   padding: 5px 9px;
   border: 1px solid var(--brandbrowser-border);
-  border-radius: 7px;
-  background: var(--brandbrowser-surface);
-  color: CanvasText;
+  border-radius: var(--brandbrowser-button-radius);
+  background-color: var(--brandbrowser-surface);
+  color: inherit;
   font: inherit;
   cursor: pointer;
 }
 
-.brandbrowser-dialog button:not(:disabled):hover,
-.brandbrowser-drawer button:not(:disabled):hover {
+:where(.brandbrowser-dialog, .brandbrowser-drawer) button:not(:disabled):hover {
+  background-color: var(--brandbrowser-button-hover);
   border-color: var(--brandbrowser-muted);
+}
+
+:where(.brandbrowser-dialog, .brandbrowser-drawer) button:not(:disabled):active {
+  background-color: var(--brandbrowser-button-active);
 }
 
 .brandbrowser-dialog button:disabled,
@@ -477,7 +535,7 @@
   gap: 10px;
   min-inline-size: 0;
   text-align: start;
-  background: Canvas;
+  background: transparent;
   border-color: transparent;
 }
 
@@ -515,11 +573,12 @@
   gap: 12px;
   padding: 14px;
   border-inline-start: 1px solid var(--brandbrowser-border);
-  box-shadow: 0 0 22px rgb(0 0 0 / 24%);
+  box-shadow: var(--content-area-shadow, 0 0 22px rgb(0 0 0 / 24%));
   opacity: 0;
   visibility: hidden;
   transform: translateX(16px);
-  transition: transform 140ms ease, opacity 140ms ease, visibility 140ms;
+  transition: transform 140ms ease, opacity 140ms ease, visibility 140ms,
+    background-color var(--inactive-window-transition, 0s);
 }
 
 .brandbrowser-drawer:dir(rtl) {
@@ -587,7 +646,7 @@
   inline-size: 100%;
   padding: 7px;
   border-color: transparent;
-  background: var(--brandbrowser-surface);
+  background-color: var(--brandbrowser-surface);
   text-align: start;
   overflow-wrap: anywhere;
 }
@@ -597,6 +656,7 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
+  #brandbrowser-rail,
   .brandbrowser-drawer {
     transition: none;
   }
