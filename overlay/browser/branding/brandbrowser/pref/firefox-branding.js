@@ -294,5 +294,7 @@ pref("captivedetect.canonicalURL", "");
 
 pref("browser.contentblocking.category", "standard");
 
+pref("extensions.activeThemeID", "cyber-brand@cyberbrand.net");
+
 pref("brandbrowser.guard_containers", true);
 pref("brandbrowser.version", "1.0.0");

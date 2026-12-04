@@ -178,3 +178,30 @@ add_task(async function glueLocksIsolationAndUrlbarPrefs() {
     "The active brand pill is mounted",
   );
 });
+
+add_task(async function cyberBrandStudioIsRegisteredAsDefaultUnlockedTheme() {
+  const { BuiltInThemeConfig } = ChromeUtils.importESModule(
+    "resource:///modules/BuiltInThemeConfig.sys.mjs",
+  );
+  ok(
+    BuiltInThemeConfig.has("cyber-brand@cyberbrand.net"),
+    "CYBER BRAND Studio is registered as a built-in theme",
+  );
+  const themeInfo = BuiltInThemeConfig.get("cyber-brand@cyberbrand.net");
+  is(themeInfo.version, "1.0.0", "CYBER BRAND Studio has the expected version");
+  is(
+    themeInfo.path,
+    "resource://builtin-themes/cyberbrand/",
+    "CYBER BRAND Studio uses the packaged cyberbrand resources",
+  );
+  const defaultPrefs = Services.prefs.getDefaultBranch("");
+  is(
+    defaultPrefs.getStringPref("extensions.activeThemeID"),
+    "cyber-brand@cyberbrand.net",
+    "CYBER BRAND Studio is the default active theme",
+  );
+  ok(
+    !Services.prefs.prefIsLocked("extensions.activeThemeID"),
+    "Users can switch away from CYBER BRAND Studio in about:addons",
+  );
+});
