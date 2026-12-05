@@ -5,6 +5,7 @@ ChromeUtils.defineESModuleGetters(lazy, {
     "resource://gre/modules/ContextualIdentityService.sys.mjs",
   BrandActivityStore:
     "resource:///modules/brandbrowser/BrandActivityStore.sys.mjs",
+  BrandBookmarks: "resource:///modules/brandbrowser/BrandBookmarks.sys.mjs",
   BrandDeletionService:
     "resource:///modules/brandbrowser/BrandDeletionService.sys.mjs",
   BrandAgentManager:
@@ -399,6 +400,8 @@ export const BrandCatalog = {
     await this._db.execute("PRAGMA journal_mode=WAL");
     await this._db.execute("PRAGMA foreign_keys=ON");
     await this._db.execute("PRAGMA synchronous=FULL");
+    await this._db.execute("PRAGMA wal_autocheckpoint=64");
+    await this._db.execute("PRAGMA journal_size_limit=2097152");
     await this._db.executeTransaction(async () => {
       for (const sql of CATALOG_DDL.split(";")
         .map((s) => s.trim())
@@ -589,8 +592,15 @@ export const BrandCatalog = {
   updateBrand(uuid, draft) {
     return this.saveBrand(draft, uuid);
   },
-  saveBrand(draft, uuid = null) {
-    return this._run(() => this._save(draft, uuid));
+  async saveBrand(draft, uuid = null) {
+    const brand = await this._run(() => this._save(draft, uuid));
+    if (!uuid) {
+      // The Brand transaction has committed. A Places failure is recoverable
+      // on first use and must not prompt a retry that creates a second Brand.
+      await lazy.BrandBookmarks.ensureBrandFolder(brand.uuid).catch(console.error);
+    }
+    this.notifyListeners("brands");
+    return brand;
   },
 
   async _save(draft, uuid = null) {
@@ -729,7 +739,6 @@ export const BrandCatalog = {
       throw error;
     }
     await this._refresh();
-    this.notifyListeners("brands");
     return this.getCachedBrand(id);
   },
 
@@ -983,22 +992,60 @@ export const BrandCatalog = {
     return lazy.BrandDeletionService.deleteBrand(uuid);
   },
 
+  getMeta(key) {
+    return this._run(async () => {
+      const [row] = await this._db.execute("SELECT value FROM meta WHERE key=:key", { key });
+      return row?.getResultByName("value") ?? null;
+    });
+  },
+  setMeta(key, value) {
+    return this._run(() => this._db.execute(
+      "INSERT OR REPLACE INTO meta (key,value) VALUES (:key,:value)", { key, value },
+    ));
+  },
+  getBrandBookmarkRoot(uuid) {
+    return this._run(async () => {
+      const [row] = await this._db.execute(
+        "SELECT folder_guid FROM brand_bookmark_roots WHERE brand_id=:uuid", { uuid },
+      );
+      return row?.getResultByName("folder_guid") ?? null;
+    });
+  },
+  setBrandBookmarkRoot(uuid, guid) {
+    return this._run(async () => {
+      await this.assertBrandWritable(uuid);
+      await this._db.execute(
+        `INSERT INTO brand_bookmark_roots (brand_id,folder_guid,updated_at)
+         VALUES (:uuid,:guid,:time) ON CONFLICT(brand_id) DO UPDATE SET
+         folder_guid=excluded.folder_guid, updated_at=excluded.updated_at`,
+        { uuid, guid, time: Date.now() },
+      );
+    });
+  },
+
   async getBrandLibrary(uuid) {
     await this.init();
     let brand = await this.getBrand(uuid);
     if (!brand) {
       throw new Error(`Unknown brand: ${uuid}`);
     }
-    let [items, history, downloads] = await Promise.all([
+    let [items, history, downloads, bookmarks] = await Promise.all([
       this.listItems(uuid),
       lazy.BrandActivityStore.searchHistory(uuid, "", 100),
       lazy.BrandActivityStore.listDownloads(uuid),
+      lazy.BrandBookmarks.listBookmarksForBrand(uuid).catch(() => []),
     ]);
+    const byURL = new Map();
+    for (const item of [...items, ...bookmarks]) {
+      if (item.type === "bookmark" && !byURL.has(item.url)) {
+        byURL.set(item.url, item);
+      }
+    }
     return {
       pinnedApps: items.filter(
         (item) => item.type == "pin" || item.type == "pinnedApp",
       ),
-      bookmarks: items.filter((item) => item.type == "bookmark"),
+      bookmarks: Array.from(byURL.values()),
       history,
       downloads,
       downloadDir: brand.downloadDir,
@@ -1079,11 +1126,29 @@ export const BrandCatalog = {
     this._brandCache.clear();
     this._retiredContextIds.clear();
     this._recovery = null;
-    await db?.close();
+    try {
+      await db?.execute("PRAGMA wal_checkpoint(TRUNCATE)");
+    } catch (error) {
+      console.warn("BrandCatalog: shutdown checkpoint failed", error);
+    } finally {
+      await db?.close();
+    }
   },
 };
 
 export const BrandBackendAdapter = {
+  onBrandSwitched(window, brandUuid) {
+    return lazy.BrandBookmarks.onBrandSwitched(window, brandUuid);
+  },
+
+  toggleTabAgentShare(tab) {
+    return lazy.BrandAgentManager.toggleTabAgentShare(tab);
+  },
+
+  getTabAgentState(tab) {
+    return lazy.BrandAgentManager.getTabAgentState(tab);
+  },
+
   listBrands() {
     // Keep the rail attachable while storage is unavailable. Mutations still
     // require a successfully opened catalog.

@@ -15,6 +15,8 @@ pref("browser.preonboarding.enabled", false);
 pref("termsofuse.bypassNotification", true);
 pref("default-browser-agent.enabled", false);
 pref("browser.tabs.insertRelatedAfterCurrent", false);
+pref("browser.compactmode.show", true);
+pref("browser.uidensity", 1);
 pref("extensions.installDistroAddons", true);
 
 // Container isolation and shared-workstation defaults.

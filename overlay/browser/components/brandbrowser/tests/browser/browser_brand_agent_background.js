@@ -338,3 +338,195 @@ add_task(async function test_agent_background_isolation_input_upload_popup_and_t
   is(postTakeOver.innerWindowId, agentState.innerWindowId, "Live Take Over preserved exact innerWindowId (zero reload!)");
   is(postTakeOver.marker, "preserved-42", "Live Take Over preserved in-memory JS marker");
 });
+
+add_task(async function test_shared_tab_optimal_browsing_and_chrome_defaults() {
+  const catalog = brandService("BrandCatalog");
+  const manager = brandService("BrandAgentManager");
+  const controller = await awaitBrandController();
+
+  is(
+    Services.prefs.getBoolPref("browser.compactmode.show"),
+    true,
+    "Compact mode is available by default",
+  );
+  is(Services.prefs.getIntPref("browser.uidensity"), 1, "The default UI density is compact");
+
+  await SimpleTest.promiseFocus(window);
+  for (const key of ["k", "e"]) {
+    EventUtils.synthesizeKey(key, { ctrlKey: true });
+    await TestUtils.waitForTick();
+    ok(
+      !controller.dialogs.isOpen,
+      `Ctrl+${key.toUpperCase()} leaves the Brand quick switcher closed`,
+    );
+  }
+
+  const brand = await testBrand("Shared Agent Tab");
+  await catalog.setBrandAgentPolicy(brand.uuid, {
+    agentAllowed: true,
+    allowedOrigins: ["https://example.com"],
+  });
+  await catalog.moveBrand(brand.uuid, {
+    beforeUuid: catalog.getCachedBrands()[0].uuid,
+    pinned: true,
+  });
+  await switchToBrand(brand);
+
+  const rail = document.getElementById("brandbrowser-rail");
+  ok(
+    !rail.querySelector("h1, h2, h3, h4, h5, h6, [role=heading]"),
+    "The Brand rail has no heading",
+  );
+  ok(!rail.textContent.includes("\u25c6"), "The Brand rail has no diamond heading marker");
+
+  const userTab = brandTab(brand, FIXTURE_URL);
+  const browser = userTab.linkedBrowser;
+  const loaded = BrowserTestUtils.browserLoaded(browser, false, FIXTURE_URL);
+  gBrowser.selectedTab = userTab;
+  await loaded;
+
+  const contextLine = userTab.querySelector(".tab-context-line");
+  Assert.ok(contextLine, "The Brand tab has a context line element");
+  is(getComputedStyle(contextLine).display, "none", "The Brand tab's context line is hidden");
+
+  const cookieName = "bb_agent_cookie";
+  const cookieValue = "secret_token_42";
+  const cookie = `${cookieName}=${cookieValue}`;
+  await SpecialPowers.spawn(browser, [cookie], cookiePair => {
+    const doc = content.document;
+    doc.cookie = `${cookiePair}; Path=/`;
+
+    // The fixture's profile controls start outside a form.
+    const input = doc.getElementById("bio-input");
+    input.name = "display-name";
+    const card = input.parentElement;
+    const form = doc.createElement("form");
+    card.before(form);
+    form.append(card);
+  });
+
+  const shareButton = document.getElementById("brandbrowser-agent-share-button");
+  Assert.ok(
+    shareButton && !shareButton.hidden,
+    "The one-click share button is available for the selected Brand tab",
+  );
+  shareButton.click();
+  await BrowserTestUtils.waitForCondition(
+    () => userTab.getAttribute("brand-agent-state") === "shared",
+    "One click marks the user tab as shared",
+  );
+
+  const session = await manager.dispatch("session.start", {
+    brand: brand.uuid,
+    client_name: "mochitest-shared-tab",
+  });
+  const sessionParams = { session_id: session.session_id };
+  try {
+    const { tabs } = await manager.dispatch("tab.list", sessionParams);
+    const sharedTab = tabs.find(tab => tab.browsing_context_id === browser.browsingContext.id);
+    Assert.ok(sharedTab?.shared_by_user, "The session automatically attached the shared user tab");
+    const tabParams = { ...sessionParams, tab_id: sharedTab.tab_id };
+    await BrowserTestUtils.waitForCondition(
+      () => userTab.getAttribute("brand-agent-state") === "active",
+      "The attached tab is highlighted as active",
+    );
+
+    const extracted = await manager.dispatch("page.extract", { ...tabParams, mode: "all" });
+    is(extracted.outcome, "done", "Extraction succeeded on the live page");
+    ok(extracted.markdown?.trim(), "Extraction returned nonempty Markdown");
+    ok(extracted.forms?.length > 0, "Extraction returned the profile form");
+    ok(extracted.cookie_names?.includes(cookieName), "Extraction returned the Brand cookie name");
+    ok(!JSON.stringify(extracted).includes(cookieValue), "Extraction kept the Brand cookie value private");
+
+    let sentBrandCookie = false;
+    const observeFetch = subject => {
+      const channel = subject.QueryInterface(Ci.nsIHttpChannel);
+      if (channel.URI.spec === FIXTURE_URL &&
+          channel.loadInfo.originAttributes.userContextId === brand.userContextId) {
+        channel.visitRequestHeaders({
+          visitHeader(name, value) {
+            sentBrandCookie ||= name.toLowerCase() === "cookie" && value.split(/;\s*/).includes(cookie);
+          },
+        });
+      }
+    };
+    Services.obs.addObserver(observeFetch, "http-on-modify-request");
+    try {
+      const fetched = await manager.dispatch("page.fetch", {
+        ...tabParams,
+        url: FIXTURE_URL,
+        response_type: "text",
+      });
+      is(fetched.outcome, "done", "Same-origin fetch succeeded");
+      is(fetched.status, 200, "Fetch returned HTTP 200");
+      ok(fetched.body?.includes("Display Name"), "Fetch returned the fixture markup");
+      ok(sentBrandCookie, "Fetch sent the cookie in the Brand's container");
+    } finally {
+      Services.obs.removeObserver(observeFetch, "http-on-modify-request");
+    }
+
+    const blocked = await manager.dispatch("page.fetch", {
+      ...tabParams,
+      url: "https://example.org/",
+      response_type: "text",
+    });
+    is(blocked.outcome, "origin_not_allowed", "Fetch denied an origin outside the Brand's allowlist");
+
+    const snapshot = await manager.dispatch("page.snapshot", tabParams);
+    const displayNameRef = findRefByName(snapshot.tree, /Display Name/i);
+    Assert.ok(displayNameRef, "Snapshot found the display name field");
+    const displayName = "Edited on the shared tab";
+    const batch = await manager.dispatch("input.batch", {
+      ...tabParams,
+      steps: [{ action: "fill", ref: displayNameRef, text: displayName, clear: true }],
+      snapshot_after: true,
+    });
+    is(batch.outcome, "done", "The input batch succeeded on the shared tab");
+    is(batch.completed_steps, 1, "The batch completed the fill step");
+    ok(findRefByName(batch.snapshot?.tree, /Display Name/i), "The batch returned a follow-up snapshot");
+    const savedName = await SpecialPowers.spawn(browser, [], () =>
+      content.document.getElementById("bio-input").value,
+    );
+    is(savedName, displayName, "The new value persisted in the live user tab");
+
+    const compact = await manager.dispatch("page.snapshot", { ...tabParams, format: "compact" });
+    ok(compact.snapshot_gen > 0, "Compact capture returned a snapshot generation");
+    ok(JSON.stringify(compact).includes("Display Name"), "The compact snapshot includes the profile field");
+
+    const opened = await manager.dispatch("tab.open", {
+      ...sessionParams,
+      url: FIXTURE_URL,
+      block_media: true,
+    });
+    const mediaBlockedTab = Array.from(gBrowser.tabs).find(
+      tab => tab.linkedBrowser?.browsingContext?.id === opened.browsing_context_id,
+    );
+    Assert.ok(mediaBlockedTab, "Opening with block_media created a live tab");
+    const mediaBlockedBrowser = mediaBlockedTab.linkedBrowser;
+    await BrowserTestUtils.waitForCondition(
+      () => mediaBlockedBrowser.currentURI?.spec === FIXTURE_URL &&
+        !mediaBlockedBrowser.webProgress?.isLoadingDocument,
+      "The fixture loaded with block_media enabled",
+    );
+    const closed = await manager.dispatch("tab.close", { ...sessionParams, tab_id: opened.tab_id });
+    ok(closed.ok, "The media-blocked tab closed successfully");
+    await BrowserTestUtils.waitForCondition(
+      () => !mediaBlockedTab.isConnected,
+      "The media-blocked tab was removed",
+    );
+
+    const released = await manager.dispatch("tab.release", tabParams);
+    ok(released.released, "The session released the shared user tab");
+    ok(userTab.isConnected, "The released user tab stays open");
+    await BrowserTestUtils.waitForCondition(
+      () => !userTab.hasAttribute("brand-agent-state"),
+      "Releasing the user tab removes its highlight",
+    );
+    const remaining = await manager.dispatch("tab.list", sessionParams);
+    is(remaining.tabs.length, 0, "The released tab is no longer listed in the session");
+  } finally {
+    const stopped = await manager.dispatch("session.stop", sessionParams);
+    ok(stopped.ok, "The agent session stopped cleanly");
+  }
+  ok(userTab.isConnected, "Stopping the session leaves the released user tab open");
+});

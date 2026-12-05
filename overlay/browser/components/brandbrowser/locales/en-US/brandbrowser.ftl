@@ -6,14 +6,12 @@ brandbrowser-rail =
     .aria-label = Brands
 brandbrowser-rail-pinned =
     .aria-label = Pinned brands
-brandbrowser-pinned-short =
-    .title = Pinned brands
 brandbrowser-add-action =
     .aria-label = Add brand
     .title = Add brand
 brandbrowser-switch-action =
     .aria-label = Search brands
-    .title = Search brands (Ctrl+K)
+    .title = Search brands (Ctrl+Alt+K)
 brandbrowser-library-action =
     .aria-label = Brand library
     .title = Brand library
@@ -21,30 +19,39 @@ brandbrowser-library-action =
 brandbrowser-badge-audio =
     .aria-label = Playing audio
     .title = Playing audio
+    .tooltiptext = { brandbrowser-badge-audio.title }
 brandbrowser-badge-capture =
     .aria-label = Camera, microphone, or screen sharing
     .title = Camera, microphone, or screen sharing
+    .tooltiptext = { brandbrowser-badge-capture.title }
 brandbrowser-badge-upload =
     .aria-label = Upload in progress
-    .title = Upload in progress
+    .title = Upload in progress — a tab in this brand is actively uploading data
+    .tooltiptext = { brandbrowser-badge-upload.title }
 brandbrowser-vpn-connected =
     .aria-label = Network route connected
     .title = Network route connected
+    .tooltiptext = { brandbrowser-vpn-connected.title }
 brandbrowser-vpn-blocked =
     .aria-label = Network access blocked by kill switch
     .title = Network access blocked by kill switch
+    .tooltiptext = { brandbrowser-vpn-blocked.title }
 brandbrowser-vpn-disconnected =
     .aria-label = Network route disconnected
     .title = Network route disconnected
+    .tooltiptext = { brandbrowser-vpn-disconnected.title }
 brandbrowser-vpn-pending =
     .aria-label = Waiting for network route status
     .title = Waiting for network route status
+    .tooltiptext = { brandbrowser-vpn-pending.title }
 brandbrowser-badge-agent-active =
     .aria-label = AI agent running
     .title = AI agent running
+    .tooltiptext = { brandbrowser-badge-agent-active.title }
 brandbrowser-badge-agent-paused =
     .aria-label = AI agent paused
     .title = AI agent paused
+    .tooltiptext = { brandbrowser-badge-agent-paused.title }
 # $reason (String) - Why the agent needs attention.
 # $reasonState (String) - "none" when there is no handoff reason.
 brandbrowser-badge-agent-handoff =
@@ -53,20 +60,56 @@ brandbrowser-badge-agent-handoff =
         [none] AI agent needs attention
        *[other] AI agent needs you: { $reason }
     }
+    .tooltiptext = { brandbrowser-badge-agent-handoff.title }
 
 # $brand (String) - The brand name.
+# $audio, $capture, $upload (String) - "on" or "off".
+# $vpn (String) - The network route status or "none".
 # $state (String) - The agent status.
 # $reason (String) - Why the agent needs attention.
 # $reasonState (String) - "none" when there is no handoff reason.
 brandbrowser-rail-brand-status =
-    .title = { $state ->
-        [active] { $brand } — { brandbrowser-badge-agent-active.title }
-        [paused] { $brand } — { brandbrowser-badge-agent-paused.title }
-        [handoff] { $brand } — { brandbrowser-badge-agent-handoff.title }
-       *[idle] { $brand }
+    .title = { $brand }{ $audio ->
+        [on] { " — " }{ brandbrowser-badge-audio.title }
+       *[off] { "" }
+    }{ $capture ->
+        [on] { " — " }{ brandbrowser-badge-capture.title }
+       *[off] { "" }
+    }{ $upload ->
+        [on] { " — " }{ brandbrowser-badge-upload.aria-label }
+       *[off] { "" }
+    }{ $vpn ->
+        [connected] { " — " }{ brandbrowser-vpn-connected.title }
+        [blocked] { " — " }{ brandbrowser-vpn-blocked.title }
+        [disconnected] { " — " }{ brandbrowser-vpn-disconnected.title }
+        [pending] { " — " }{ brandbrowser-vpn-pending.title }
+       *[none] { "" }
+    }{ $state ->
+        [active] { " — " }{ brandbrowser-badge-agent-active.title }
+        [paused] { " — " }{ brandbrowser-badge-agent-paused.title }
+        [handoff] { " — " }{ brandbrowser-badge-agent-handoff.title }
+       *[idle] { "" }
     }
     .tooltiptext = { brandbrowser-rail-brand-status.title }
     .aria-label = { brandbrowser-rail-brand-status.title }
+
+# $state (String) - Whether the tab is idle, shared, or in use by an agent.
+brandbrowser-agent-share-button =
+    .aria-label = Share Tab with AI
+    .title = { $state ->
+        [active] AI agent is using this tab — click to stop sharing
+        [paused] AI agent is paused on this tab — click to stop sharing
+        [handoff] AI agent needs your attention on this tab — click to stop sharing
+        [shared] This tab is shared with AI and waiting for an agent — click to stop sharing
+       *[idle] Share Tab with AI — allow an AI agent to use this tab
+    }
+    .tooltiptext = { brandbrowser-agent-share-button.title }
+brandbrowser-agent-share-menu =
+    .label = { $state ->
+        [idle] Share Tab with AI
+       *[other] Stop Sharing Tab with AI
+    }
+    .tooltiptext = { brandbrowser-agent-share-button.title }
 
 brandbrowser-edit-menu =
     .label = Edit Brand…

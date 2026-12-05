@@ -3,6 +3,7 @@ import {
   BrandBackendAdapter,
   BrandCatalog,
 } from "resource:///modules/brandbrowser/BrandCatalog.sys.mjs";
+import { BrandBookmarks } from "resource:///modules/brandbrowser/BrandBookmarks.sys.mjs";
 import { BrandActivityStore } from "resource:///modules/brandbrowser/BrandActivityStore.sys.mjs";
 import { BrandDeletionService } from "resource:///modules/brandbrowser/BrandDeletionService.sys.mjs";
 import { BrandFileGuard } from "resource:///modules/brandbrowser/BrandFileGuard.sys.mjs";
@@ -144,7 +145,9 @@ export const BrandBrowserGlue = {
         console.error(`BrandBrowserGlue: ${label} initialization failed`, ex);
       }
     };
+    BrandBookmarks.armBrowserPlacesWait();
     await attempt("BrandCatalog", () => BrandCatalog.init());
+    await attempt("BrandBookmarks", () => BrandBookmarks.init());
     await attempt("BrandRouter", () => BrandRouter.init());
     await attempt("BrandDeletionService", () => BrandDeletionService.init());
     await attempt("BrandFileGuard", () => BrandFileGuard.init());
@@ -215,7 +218,23 @@ export const BrandBrowserGlue = {
           BrandRouter.attachWindow(win);
           BrandActivityStore.attachWindow(win);
           BrandTabUnloader.attachWindow(win);
-          return lazy.BrandWindowController.attach(win, BrandBackendAdapter);
+          const controller = await lazy.BrandWindowController.attach(win, BrandBackendAdapter);
+          if (controller && !win.closed) {
+            const refreshBookmarks = () => {
+              if (controller.destroyed || win.closed) {
+                return;
+              }
+              BrandBackendAdapter.onBrandSwitched(
+                win, BrandBookmarks.getActiveBrandUuidForWindow(win)
+              ).catch(console.error);
+            };
+            // TabSelect fires inside switchBrand, before the controller commits the UUID.
+            controller.listen(win.gBrowser.tabContainer, "TabSelect", () =>
+              win.queueMicrotask(refreshBookmarks)
+            );
+            refreshBookmarks();
+          }
+          return controller;
         }),
       );
     }
@@ -229,6 +248,8 @@ export const BrandBrowserGlue = {
   },
   async _shutdown() {
     Services.obs.removeObserver(this, windowTopic);
+    // Initialization can still be waiting for the browser's Places startup.
+    BrandBookmarks.cancelBrowserPlacesWait();
     await this._ready?.catch(console.error);
     try {
       await lazy.BrandAgentServer?.shutdown?.();
@@ -247,6 +268,7 @@ export const BrandBrowserGlue = {
     await BrandDeletionService.shutdown();
     await BrandTunnelManager.shutdown();
     await BrandActivityStore.shutdown();
+    await BrandBookmarks.shutdown();
     await BrandCatalog.shutdown();
   },
 };

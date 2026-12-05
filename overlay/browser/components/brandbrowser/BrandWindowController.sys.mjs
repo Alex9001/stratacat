@@ -10,6 +10,8 @@ const HTML = "http://www.w3.org/1999/xhtml";
 const ACTIVE_BRAND_KEY = "brandbrowser-active-brand";
 const ACTIVE_THEME_PREF = "extensions.activeThemeID";
 const HIDDEN = "brand-hidden";
+const AGENT_STATE = "brand-agent-state";
+const TAB_AGENT_STATES = new Set(["active", "paused", "handoff", "shared"]);
 const DEFAULT_ACCENT = "#7c5cff";
 const TINTABLE_THEME_IDS = new Set([
   "cyber-brand@cyberbrand.net",
@@ -60,7 +62,9 @@ const BADGES = {
  * { audio, capture, upload, vpn } snapshot (vpn: connected, blocked, disconnected).
  * subscribe(listener) returns an unsubscribe function. Notify after changes
  * with "brands", "status" or "library". avatarURL(path) optionally resolves a
- * hashed avatar to a trusted local URL.
+ * hashed avatar to a trusted local URL. getTabAgentState(tab) optionally
+ * reports active, paused, handoff or shared. toggleTabAgentShare(tab) handles
+ * user grants and revocations. onBrandSwitched(window, uuid) follows selection.
  */
 export class BrandWindowController {
   static forWindow(window) {
@@ -147,6 +151,7 @@ export class BrandWindowController {
     this.rail = new ui.BrandRail(this, railRoot);
     this.dialogs = new ui.BrandDialogs(this);
     this.drawer = new ui.BrandDrawer(this, this.contentBox);
+    this.mountAgentShareControls();
 
     this.titleObserver = new window.MutationObserver(() => this.updateTitle());
     this.titleObserver.observe(document.head, { childList: true, subtree: true, characterData: true });
@@ -232,6 +237,106 @@ export class BrandWindowController {
     button.type = "button";
     button.addEventListener("click", handler);
     return button;
+  }
+
+  mountAgentShareControls() {
+    const pageActions = this.document.getElementById("page-action-buttons");
+    if (pageActions) {
+      const button = this.mount(pageActions, "button", "brandbrowser-agent-share-button");
+      button.type = "button";
+      button.setAttribute("data-l10n-attrs", "tooltiptext");
+      this.listen(button, "click", () => this.toggleTabAgentShare(this.browser.selectedTab));
+      this.agentShareButton = button;
+    }
+
+    const menu = this.document.getElementById("tabContextMenu");
+    if (menu) {
+      const item = this.document.createXULElement("menuitem");
+      item.id = "brandbrowser-tab-agent-share";
+      item.hidden = true;
+      item.setAttribute("type", "checkbox");
+      item.setAttribute("autocheck", "false");
+      menu.append(item);
+      this.createdNodes.push(item);
+      this.listen(menu, "popupshowing", event => {
+        if (event.target === menu) {
+          this.agentShareContextTab = menu.triggerNode?.closest?.(".tabbrowser-tab") ??
+            this.window.TabContextMenu?.contextTab ?? this.browser.selectedTab;
+          if (this.agentShareContextTab) {
+            this.updateTabAgentState(this.agentShareContextTab);
+          }
+          this.updateAgentShareControl(item, this.agentShareContextTab);
+        }
+      });
+      // XUL can dispatch command after popuphidden. Keep the tab captured
+      // when the menu opened so the command still acts on that tab.
+      this.listen(item, "command", () => this.toggleTabAgentShare(this.agentShareContextTab));
+      this.agentShareMenuItem = item;
+    }
+    this.updateAgentShareControls();
+  }
+
+  isAgentBrandTab(tab) {
+    return this.isAvailable(this.brandOfTab(tab)) && !tab.closing &&
+      !tab.linkedBrowser?.browsingContext?.originAttributes?.privateBrowsingId &&
+      !PrivateBrowsingUtils.isWindowPrivate(this.window);
+  }
+
+  updateTabAgentState(tab) {
+    const state = this.isAgentBrandTab(tab) ? this.backend.getTabAgentState?.(tab) : null;
+    if (TAB_AGENT_STATES.has(state)) {
+      if (tab.getAttribute(AGENT_STATE) !== state) {
+        tab.setAttribute(AGENT_STATE, state);
+      }
+    } else if (tab.hasAttribute(AGENT_STATE)) {
+      tab.removeAttribute(AGENT_STATE);
+    }
+  }
+
+  updateAgentShareControl(control, tab) {
+    const available = typeof this.backend.toggleTabAgentShare === "function" &&
+      this.isAgentBrandTab(tab);
+    if (control.hidden !== !available) {
+      control.hidden = !available;
+    }
+    if (!available) {
+      return;
+    }
+    const state = tab.getAttribute(AGENT_STATE) ?? "idle";
+    const id = control === this.agentShareButton ? "agent-share-button" : "agent-share-menu";
+    if (control.getAttribute(AGENT_STATE) === state) {
+      return;
+    }
+    control.setAttribute(AGENT_STATE, state);
+    this.label(control, id, { state });
+    if (control === this.agentShareButton) {
+      control.setAttribute("aria-pressed", String(state !== "idle"));
+      control.textContent = { idle: "✧", shared: "⇄", paused: "⏸", handoff: "!" }[state] ?? "✦";
+    } else {
+      control.setAttribute("checked", String(state !== "idle"));
+    }
+  }
+
+  updateAgentShareControls() {
+    if (this.agentShareButton) {
+      this.updateAgentShareControl(this.agentShareButton, this.browser.selectedTab);
+    }
+    if (this.agentShareMenuItem?.parentElement?.state === "open") {
+      this.updateAgentShareControl(this.agentShareMenuItem, this.agentShareContextTab);
+    }
+  }
+
+  toggleTabAgentShare(tab) {
+    this.run(async () => {
+      if (this.isAgentBrandTab(tab) && tab.isConnected) {
+        await this.backend.toggleTabAgentShare?.(tab);
+        if (!this.destroyed) {
+          this.updateTabAgentState(tab);
+          this.updateAgentShareControls();
+          this.queueStatus();
+        }
+      }
+    });
   }
 
   listen(target, type, handler, options) {
@@ -435,6 +540,8 @@ export class BrandWindowController {
     this.active_brand_uuid = uuid;
     this.applyTabFilter();
     this.selectedTabs.set(uuid, tab);
+    this.updateTabAgentState(tab);
+    this.updateAgentShareControls();
     if (!this.curtain.hidden) {
       this.setCurtainTarget(tab);
     }
@@ -450,6 +557,7 @@ export class BrandWindowController {
       } catch {
         // SessionStore may not be tracking the window yet.
       }
+      this.backend.onBrandSwitched?.(this.window, this.activeBrand?.uuid);
       this.drawer.onBrandChanged();
       this.renderChrome();
     }
@@ -494,6 +602,8 @@ export class BrandWindowController {
     const tab = event.target;
     switch (event.type) {
       case "TabSelect":
+        this.updateTabAgentState(tab);
+        this.updateAgentShareControls();
         if (this.selectingBrandTab) {
           break;
         }
@@ -526,6 +636,8 @@ export class BrandWindowController {
         break;
       case "TabOpen":
       case "SSTabRestoring":
+        this.updateTabAgentState(tab);
+        this.updateAgentShareControls();
         if (this.brandOfTab(tab) !== this.active_brand_uuid) {
           tab.setAttribute(HIDDEN, "true");
           if (tab === this.browser.selectedTab) {
@@ -537,6 +649,10 @@ export class BrandWindowController {
         }
         break;
       case "TabClose":
+        tab.removeAttribute(AGENT_STATE);
+        if (tab === this.agentShareContextTab) {
+          this.agentShareContextTab = null;
+        }
         if (tab === this.pendingSelection?.tab) {
           this.pendingSelection = null;
         }
@@ -582,11 +698,11 @@ export class BrandWindowController {
       return;
     }
     const key = event.key.toLowerCase();
-    const accel = (event.ctrlKey || event.metaKey) && !event.altKey;
+    const accel = event.ctrlKey || event.metaKey;
     let action;
-    if (accel && !event.shiftKey && key === "k") {
+    if (accel && event.altKey && !event.shiftKey && key === "k") {
       action = () => this.dialogs.openQuickSwitcher();
-    } else if (accel && key === "t" && this.activeBrand) {
+    } else if (accel && !event.altKey && key === "t" && this.activeBrand) {
       action = event.shiftKey ? () => this.reopenTab() : () => this.newTab();
     } else if (event.altKey && !event.ctrlKey && !event.metaKey &&
                !event.shiftKey && /^[1-9]$/.test(key)) {
@@ -779,6 +895,10 @@ export class BrandWindowController {
           }
         }
         this.tabStatus = status;
+        for (const tab of this.browser.tabs) {
+          this.updateTabAgentState(tab);
+        }
+        this.updateAgentShareControls();
         this.rail.updateStatus();
       });
     }
@@ -790,7 +910,7 @@ export class BrandWindowController {
     }
   }
 
-  badges(brand, status = this.backend.getBrandStatus?.(brand.uuid) ?? {}) {
+  badgeTypes(brand, status) {
     const tabs = this.tabStatus?.get(brand.uuid);
     const types = [];
     if (status.audio || tabs?.audio) {
@@ -814,12 +934,16 @@ export class BrandWindowController {
       const reported = status.vpn;
       types.push(["connected", "blocked", "disconnected"].includes(reported) ? reported : "pending");
     }
+    return types;
+  }
+
+  badges(types, reason) {
     return types.map(type => {
       const [symbol, id] = BADGES[type];
       const agentClass = type.startsWith("agent") ? ` ${id}` : "";
       const badge = this.element("span", `brandbrowser-badge is-${type}${agentClass}`);
       badge.setAttribute("role", "img");
-      const reason = status.agentReason ?? "";
+      badge.setAttribute("data-l10n-attrs", "tooltiptext");
       this.label(badge, id, type === "agentHandoff" ?
         { reason, reasonState: reason ? "some" : "none" } : undefined);
       badge.textContent = symbol;
@@ -921,12 +1045,14 @@ export class BrandWindowController {
     this.dialogs?.destroy();
     this.rail?.destroy();
     this.drawer?.destroy();
+    this.agentShareContextTab = null;
     this.contentBox?.classList.remove("brandbrowser-content-box");
     for (const node of this.createdNodes) {
       node.remove();
     }
     for (const tab of this.browser.tabs) {
       tab.removeAttribute(HIDDEN);
+      tab.removeAttribute(AGENT_STATE);
     }
     const root = this.document.documentElement;
     root.removeAttribute("brandbrowser-active");

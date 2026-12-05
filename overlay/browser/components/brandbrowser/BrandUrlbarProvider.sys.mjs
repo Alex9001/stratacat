@@ -6,15 +6,16 @@ import {
 import { ProvidersManager } from "moz-src:///browser/components/urlbar/UrlbarProvidersManager.sys.mjs";
 import { UrlbarResult } from "chrome://browser/content/urlbar/UrlbarResult.mjs";
 import { BrandCatalog } from "resource:///modules/brandbrowser/BrandCatalog.sys.mjs";
+import { BrandBookmarks } from "resource:///modules/brandbrowser/BrandBookmarks.sys.mjs";
 import { BrandActivityStore } from "resource:///modules/brandbrowser/BrandActivityStore.sys.mjs";
 import { BrandRouter } from "resource:///modules/brandbrowser/BrandRouter.sys.mjs";
 
 function owner(context, controller) {
   const win = controller?.browserWindow ?? controller?.input?.window;
-  const id = win
-    ? BrandRouter.getWindowUserContextId(win)
-    : (context.brandUserContextId ?? context.userContextId);
-  return BrandCatalog.getCachedBrandByContextId(id);
+  if (win) {
+    return BrandCatalog.getCachedBrand(BrandBookmarks.getActiveBrandUuidForWindow(win));
+  }
+  return BrandCatalog.getCachedBrandByContextId(context.brandUserContextId ?? context.userContextId);
 }
 
 export const BrandUrlbarProvider = new (class extends UrlbarProvider {
@@ -58,14 +59,23 @@ export const BrandUrlbarProvider = new (class extends UrlbarProvider {
       this.queries.get(context) === token &&
       owner(context, controller)?.uuid === brand.uuid &&
       !BrandRouter.isContextBlocked(brand.userContextId);
-    const query = context.searchString.trim().toLowerCase();
+    const sources = UrlbarUtils.RESULT_SOURCE;
+    const restrictions = { "*": sources.BOOKMARKS, "^": sources.HISTORY, "%": sources.TABS };
+    const input = context.searchString.trimStart();
+    const prefix = input.match(/^([*^%])(?:\s+|$)/);
+    const restrictedSource = context.restrictSource ?? context.searchMode?.source ??
+      restrictions[prefix?.[1]] ??
+      (context.sources?.length === 1 && Object.values(restrictions).includes(context.sources[0])
+        ? context.sources[0] : null);
+    const wantsSource = source => restrictedSource == null || restrictedSource === source;
+    const query = (prefix ? input.slice(prefix[0].length) : input).trim().toLowerCase();
     const limit = context.maxResults || 10;
     const seen = new Set();
     const types = UrlbarUtils.RESULT_TYPE;
-    const sources = UrlbarUtils.RESULT_SOURCE;
     const emit = (type, source, url, title) => {
       if (
         !current() ||
+        !wantsSource(source) ||
         seen.size >= limit ||
         seen.has(url) ||
         !/^https?:\/\//i.test(url) ||
@@ -96,7 +106,8 @@ export const BrandUrlbarProvider = new (class extends UrlbarProvider {
       add(this, result);
     };
     try {
-      for (const win of Services.wm.getEnumerator("navigator:browser")) {
+      const windows = wantsSource(sources.TABS) ? Services.wm.getEnumerator("navigator:browser") : [];
+      for (const win of windows) {
         if (PrivateBrowsingUtils.isWindowPrivate(win)) {
           continue;
         }
@@ -116,12 +127,21 @@ export const BrandUrlbarProvider = new (class extends UrlbarProvider {
           }
         }
       }
-      const [items, history] = await Promise.all([
-        BrandCatalog.listItems(brand.uuid),
-        BrandActivityStore.searchHistory(brand.uuid, query, limit),
+      const wantsBookmarks = wantsSource(sources.BOOKMARKS);
+      const [items, history, bookmarks] = await Promise.all([
+        wantsBookmarks ? BrandCatalog.listItems(brand.uuid) : [],
+        wantsSource(sources.HISTORY) ? BrandActivityStore.searchHistory(brand.uuid, query, limit) : [],
+        wantsBookmarks ? BrandBookmarks.listBookmarksForBrand(brand.uuid).catch(() => []) : [],
       ]);
       for (const item of items) {
         if (["pin", "bookmark", "pinnedApp"].includes(item.type)) {
+          emit(types.URL, sources.BOOKMARKS, item.url, item.title);
+        }
+      }
+      // A native bookmark may have moved while another source was loading.
+      const root = BrandBookmarks.getCachedFolderGuid(brand.uuid);
+      for (const item of bookmarks) {
+        if (root && !BrandBookmarks.isHiddenInTree(root, item.id)) {
           emit(types.URL, sources.BOOKMARKS, item.url, item.title);
         }
       }

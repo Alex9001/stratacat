@@ -47,7 +47,38 @@ var (
 	integer = Property{Type: "integer"}
 	number  = Property{Type: "number"}
 	boolean = Property{Type: "boolean"}
+	object  = Property{Type: "object"}
 	strings = Property{Type: "array", Items: &str}
+
+	batchStep = Property{Type: "object", Required: []string{"action"}, Properties: map[string]Property{
+		"action":      {Type: "string", Enum: []string{"click", "hover", "drag", "scroll", "fill", "insert_text", "press_key", "select_option", "wait_for"}},
+		"ref":         str,
+		"x":           number,
+		"y":           number,
+		"from_ref":    str,
+		"from_x":      number,
+		"from_y":      number,
+		"to_ref":      str,
+		"to_x":        number,
+		"to_y":        number,
+		"delta_x":     number,
+		"delta_y":     number,
+		"button":      {Type: "string", Enum: []string{"left", "middle", "right", "back", "forward"}},
+		"click_count": integer,
+		"modifiers":   strings,
+		"steps":       integer,
+		"text":        str,
+		"clear":       boolean,
+		"key":         str,
+		"value":       str,
+		"values":      strings,
+		"label":       str,
+		"index":       integer,
+		"state":       str,
+		"url_pattern": str,
+		"timeout_ms":  integer,
+	}}
+	batchSteps = Property{Type: "array", Items: &batchStep}
 )
 
 var Tools = []Tool{
@@ -57,18 +88,30 @@ var Tools = []Tool{
 	}),
 	tool("session_status", "session.status", "Get session status, tabs, dialogs, and staged assets.", true, nil, nil),
 	tool("session_stop", "session.stop", "Stop the agent session and release its tabs.", true, nil, nil),
-	tool("open_tab", "tab.open", "Open a tab at a URL in the agent session.", true, []string{"url"}, map[string]Property{
-		"url": str, "viewport": {Type: "object", Properties: map[string]Property{"width": integer, "height": integer}, Required: []string{"width", "height"}},
+	tool("open_tab", "tab.open", "Open a tab at a URL in the agent session, optionally blocking media to reduce bandwidth.", true, []string{"url"}, map[string]Property{
+		"url": str, "viewport": {Type: "object", Properties: map[string]Property{"width": integer, "height": integer}, Required: []string{"width", "height"}}, "block_media": boolean,
 	}),
 	tool("list_tabs", "tab.list", "List tabs in the agent session.", true, nil, nil),
-	tool("close_tab", "tab.close", "Close a tab in the agent session.", true, []string{"tab_id"}, map[string]Property{
+	tool("close_tab", "tab.close", "Close an agent-owned tab in the agent session.", true, []string{"tab_id"}, map[string]Property{
+		"tab_id": str,
+	}),
+	tool("release_tab", "tab.release", "Return a user-shared tab to the user without closing it.", true, []string{"tab_id"}, map[string]Property{
 		"tab_id": str,
 	}),
 	tool("navigate", "tab.navigate", "Go to a URL or navigate the tab's history.", true, []string{"tab_id"}, map[string]Property{
 		"tab_id": str, "url": str, "action": {Type: "string", Enum: []string{"goto", "back", "forward", "reload"}},
 	}),
-	tool("snapshot", "page.snapshot", "Get the tab's accessibility tree and element references, optionally as a diff.", true, []string{"tab_id"}, map[string]Property{
+	tool("snapshot", "page.snapshot", "Get the tab's accessibility tree and element references, optionally as a diff. Use the compact format and max_nodes to bound large trees; prefer extract when reading page content.", true, []string{"tab_id"}, map[string]Property{
 		"tab_id": str, "scope_ref": str, "interactive_only": boolean, "diff_from_gen": integer,
+		"format": {Type: "string", Enum: []string{"json", "compact"}}, "max_nodes": integer,
+	}),
+	tool("extract", "page.extract", "Extract markdown, links, forms, tables, or text from the tab's live browser context. Prefer this over a full snapshot when reading page content.", true, []string{"tab_id"}, map[string]Property{
+		"tab_id": str, "mode": {Type: "string", Enum: []string{"markdown", "links", "forms", "tables", "text", "all"}}, "scope_ref": str, "max_chars": integer,
+	}),
+	tool("brand_fetch", "page.fetch", "Fetch a URL through the tab using the browser's cookies and cache. Prefer this for cookie/cache-backed requests.", true, []string{"tab_id", "url"}, map[string]Property{
+		"tab_id": str, "url": str, "method": {Type: "string", Enum: []string{"GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"}},
+		"headers": object, "body": str, "cache": {Type: "string", Enum: []string{"default", "force-cache", "no-cache", "reload"}},
+		"response_type": {Type: "string", Enum: []string{"text", "json", "headers_only"}}, "max_bytes": integer,
 	}),
 	tool("screenshot", "page.screenshot", "Capture an image of the tab or a referenced element.", true, []string{"tab_id"}, map[string]Property{
 		"tab_id": str, "ref": str, "annotate": boolean, "format": {Type: "string", Enum: []string{"png", "webp"}}, "quality": number,
@@ -96,6 +139,9 @@ var Tools = []Tool{
 	}),
 	tool("select_option", "input.select_option", "Select options by value, label, or index in a referenced select element.", true, []string{"tab_id", "ref"}, map[string]Property{
 		"tab_id": str, "ref": str, "value": str, "label": str, "index": integer, "values": strings,
+	}),
+	tool("batch_actions", "input.batch", "Run multiple input actions in one call. Prefer this for multi-step interactions and use snapshot_after to inspect the final state efficiently.", true, []string{"tab_id", "steps"}, map[string]Property{
+		"tab_id": str, "steps": batchSteps, "continue_on_error": boolean, "snapshot_after": boolean, "interactive_only": boolean,
 	}),
 	tool("upload_file", "file.upload", "Upload staged assets or paths from the session's upload root.", true, []string{"tab_id", "ref"}, map[string]Property{
 		"tab_id": str, "ref": str, "asset_ids": strings, "paths": strings,

@@ -143,9 +143,15 @@ test("every advertised method accepts its documented parameter form", () => {
     "tab.open": { ...session, url: "about:blank", viewport: { width: 1280, height: 800 } },
     "tab.list": session,
     "tab.close": tab,
+    "tab.release": tab,
     "tab.navigate": { ...tab, action: "forward" },
     "page.snapshot": { ...tab, scope_ref: "@f0e2", diff_from_gen: 7 },
     "page.screenshot": { ...target, format: "webp" },
+    "page.extract": { ...tab, mode: "all", scope_ref: "@f0e2", max_chars: 2048 },
+    "page.fetch": { ...tab, url: "https://example.org", method: "POST", body: "query",
+      cache: "no-cache", response_type: "json", headers: { Accept: "application/json" } },
+    "input.batch": { ...tab, steps: [{ action: "fill", ref: "@f0e2", text: "test" },
+      { action: "wait_for", state: "complete" }], snapshot_after: true },
     "input.click": target,
     "input.hover": { ...tab, x: 5, y: 17 },
     "input.drag": { ...tab, from_ref: "@f0e2", to_x: 50, to_y: 20 },
@@ -203,4 +209,62 @@ test("waits require meaningful document or element criteria", () => {
     assert.ok(valid({ state, ref: "@f1e5" }), state);
   }
   assert.ok(valid({ value: "", ref: "@f1e5" }));
+});
+
+test("fetch validates HTTP requests before the content actor receives them", () => {
+  const request = { session_id: "s", tab_id: "t", url: "https://allowed.example/a" };
+  const valid = overrides => validateRpcParams("page.fetch", { ...request, ...overrides }).ok;
+  for (const url of ["//outside.example", "file:///tmp/file", "about:blank", "data:,secret", "https://u:p@example.org"]) {
+    assert.equal(valid({ url }), false, url);
+  }
+  for (const overrides of [{ method: "CONNECT" }, { body: "" }, { method: "HEAD", body: "x" },
+    { method: "POST", body: {} }, { cache: "only-if-cached" }, { response_type: "raw" },
+    { max_bytes: -1 }, { max_bytes: 0 }, { max_bytes: 1.5 }, { headers: [] }, { headers: { "bad name": "x" } },
+    { headers: { Accept: "a\r\nb" } }, { headers: { Cookie: "secret" } },
+    { headers: { Origin: "elsewhere" } }, { headers: { "Sec-Fetch-Site": "same-origin" } }]) {
+    assert.equal(valid(overrides), false, JSON.stringify(overrides));
+  }
+  for (const method of ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"]) {
+    assert.ok(valid({ method, cache: "force-cache", max_bytes: 3000000 }));
+  }
+  assert.ok(valid({ max_bytes: 1 }));
+});
+
+test("extract, compact snapshots, media blocking and release validate their parameters", () => {
+  const tab = { session_id: "s", tab_id: "t" };
+  for (const mode of ["markdown", "links", "forms", "tables", "text", "all"]) {
+    assert.ok(validateRpcParams("page.extract", { ...tab, mode, max_chars: 100001 }).ok);
+  }
+  for (const [method, args] of [
+    ["page.extract", { mode: "cookies" }], ["page.extract", { max_chars: "256" }],
+    ...[-1, 0, 1.5].map(max_chars => ["page.extract", { max_chars }]),
+    ["page.extract", { scope_ref: "document" }], ["page.snapshot", { format: "text" }],
+    ...[0, 1.5, 3001].map(max_nodes => ["page.snapshot", { max_nodes }]),
+    ["tab.open", { url: "about:blank", block_media: "yes" }], ["tab.release", { tab_id: null }],
+  ]) {
+    assert.equal(validateRpcParams(method, { ...tab, ...args }).ok, false, method);
+  }
+  for (const max_nodes of [1, 3000]) {
+    assert.ok(validateRpcParams("page.snapshot", { ...tab, format: "compact", max_nodes }).ok);
+  }
+  assert.ok(validateRpcParams("tab.open", { ...tab, url: "about:blank", block_media: true }).ok);
+  assert.ok(validateRpcParams("page.extract", { ...tab, max_chars: 1 }).ok);
+});
+
+test("batch validates every step and keeps all actions bound to the outer tab", () => {
+  const click = { action: "click", ref: "@f0e1" };
+  const valid = (steps, extra = {}) => validateRpcParams("input.batch", {
+    session_id: "s", tab_id: "t", steps, ...extra,
+  }).ok;
+  for (const steps of [[], null, [null], Array(21).fill(click), [click, { action: "batch" }],
+    [click, { action: "wait_for" }], [{ action: "fill", text: "" }], [{ action: "drag", from_ref: click.ref }],
+    [{ ...click, tab_id: "elsewhere" }], [{ ...click, params: {} }], [{ action: "click", params: null }],
+    [{ action: "scroll", delta_y: "bad" }], [{ action: "select_option", ref: click.ref, values: [1] }]]) {
+    assert.equal(valid(steps), false, JSON.stringify(steps));
+  }
+  for (const flag of ["snapshot_after", "continue_on_error", "interactive_only"]) {
+    assert.equal(valid([click], { [flag]: 1 }), false);
+  }
+  assert.ok(valid(Array(20).fill(click)));
+  assert.ok(valid([{ action: "click", params: { x: 1, y: 2 } }, { action: "wait_for", state: "complete" }]));
 });

@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"brandbrowser-agent/internal/browser"
 	"brandbrowser-agent/internal/mcp"
 	"brandbrowser-agent/internal/protocol"
 	"brandbrowser-agent/internal/testserver"
@@ -91,8 +92,9 @@ func TestMCPToolsAndSessionCleanup(t *testing.T) {
 		names = append(names, tool.Name)
 	}
 	wantNames := []string{"list_brands", "session_start", "session_status", "session_stop", "open_tab", "list_tabs",
-		"close_tab", "navigate", "snapshot", "screenshot", "click", "hover", "drag", "scroll", "fill", "insert_text",
-		"press_key", "select_option", "upload_file", "wait_for", "handle_dialog", "request_human_handoff"}
+		"close_tab", "release_tab", "navigate", "snapshot", "extract", "brand_fetch", "screenshot", "click", "hover",
+		"drag", "scroll", "fill", "insert_text", "press_key", "select_option", "batch_actions", "upload_file",
+		"wait_for", "handle_dialog", "request_human_handoff"}
 	if !reflect.DeepEqual(names, wantNames) {
 		t.Fatalf("tools = %v, want %v", names, wantNames)
 	}
@@ -141,6 +143,397 @@ func TestMCPToolsAndSessionCleanup(t *testing.T) {
 	wantCalls := []string{"auth", "brands.list", "session.start", "page.wait_for", "dialog.handle", "page.screenshot", "session.stop"}
 	if !reflect.DeepEqual(calls, wantCalls) {
 		t.Fatalf("browser calls = %v, want %v", calls, wantCalls)
+	}
+}
+
+func TestMCPToolSchemas(t *testing.T) {
+	input := strings.NewReader(`{"jsonrpc":"2.0","id":"list","method":"tools/list"}` + "\n")
+	var output bytes.Buffer
+	if err := mcp.Serve(context.Background(), input, &output, mcp.Options{}); err != nil {
+		t.Fatal(err)
+	}
+	var reply mcpReply
+	if err := json.NewDecoder(&output).Decode(&reply); err != nil || reply.ID != "list" || reply.Error != nil {
+		t.Fatalf("invalid tools/list reply: %+v, %v", reply, err)
+	}
+	var result struct {
+		Tools []struct {
+			Name        string         `json:"name"`
+			Description string         `json:"description"`
+			InputSchema browser.Schema `json:"inputSchema"`
+		} `json:"tools"`
+	}
+	if err := json.Unmarshal(reply.Result, &result); err != nil {
+		t.Fatal(err)
+	}
+	if len(result.Tools) != 26 || len(browser.Tools) != 26 {
+		t.Fatalf("MCP exposes %d tools and browser defines %d, want 26", len(result.Tools), len(browser.Tools))
+	}
+	seen := make(map[string]bool)
+	for _, exposed := range result.Tools {
+		t.Run(exposed.Name, func(t *testing.T) {
+			if exposed.Name == "" || seen[exposed.Name] {
+				t.Fatalf("duplicate or empty tool name %q", exposed.Name)
+			}
+			seen[exposed.Name] = true
+			if exposed.Description == "" {
+				t.Fatal("missing tool description")
+			}
+			definition, ok := browser.Lookup(exposed.Name)
+			if !ok {
+				t.Fatalf("MCP exposed unknown tool %q", exposed.Name)
+			}
+			if !reflect.DeepEqual(exposed.InputSchema, definition.InputSchema) {
+				t.Fatalf("MCP schema = %+v, want %+v", exposed.InputSchema, definition.InputSchema)
+			}
+			validateSchema(t, exposed.InputSchema)
+			_, hasSession := exposed.InputSchema.Properties["session_id"]
+			if hasSession != definition.Session {
+				t.Fatalf("session_id present = %v, tool session = %v", hasSession, definition.Session)
+			}
+		})
+	}
+}
+
+func validateSchema(t *testing.T, schema browser.Schema) {
+	t.Helper()
+	if schema.Type != "object" {
+		t.Fatalf("schema type = %q, want object", schema.Type)
+	}
+	if schema.Properties == nil {
+		t.Fatal("schema has no properties object")
+	}
+	required := make(map[string]bool)
+	for _, key := range schema.Required {
+		if required[key] {
+			t.Fatalf("duplicate required property %q", key)
+		}
+		required[key] = true
+		if _, ok := schema.Properties[key]; !ok {
+			t.Fatalf("required property %q is not declared", key)
+		}
+	}
+	for key, property := range schema.Properties {
+		validateProperty(t, key, property)
+	}
+}
+
+func validateProperty(t *testing.T, path string, property browser.Property) {
+	t.Helper()
+	switch property.Type {
+	case "string", "integer", "number", "boolean":
+		if property.Items != nil || property.Properties != nil || len(property.Required) != 0 {
+			t.Fatalf("%s is a scalar with composite schema metadata", path)
+		}
+	case "array":
+		if property.Items == nil {
+			t.Fatalf("%s is an array without item schema", path)
+		}
+		if property.Properties != nil || len(property.Required) != 0 {
+			t.Fatalf("%s is an array with object schema metadata", path)
+		}
+		validateProperty(t, path+"[]", *property.Items)
+	case "object":
+		if property.Items != nil {
+			t.Fatalf("%s is an object with array item schema", path)
+		}
+		required := make(map[string]bool)
+		for _, key := range property.Required {
+			if required[key] {
+				t.Fatalf("%s duplicates required property %q", path, key)
+			}
+			required[key] = true
+			if _, ok := property.Properties[key]; !ok {
+				t.Fatalf("%s requires undeclared property %q", path, key)
+			}
+		}
+		for key, nested := range property.Properties {
+			validateProperty(t, path+"."+key, nested)
+		}
+	default:
+		t.Fatalf("%s has invalid JSON schema type %q", path, property.Type)
+	}
+	for _, value := range property.Enum {
+		if value == "" {
+			t.Fatalf("%s has an empty enum value", path)
+		}
+	}
+}
+
+func TestOptimalToolContracts(t *testing.T) {
+	extract := expectTool(t, "extract", "page.extract", true, []string{"tab_id"}, map[string]string{
+		"tab_id": "string", "mode": "string", "scope_ref": "string", "max_chars": "integer",
+	})
+	requireEnum(t, property(t, extract, "mode"), "markdown", "links", "forms", "tables", "text", "all")
+
+	fetch := expectTool(t, "brand_fetch", "page.fetch", true, []string{"tab_id", "url"}, map[string]string{
+		"tab_id": "string", "url": "string", "method": "string", "headers": "object", "body": "string",
+		"cache": "string", "response_type": "string", "max_bytes": "integer",
+	})
+	requireEnum(t, property(t, fetch, "method"), "GET", "HEAD", "POST", "PUT", "PATCH", "DELETE")
+	requireEnum(t, property(t, fetch, "cache"), "default", "force-cache", "no-cache", "reload")
+	requireEnum(t, property(t, fetch, "response_type"), "text", "json", "headers_only")
+
+	batch := expectTool(t, "batch_actions", "input.batch", true, []string{"tab_id", "steps"}, map[string]string{
+		"tab_id": "string", "steps": "array", "continue_on_error": "boolean", "snapshot_after": "boolean",
+		"interactive_only": "boolean",
+	})
+	steps := property(t, batch, "steps")
+	if steps.Items == nil || steps.Items.Type != "object" {
+		t.Fatalf("batch steps items = %+v, want objects", steps.Items)
+	}
+	step := *steps.Items
+	if !reflect.DeepEqual(step.Required, []string{"action"}) {
+		t.Fatalf("batch step required = %v, want [action]", step.Required)
+	}
+	stepTypes := map[string]string{
+		"action": "string", "ref": "string", "x": "number", "y": "number",
+		"from_ref": "string", "from_x": "number", "from_y": "number",
+		"to_ref": "string", "to_x": "number", "to_y": "number",
+		"delta_x": "number", "delta_y": "number", "button": "string",
+		"click_count": "integer", "modifiers": "array", "steps": "integer",
+		"text": "string", "clear": "boolean", "key": "string", "value": "string",
+		"values": "array", "label": "string", "index": "integer", "state": "string",
+		"url_pattern": "string", "timeout_ms": "integer",
+	}
+	if len(step.Properties) != len(stepTypes) {
+		t.Fatalf("batch step has %d properties, want %d: %v", len(step.Properties), len(stepTypes), step.Properties)
+	}
+	for key, wantType := range stepTypes {
+		property, ok := step.Properties[key]
+		if !ok || property.Type != wantType {
+			t.Fatalf("batch step property %q = %+v, want type %q", key, property, wantType)
+		}
+	}
+	requireEnum(t, step.Properties["action"], "click", "hover", "drag", "scroll", "fill", "insert_text", "press_key", "select_option", "wait_for")
+	requireEnum(t, step.Properties["button"], "left", "middle", "right", "back", "forward")
+	requireStringArray(t, step.Properties["modifiers"], "modifiers")
+	requireStringArray(t, step.Properties["values"], "values")
+
+	expectTool(t, "release_tab", "tab.release", true, []string{"tab_id"}, map[string]string{"tab_id": "string"})
+	open := expectTool(t, "open_tab", "tab.open", true, []string{"url"}, map[string]string{
+		"url": "string", "viewport": "object", "block_media": "boolean",
+	})
+	viewport := property(t, open, "viewport")
+	if !reflect.DeepEqual(viewport.Required, []string{"width", "height"}) ||
+		viewport.Properties["width"].Type != "integer" || viewport.Properties["height"].Type != "integer" {
+		t.Fatalf("viewport schema = %+v", viewport)
+	}
+
+	snapshot := expectTool(t, "snapshot", "page.snapshot", true, []string{"tab_id"}, map[string]string{
+		"tab_id": "string", "scope_ref": "string", "interactive_only": "boolean", "diff_from_gen": "integer",
+		"format": "string", "max_nodes": "integer",
+	})
+	requireEnum(t, property(t, snapshot, "format"), "json", "compact")
+
+	for name, fragments := range map[string][]string{
+		"extract":       {"prefer"},
+		"brand_fetch":   {"cookies", "cache"},
+		"batch_actions": {"prefer", "multi-step"},
+		"release_tab":   {"without closing"},
+		"open_tab":      {"blocking media"},
+		"snapshot":      {"compact", "max_nodes", "prefer extract"},
+	} {
+		tool, _ := browser.Lookup(name)
+		description := strings.ToLower(tool.Description)
+		for _, fragment := range fragments {
+			if !strings.Contains(description, fragment) {
+				t.Fatalf("%s description %q does not mention %q", name, tool.Description, fragment)
+			}
+		}
+	}
+}
+
+func TestMCPOptimalToolRoundTrips(t *testing.T) {
+	runtime := testserver.Runtime(t)
+	var mu sync.Mutex
+	var requests []testserver.Request
+	socket := testserver.Start(t, runtime, "aaaaaaaa", "example", func(r testserver.Request) (any, *protocol.Error) {
+		if r.Method == "auth" {
+			if r.String("token") == "bootstrap-token" {
+				return map[string]bool{"ok": true}, nil
+			}
+			return nil, &protocol.Error{Code: -32000, Message: "bad token"}
+		}
+		mu.Lock()
+		requests = append(requests, r)
+		mu.Unlock()
+		if r.Method == "session.start" {
+			if r.String("brand") == "Example" {
+				return map[string]string{"session_id": "job", "session_token": "job-token"}, nil
+			}
+			return nil, &protocol.Error{Code: -32602, Message: "unknown brand"}
+		}
+		if r.String("session_id") != "job" {
+			return nil, &protocol.Error{Code: -32602, Message: "missing session"}
+		}
+		switch r.Method {
+		case "page.extract", "page.fetch", "input.batch", "tab.release", "tab.open", "page.snapshot", "session.stop":
+			return map[string]bool{"ok": true}, nil
+		}
+		return nil, &protocol.Error{Code: -32602, Message: "unexpected browser request"}
+	})
+
+	h := startMCP(t)
+	t.Setenv("BRANDBROWSER_AGENT_SOCK", socket)
+	h.run(t)
+	h.exchange(t, "init", "initialize", map[string]string{"protocolVersion": "2024-11-05"})
+	h.send(t, "", "notifications/initialized", nil)
+	h.exchange(t, "start", "tools/call", tool("session_start", map[string]any{"brand": "Example"}))
+	extractResult := h.exchange(t, "extract", "tools/call", tool("extract", map[string]any{
+		"tab_id": "tab-1", "mode": "markdown", "scope_ref": "e12", "max_chars": 1200,
+	}))
+	fetchResult := h.exchange(t, "fetch", "tools/call", tool("brand_fetch", map[string]any{
+		"tab_id": "tab-1", "url": "https://example.com/data", "method": "POST",
+		"headers": map[string]any{"x-test": "yes"}, "cache": "no-cache", "response_type": "json", "max_bytes": 2048,
+	}))
+	steps := []map[string]any{
+		{"action": "click", "ref": "e1", "button": "left", "click_count": 1, "modifiers": []string{"Shift"}},
+		{"action": "fill", "ref": "e2", "text": "hello", "clear": true},
+	}
+	batchResult := h.exchange(t, "batch", "tools/call", tool("batch_actions", map[string]any{
+		"tab_id": "tab-1", "steps": steps, "snapshot_after": true,
+	}))
+	releaseResult := h.exchange(t, "release", "tools/call", tool("release_tab", map[string]any{"tab_id": "tab-1"}))
+	openResult := h.exchange(t, "open", "tools/call", tool("open_tab", map[string]any{
+		"url": "https://example.com", "block_media": true,
+	}))
+	snapshotResult := h.exchange(t, "snapshot", "tools/call", tool("snapshot", map[string]any{
+		"tab_id": "tab-1", "format": "compact", "max_nodes": 50,
+	}))
+	for id, result := range map[string]json.RawMessage{
+		"extract": extractResult, "fetch": fetchResult, "batch": batchResult,
+		"release": releaseResult, "open": openResult, "snapshot": snapshotResult,
+	} {
+		requireToolText(t, result, `{"ok":true}`, id)
+	}
+
+	h.input.Close()
+	select {
+	case err := <-h.done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-h.ctx.Done():
+		t.Fatal("MCP did not shut down on EOF")
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	var methods []string
+	for _, request := range requests {
+		methods = append(methods, request.Method)
+	}
+	wantMethods := []string{"session.start", "page.extract", "page.fetch", "input.batch", "tab.release", "tab.open", "page.snapshot", "session.stop"}
+	if !reflect.DeepEqual(methods, wantMethods) {
+		t.Fatalf("browser methods = %v, want %v", methods, wantMethods)
+	}
+	for _, request := range requests[1:] {
+		if request.String("session_id") != "job" {
+			t.Fatalf("%s session_id params = %v", request.Method, request.Params)
+		}
+	}
+	extract, fetch, batch, release, open, snapshot := requests[1], requests[2], requests[3], requests[4], requests[5], requests[6]
+	requireJSONEqual(t, extract.Params["tab_id"], `"tab-1"`, "extract tab_id")
+	requireJSONEqual(t, extract.Params["mode"], `"markdown"`, "extract mode")
+	requireJSONEqual(t, extract.Params["scope_ref"], `"e12"`, "extract scope_ref")
+	requireJSONEqual(t, extract.Params["max_chars"], `1200`, "extract max_chars")
+	requireJSONEqual(t, fetch.Params["url"], `"https://example.com/data"`, "fetch url")
+	requireJSONEqual(t, fetch.Params["method"], `"POST"`, "fetch method")
+	requireJSONEqual(t, fetch.Params["headers"], `{"x-test":"yes"}`, "fetch headers")
+	requireJSONEqual(t, fetch.Params["cache"], `"no-cache"`, "fetch cache")
+	requireJSONEqual(t, fetch.Params["response_type"], `"json"`, "fetch response_type")
+	requireJSONEqual(t, fetch.Params["max_bytes"], `2048`, "fetch max_bytes")
+	requireJSONEqual(t, batch.Params["tab_id"], `"tab-1"`, "batch tab_id")
+	requireJSONEqual(t, batch.Params["session_id"], `"job"`, "batch session_id")
+	requireJSONEqual(t, batch.Params["steps"], `[{"action":"click","ref":"e1","button":"left","click_count":1,"modifiers":["Shift"]},{"action":"fill","ref":"e2","text":"hello","clear":true}]`, "batch steps")
+	requireJSONEqual(t, batch.Params["snapshot_after"], `true`, "batch snapshot_after")
+	requireJSONEqual(t, release.Params["tab_id"], `"tab-1"`, "release tab_id")
+	requireJSONEqual(t, open.Params["url"], `"https://example.com"`, "open url")
+	requireJSONEqual(t, open.Params["block_media"], `true`, "open block_media")
+	requireJSONEqual(t, snapshot.Params["tab_id"], `"tab-1"`, "snapshot tab_id")
+	requireJSONEqual(t, snapshot.Params["format"], `"compact"`, "snapshot format")
+	requireJSONEqual(t, snapshot.Params["max_nodes"], `50`, "snapshot max_nodes")
+}
+
+func requireToolText(t *testing.T, raw json.RawMessage, want, id string) {
+	t.Helper()
+	var result struct {
+		Content []struct {
+			Type string `json:"type"`
+			Text string `json:"text"`
+		} `json:"content"`
+	}
+	if err := json.Unmarshal(raw, &result); err != nil || len(result.Content) != 1 ||
+		result.Content[0].Type != "text" || result.Content[0].Text != want {
+		t.Fatalf("%s tool result = %s, want text %s, %v", id, raw, want, err)
+	}
+}
+
+func requireJSONEqual(t *testing.T, raw json.RawMessage, want, name string) {
+	t.Helper()
+	var got, expected any
+	if err := json.Unmarshal(raw, &got); err != nil {
+		t.Fatalf("%s is invalid JSON %s: %v", name, raw, err)
+	}
+	if err := json.Unmarshal([]byte(want), &expected); err != nil {
+		t.Fatalf("invalid %s test expectation %s: %v", name, want, err)
+	}
+	if !reflect.DeepEqual(got, expected) {
+		t.Fatalf("%s = %s, want %s", name, raw, want)
+	}
+}
+
+func expectTool(t *testing.T, name, method string, session bool, required []string, properties map[string]string) browser.Tool {
+	t.Helper()
+	tool, ok := browser.Lookup(name)
+	if !ok {
+		t.Fatalf("missing tool %q", name)
+	}
+	if tool.Method != method || tool.Session != session {
+		t.Fatalf("%s method/session = %q/%v, want %q/%v", name, tool.Method, tool.Session, method, session)
+	}
+	if !reflect.DeepEqual(tool.InputSchema.Required, required) {
+		t.Fatalf("%s required = %v, want %v", name, tool.InputSchema.Required, required)
+	}
+	wantProperties := len(properties)
+	if session {
+		wantProperties++
+		if tool.InputSchema.Properties["session_id"].Type != "string" {
+			t.Fatalf("%s session_id schema = %+v", name, tool.InputSchema.Properties["session_id"])
+		}
+	}
+	if len(tool.InputSchema.Properties) != wantProperties {
+		t.Fatalf("%s properties = %v, want %d entries", name, tool.InputSchema.Properties, wantProperties)
+	}
+	for key, wantType := range properties {
+		if got := tool.InputSchema.Properties[key].Type; got != wantType {
+			t.Fatalf("%s property %s type = %q, want %q", name, key, got, wantType)
+		}
+	}
+	return tool
+}
+
+func property(t *testing.T, tool browser.Tool, key string) browser.Property {
+	t.Helper()
+	property, ok := tool.InputSchema.Properties[key]
+	if !ok {
+		t.Fatalf("%s has no property %q", tool.Name, key)
+	}
+	return property
+}
+
+func requireEnum(t *testing.T, property browser.Property, want ...string) {
+	t.Helper()
+	if !reflect.DeepEqual(property.Enum, want) {
+		t.Fatalf("enum = %v, want %v", property.Enum, want)
+	}
+}
+
+func requireStringArray(t *testing.T, property browser.Property, name string) {
+	t.Helper()
+	if property.Type != "array" || property.Items == nil || property.Items.Type != "string" {
+		t.Fatalf("%s schema = %+v, want an array of strings", name, property)
 	}
 }
 

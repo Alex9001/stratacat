@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"flag"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -32,6 +33,299 @@ func TestUploadArguments(t *testing.T) {
 	if err := json.Unmarshal(params["paths"], &paths); err != nil ||
 		!reflect.DeepEqual(paths, []string{`["literal-file"]`, "another,file"}) {
 		t.Fatalf("paths = %v, %v", paths, err)
+	}
+}
+
+func parseCommand(t *testing.T, name string, args ...string) map[string]json.RawMessage {
+	t.Helper()
+	params, err := parseCommandArgs(name, args...)
+	if err != nil {
+		t.Fatalf("%s %v: %v", name, args, err)
+	}
+	return params
+}
+
+func parseCommandArgs(name string, args ...string) (map[string]json.RawMessage, error) {
+	cmd, ok := commands[name]
+	if !ok {
+		return nil, fmt.Errorf("unknown command %q", name)
+	}
+	tool, ok := browser.Lookup(cmd.tool)
+	if !ok {
+		return nil, fmt.Errorf("unknown tool %q", cmd.tool)
+	}
+	fs := flag.NewFlagSet(name, flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	params, _, err := commandArgs(fs, args, cmd, tool)
+	return params, err
+}
+
+func assertJSONEqual(t *testing.T, raw json.RawMessage, want string) {
+	t.Helper()
+	var got, expected any
+	if err := json.Unmarshal(raw, &got); err != nil {
+		t.Fatalf("invalid JSON parameter %s: %v", raw, err)
+	}
+	if err := json.Unmarshal([]byte(want), &expected); err != nil {
+		t.Fatalf("invalid test expectation %s: %v", want, err)
+	}
+	if !reflect.DeepEqual(got, expected) {
+		t.Fatalf("parameter = %s, want %s", raw, want)
+	}
+}
+
+func TestOptimalCommandWiring(t *testing.T) {
+	for _, test := range []struct {
+		command, toolName, method string
+	}{
+		{"extract", "extract", "page.extract"},
+		{"fetch", "brand_fetch", "page.fetch"},
+		{"batch", "batch_actions", "input.batch"},
+		{"release", "release_tab", "tab.release"},
+	} {
+		t.Run(test.command, func(t *testing.T) {
+			cmd, ok := commands[test.command]
+			if !ok || cmd.tool != test.toolName {
+				t.Fatalf("commands[%q] = %+v, want tool %q", test.command, cmd, test.toolName)
+			}
+			tool, ok := browser.Lookup(cmd.tool)
+			if !ok || tool.Method != test.method {
+				t.Fatalf("tool %q method = %q, want %q", cmd.tool, tool.Method, test.method)
+			}
+		})
+	}
+}
+
+func TestExtractArguments(t *testing.T) {
+	params := parseCommand(t, "extract", "tab-1", "--mode", "markdown", "--scope-ref", "e12", "--max-chars", "4096")
+	if len(params) != 4 {
+		t.Fatalf("extract params = %v", params)
+	}
+	assertJSONEqual(t, params["tab_id"], `"tab-1"`)
+	assertJSONEqual(t, params["mode"], `"markdown"`)
+	assertJSONEqual(t, params["scope_ref"], `"e12"`)
+	assertJSONEqual(t, params["max_chars"], `4096`)
+}
+
+func TestFetchArguments(t *testing.T) {
+	params := parseCommand(t, "fetch", "tab-1", "https://example.com/data",
+		"--method", "POST", "--headers", `{"x-test":"yes","x-count":2}`, "--body", "payload",
+		"--cache", "no-cache", "--response-type", "json", "--max-bytes", "2048")
+	if len(params) != 8 {
+		t.Fatalf("fetch params = %v", params)
+	}
+	assertJSONEqual(t, params["tab_id"], `"tab-1"`)
+	assertJSONEqual(t, params["url"], `"https://example.com/data"`)
+	assertJSONEqual(t, params["method"], `"POST"`)
+	assertJSONEqual(t, params["headers"], `{"x-test":"yes","x-count":2}`)
+	assertJSONEqual(t, params["body"], `"payload"`)
+	assertJSONEqual(t, params["cache"], `"no-cache"`)
+	assertJSONEqual(t, params["response_type"], `"json"`)
+	assertJSONEqual(t, params["max_bytes"], `2048`)
+}
+
+func TestBatchArguments(t *testing.T) {
+	steps := `[{"action":"click","ref":"e1"},{"action":"fill","ref":"e2","text":"hello"}]`
+	params := parseCommand(t, "batch", "tab-1", "--steps", steps,
+		"--continue-on-error", "--snapshot-after", "--interactive-only")
+	if len(params) != 5 {
+		t.Fatalf("batch params = %v", params)
+	}
+	assertJSONEqual(t, params["tab_id"], `"tab-1"`)
+	assertJSONEqual(t, params["steps"], steps)
+	assertJSONEqual(t, params["continue_on_error"], `true`)
+	assertJSONEqual(t, params["snapshot_after"], `true`)
+	assertJSONEqual(t, params["interactive_only"], `true`)
+
+	positional := parseCommand(t, "batch", "tab-1", steps)
+	assertJSONEqual(t, positional["steps"], steps)
+}
+
+func TestBatchAcceptsRepeatedStepObjects(t *testing.T) {
+	params := parseCommand(t, "batch", "tab-1", "--steps", `{"action":"click","ref":"e1"}`,
+		"--steps", `{"action":"press_key","key":"Enter"}`)
+	assertJSONEqual(t, params["steps"], `[{"action":"click","ref":"e1"},{"action":"press_key","key":"Enter"}]`)
+}
+
+func TestBatchRejectsNonObjectSteps(t *testing.T) {
+	_, err := parseCommandArgs("batch", "tab-1", "--steps", `["click"]`)
+	if err == nil || !strings.Contains(err.Error(), "objects") {
+		t.Fatalf("non-object steps error = %v", err)
+	}
+}
+
+func TestBatchStepValidation(t *testing.T) {
+	for _, test := range []struct {
+		name, steps, want string
+	}{
+		{"empty array", `[]`, "non-empty"},
+		{"missing action", `[{"ref":"e1"}]`, "missing action"},
+		{"null action", `[{"action":null,"ref":"e1"}]`, "missing action"},
+		{"non-string action", `[{"action":1,"ref":"e1"}]`, "action must be a string"},
+		{"unknown action", `[{"action":"press","key":"Enter"}]`, "action must be one of"},
+		{"invalid array JSON", `[{"action":"click"`, "JSON array of objects"},
+		{"invalid object JSON", `{"action":"click"`, "JSON object"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			_, err := parseCommandArgs("batch", "tab-1", "--steps", test.steps)
+			if err == nil || !strings.Contains(err.Error(), test.want) {
+				t.Fatalf("steps %s error = %v, want %q", test.steps, err, test.want)
+			}
+		})
+	}
+	if _, err := parseCommandArgs("batch", "tab-1"); err == nil || !strings.Contains(err.Error(), "missing --steps") {
+		t.Fatalf("missing steps error = %v", err)
+	}
+}
+
+func TestBatchRejectsInvalidStepsCleanly(t *testing.T) {
+	for _, test := range []struct {
+		name string
+		args []string
+		want string
+	}{
+		{"missing steps", []string{"batch", "tab-1"}, "missing --steps"},
+		{"missing action", []string{"batch", "tab-1", "--steps", `[{"ref":"e1"}]`}, "missing action"},
+		{"invalid JSON", []string{"batch", "tab-1", "--steps", `[{"action":"click"`}, "JSON array of objects"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			var out, stderr bytes.Buffer
+			args := append([]string{"--no-cache"}, test.args...)
+			if code := Run(context.Background(), args, strings.NewReader(""), &out, &stderr); code != 1 {
+				t.Fatalf("%v exit = %d, want 1; stdout = %s, stderr = %s", args, code, &out, &stderr)
+			}
+			if out.Len() != 0 || !strings.Contains(stderr.String(), test.want) || strings.Contains(stderr.String(), "panic") {
+				t.Fatalf("%v stdout = %q, stderr = %q, want clean error containing %q", args, out.String(), stderr.String(), test.want)
+			}
+		})
+	}
+}
+
+func TestReleaseOpenAndSnapshotArguments(t *testing.T) {
+	release := parseCommand(t, "release", "tab-1")
+	if len(release) != 1 {
+		t.Fatalf("release params = %v", release)
+	}
+	assertJSONEqual(t, release["tab_id"], `"tab-1"`)
+
+	open := parseCommand(t, "open", "https://example.com", "--block-media")
+	if len(open) != 2 {
+		t.Fatalf("open params = %v", open)
+	}
+	assertJSONEqual(t, open["url"], `"https://example.com"`)
+	assertJSONEqual(t, open["block_media"], `true`)
+
+	snapshot := parseCommand(t, "snapshot", "tab-1", "--format", "compact", "--max-nodes", "250")
+	if len(snapshot) != 3 {
+		t.Fatalf("snapshot params = %v", snapshot)
+	}
+	assertJSONEqual(t, snapshot["tab_id"], `"tab-1"`)
+	assertJSONEqual(t, snapshot["format"], `"compact"`)
+	assertJSONEqual(t, snapshot["max_nodes"], `250`)
+}
+
+func TestUsageListsOptimalCommands(t *testing.T) {
+	var out bytes.Buffer
+	usage(&out)
+	for _, command := range []string{"extract", "fetch", "batch", "release"} {
+		if !strings.Contains(out.String(), command) {
+			t.Fatalf("usage output does not mention %q:\n%s", command, out.String())
+		}
+	}
+}
+
+func TestOptimalCLIRoundTrips(t *testing.T) {
+	runtime := testserver.Runtime(t)
+	var mu sync.Mutex
+	var requests []testserver.Request
+	socket := testserver.Start(t, runtime, "aaaaaaaa", "example", func(r testserver.Request) (any, *protocol.Error) {
+		if r.Method == "auth" {
+			if r.String("token") == "job-token" {
+				return map[string]bool{"ok": true}, nil
+			}
+			return nil, &protocol.Error{Code: -32000, Message: "bad token"}
+		}
+		mu.Lock()
+		requests = append(requests, r)
+		mu.Unlock()
+		if r.String("session_id") != "job" {
+			return nil, &protocol.Error{Code: -32602, Message: "missing session"}
+		}
+		switch r.Method {
+		case "page.extract", "page.fetch", "input.batch", "tab.release", "tab.open", "page.snapshot":
+			return map[string]bool{"ok": true}, nil
+		}
+		return nil, &protocol.Error{Code: -32602, Message: "unexpected browser request"}
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	invoke := func(args ...string) {
+		t.Helper()
+		var out, stderr bytes.Buffer
+		if code := Run(ctx, args, strings.NewReader(""), &out, &stderr); code != 0 || stderr.Len() != 0 {
+			t.Fatalf("%v exit = %d, stdout = %s, stderr = %s", args, code, &out, &stderr)
+		}
+		if strings.TrimSpace(out.String()) != `{"ok":true}` {
+			t.Fatalf("%v output = %q", args, out.String())
+		}
+	}
+	prefix := []string{"--no-cache", "--session", "job", "--token", "job-token", "--socket", socket, "--json"}
+	command := func(args ...string) {
+		invoke(append(append([]string{}, prefix...), args...)...)
+	}
+
+	command("extract", "tab-1", "--mode", "text", "--max-chars", "100")
+	command("fetch", "tab-1", "https://example.com/data", "--headers", `{"x-test":"yes"}`, "--cache", "force-cache", "--response-type", "headers_only")
+	steps := `[{"action":"click","ref":"e1"},{"action":"press_key","key":"Enter"}]`
+	command("batch", "tab-1", "--steps", steps, "--snapshot-after")
+	command("release", "tab-1")
+	command("open", "https://example.com", "--block-media")
+	command("snapshot", "tab-1", "--format", "compact", "--max-nodes", "50")
+
+	mu.Lock()
+	defer mu.Unlock()
+	var methods []string
+	for _, request := range requests {
+		methods = append(methods, request.Method)
+	}
+	wantMethods := []string{"page.extract", "page.fetch", "input.batch", "tab.release", "tab.open", "page.snapshot"}
+	if !reflect.DeepEqual(methods, wantMethods) {
+		t.Fatalf("browser methods = %v, want %v", methods, wantMethods)
+	}
+	extract, fetch, batch, release, open, snapshot := requests[0], requests[1], requests[2], requests[3], requests[4], requests[5]
+	if extract.String("tab_id") != "tab-1" || extract.String("mode") != "text" {
+		t.Fatalf("extract params = %v", extract.Params)
+	}
+	var maxChars int
+	if err := json.Unmarshal(extract.Params["max_chars"], &maxChars); err != nil || maxChars != 100 {
+		t.Fatalf("extract max_chars = %s, %v", extract.Params["max_chars"], err)
+	}
+	if fetch.String("url") != "https://example.com/data" || fetch.String("cache") != "force-cache" || fetch.String("response_type") != "headers_only" {
+		t.Fatalf("fetch params = %v", fetch.Params)
+	}
+	var headers map[string]string
+	if err := json.Unmarshal(fetch.Params["headers"], &headers); err != nil || !reflect.DeepEqual(headers, map[string]string{"x-test": "yes"}) {
+		t.Fatalf("fetch headers = %s, %v", fetch.Params["headers"], err)
+	}
+	var parsedSteps []map[string]string
+	if err := json.Unmarshal(batch.Params["steps"], &parsedSteps); err != nil || len(parsedSteps) != 2 ||
+		parsedSteps[0]["action"] != "click" || parsedSteps[1]["key"] != "Enter" {
+		t.Fatalf("batch steps = %s, %v", batch.Params["steps"], err)
+	}
+	var snapshotAfter, blockMedia bool
+	if err := json.Unmarshal(batch.Params["snapshot_after"], &snapshotAfter); err != nil || !snapshotAfter {
+		t.Fatalf("batch snapshot_after = %s, %v", batch.Params["snapshot_after"], err)
+	}
+	if err := json.Unmarshal(open.Params["block_media"], &blockMedia); err != nil || !blockMedia {
+		t.Fatalf("open block_media = %s, %v", open.Params["block_media"], err)
+	}
+	if release.String("tab_id") != "tab-1" || snapshot.String("format") != "compact" {
+		t.Fatalf("release/snapshot params = %v / %v", release.Params, snapshot.Params)
+	}
+	var maxNodes int
+	if err := json.Unmarshal(snapshot.Params["max_nodes"], &maxNodes); err != nil || maxNodes != 50 {
+		t.Fatalf("snapshot max_nodes = %s, %v", snapshot.Params["max_nodes"], err)
 	}
 }
 

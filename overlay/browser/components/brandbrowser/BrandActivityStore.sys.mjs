@@ -10,6 +10,7 @@ import {
 export const MAX_OPEN_ACTIVITY_DATABASES = 4;
 
 const ACTIVITY_DIRECTORY = "activity";
+const VISIT_DEDUP_WINDOW_MS = 5000;
 const UUID_PATTERN =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
@@ -80,6 +81,7 @@ function rowToHistory(row) {
 export const BrandActivityStore = {
   _initPromise: null,
   _pool: new Map(),
+  _lastVisits: new WeakMap(),
   _queue: Promise.resolve(),
   _attachedWindows: new WeakSet(),
   _downloadList: null,
@@ -284,6 +286,15 @@ export const BrandActivityStore = {
     return result;
   },
 
+  async _closeDatabase(db) {
+    try {
+      await db.execute("PRAGMA wal_checkpoint(TRUNCATE)");
+    } catch (ex) {
+      console.error("BrandActivityStore: activity checkpoint failed", ex);
+    }
+    await db.close();
+  },
+
   // Queue eviction, opening, use and deletion together. A fifth connection is
   // never opened while the least recently used connection is still closing.
   _withDatabase(uuid, callback) {
@@ -297,7 +308,7 @@ export const BrandActivityStore = {
         const path = this._databasePathForBrand(uuid);
         if (this._pool.size >= MAX_OPEN_ACTIVITY_DATABASES) {
           const [key, victim] = this._pool.entries().next().value;
-          await victim.close();
+          await this._closeDatabase(victim);
           this._pool.delete(key);
         }
         await IOUtils.makeDirectory(PathUtils.parent(path), {
@@ -306,6 +317,9 @@ export const BrandActivityStore = {
         db = await Sqlite.openConnection({ path });
         try {
           await db.execute("PRAGMA journal_mode=WAL");
+          await db.execute("PRAGMA synchronous=NORMAL");
+          await db.execute("PRAGMA wal_autocheckpoint=64");
+          await db.execute("PRAGMA journal_size_limit=2097152");
           await db.executeTransaction(async () => {
             for (const sql of ACTIVITY_DDL.split(";")
               .map((s) => s.trim())
@@ -338,8 +352,24 @@ export const BrandActivityStore = {
     if (!brand || BrandCatalog.isDeletionPendingCached(userContextId)) {
       return null;
     }
-    await this._withDatabase(brand.uuid, (db) =>
-      db.execute(
+    const inserted = await this._withDatabase(brand.uuid, async (db) => {
+      const restorable = Number(visit.restorable);
+      if (!this._lastVisits.has(db)) {
+        const [row] = await db.execute(
+          "SELECT sanitized_url, restorable, visited_at FROM visits ORDER BY rowid DESC LIMIT 1",
+        );
+        this._lastVisits.set(db, row ? {
+          url: rowValue(row, "sanitized_url"),
+          restorable: rowValue(row, "restorable"),
+          time: rowValue(row, "visited_at"),
+        } : null);
+      }
+      const last = this._lastVisits.get(db);
+      if (last?.url === visit.url && last.restorable === restorable &&
+          Math.abs(time - last.time) < VISIT_DEDUP_WINDOW_MS) {
+        return false;
+      }
+      await db.execute(
         `INSERT INTO visits
       (brand_id,user_context_id,url_hash,sanitized_url,title,restorable,visited_at)
       VALUES(:uuid,:userContextId,:hash,:url,:title,:restorable,:time)`,
@@ -349,12 +379,16 @@ export const BrandActivityStore = {
           hash: urlHash(visit.url),
           url: visit.url,
           title,
-          restorable: Number(visit.restorable),
+          restorable,
           time,
         },
-      ),
-    );
-    BrandCatalog.notifyListeners("library");
+      );
+      this._lastVisits.set(db, { url: visit.url, restorable, time });
+      return true;
+    });
+    if (inserted) {
+      BrandCatalog.notifyListeners("library");
+    }
     return visit;
   },
 
@@ -374,7 +408,10 @@ export const BrandActivityStore = {
   },
 
   async clearBrandHistory(uuid) {
-    await this._withDatabase(uuid, (db) => db.execute("DELETE FROM visits"));
+    await this._withDatabase(uuid, async (db) => {
+      await db.execute("DELETE FROM visits");
+      this._lastVisits.set(db, null);
+    });
     BrandCatalog.notifyListeners("library");
   },
 
@@ -441,7 +478,7 @@ export const BrandActivityStore = {
     }
     await this._run(async () => {
       for (const db of this._pool.values()) {
-        await db.close();
+        await this._closeDatabase(db);
       }
       this._pool.clear();
     });

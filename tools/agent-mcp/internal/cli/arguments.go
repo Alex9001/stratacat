@@ -24,8 +24,11 @@ var commands = map[string]command{
 	"tabs":           {"list_tabs", nil},
 	"open":           {"open_tab", []string{"url"}},
 	"close":          {"close_tab", []string{"tab_id"}},
+	"release":        {"release_tab", []string{"tab_id"}},
 	"navigate":       {"navigate", []string{"tab_id", "url"}},
 	"snapshot":       {"snapshot", []string{"tab_id"}},
+	"extract":        {"extract", []string{"tab_id"}},
+	"fetch":          {"brand_fetch", []string{"tab_id", "url"}},
 	"screenshot":     {"screenshot", []string{"tab_id"}},
 	"click":          {"click", []string{"tab_id", "ref"}},
 	"hover":          {"hover", []string{"tab_id", "ref"}},
@@ -35,6 +38,7 @@ var commands = map[string]command{
 	"insert":         {"insert_text", []string{"tab_id", "text"}},
 	"press":          {"press_key", []string{"tab_id", "key"}},
 	"select":         {"select_option", []string{"tab_id", "ref", "value"}},
+	"batch":          {"batch_actions", []string{"tab_id", "steps"}},
 	"upload":         {"upload_file", []string{"tab_id", "ref"}},
 	"wait":           {"wait_for", []string{"tab_id"}},
 	"dialog":         {"handle_dialog", []string{"tab_id", "dialog_id"}},
@@ -45,6 +49,7 @@ type argument struct {
 	property browser.Property
 	value    json.RawMessage
 	list     []string
+	objects  []json.RawMessage
 }
 
 func (a *argument) String() string   { return string(a.value) }
@@ -71,6 +76,9 @@ func (a *argument) Set(s string) error {
 	case "boolean":
 		value, err = strconv.ParseBool(s)
 	case "array":
+		if a.property.Items != nil && a.property.Items.Type == "object" {
+			return a.appendObjectSpec(s)
+		}
 		var items []string
 		if strings.HasPrefix(s, "[") && json.Unmarshal([]byte(s), &items) == nil {
 			return a.appendItems(items...)
@@ -105,6 +113,73 @@ func (a *argument) appendItems(items ...string) error {
 	return err
 }
 
+func (a *argument) appendObjectSpec(s string) error {
+	trimmed := strings.TrimSpace(s)
+	if strings.HasPrefix(trimmed, "[") {
+		var items []json.RawMessage
+		if err := json.Unmarshal([]byte(trimmed), &items); err != nil {
+			return errors.New("expected a JSON array of objects")
+		}
+		if len(items) == 0 {
+			return errors.New("expected a non-empty JSON array of objects")
+		}
+		return a.appendObjects(items...)
+	}
+	var object map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(trimmed), &object); err != nil || object == nil {
+		return errors.New("expected a JSON object or a JSON array of objects")
+	}
+	return a.appendObjects(json.RawMessage(trimmed))
+}
+
+func (a *argument) appendObjects(items ...json.RawMessage) error {
+	if a.objects == nil {
+		a.objects = []json.RawMessage{}
+	}
+	for _, item := range items {
+		var object map[string]json.RawMessage
+		if err := json.Unmarshal(item, &object); err != nil || object == nil {
+			return errors.New("expected array items to be objects")
+		}
+		if err := validateObject(object, a.property.Items); err != nil {
+			return err
+		}
+		a.objects = append(a.objects, item)
+	}
+	var err error
+	a.value, err = json.Marshal(a.objects)
+	return err
+}
+
+func validateObject(object map[string]json.RawMessage, schema *browser.Property) error {
+	if schema == nil {
+		return nil
+	}
+	for _, key := range schema.Required {
+		if value := object[key]; value == nil || string(value) == "null" {
+			return fmt.Errorf("missing %s", key)
+		}
+	}
+	for key, property := range schema.Properties {
+		raw := object[key]
+		if raw == nil || len(property.Enum) == 0 {
+			continue
+		}
+		var value string
+		if err := json.Unmarshal(raw, &value); err != nil {
+			return fmt.Errorf("%s must be a string", key)
+		}
+		valid := false
+		for _, item := range property.Enum {
+			valid = valid || item == value
+		}
+		if !valid {
+			return fmt.Errorf("%s must be one of %s", key, strings.Join(property.Enum, ", "))
+		}
+	}
+	return nil
+}
+
 func commandArgs(fs *flag.FlagSet, args []string, cmd command, tool browser.Tool) (map[string]json.RawMessage, string, error) {
 	fields := make(map[string]*argument)
 	for key, property := range tool.InputSchema.Properties {
@@ -115,8 +190,13 @@ func commandArgs(fs *flag.FlagSet, args []string, cmd command, tool browser.Tool
 		arg := &argument{property: property}
 		fields[key] = arg
 		description := property.Type
-		if property.Type == "array" {
+		switch {
+		case property.Type == "array" && property.Items != nil && property.Items.Type == "object":
+			description = "Pass a JSON array of objects or repeat JSON objects"
+		case property.Type == "array":
 			description = "Repeat this flag or pass a JSON array"
+		case property.Type == "object":
+			description = "Pass a JSON object"
 		}
 		fs.Var(arg, name, description)
 	}

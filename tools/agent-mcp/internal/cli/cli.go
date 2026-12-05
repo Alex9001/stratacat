@@ -198,9 +198,9 @@ func usage(w io.Writer) {
 	fmt.Fprint(w, `Usage: brandbrowser-agent [options] command [arguments]
 Commands:
   mcp, discover, stage-file
-  brands, session start|status|stop, tabs, open, close, navigate
-  snapshot, screenshot, click, hover, drag, scroll, fill, insert
-  press, select, upload, wait, dialog, handoff
+  brands, session start|status|stop, tabs, open, close, release, navigate
+  snapshot, extract, fetch, screenshot, click, hover, drag, scroll
+  fill, insert, press, select, batch, upload, wait, dialog, handoff
 
 Options: --socket PATH, --profile NAME, --session ID, --token TOKEN, --json, --no-cache
 Run a command with --help for its flags.

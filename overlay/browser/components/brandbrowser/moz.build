@@ -7,6 +7,7 @@ EXTRA_JS_MODULES.brandbrowser += [
     "BrandAgentFileBroker.sys.mjs",
     "BrandAgentManager.sys.mjs",
     "BrandAgentServer.sys.mjs",
+    "BrandBookmarks.sys.mjs",
     "BrandBrowserGlue.sys.mjs",
     "BrandCatalog.sys.mjs",
     "BrandDeletionService.sys.mjs",

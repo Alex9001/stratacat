@@ -13,6 +13,7 @@ const BrandUnloaderLogic =
 const MEMORY_PRESSURE_TOPIC = "memory-pressure";
 const DEFAULT_INTERVAL_MS = 60000;
 const INTERVAL_PREF = "brandbrowser.unloader.interval_ms";
+const LARGE_UPLOAD_BYTES = 65536;
 
 function numberOrZero(value) {
   let numeric = Number(value ?? 0);
@@ -28,12 +29,62 @@ function contextIdForChannel(channel) {
 }
 
 function isUploadChannel(channel) {
+  if (channel._brandbrowserActiveUpload || channel["brandbrowser-upload"]) {
+    return true;
+  }
   try {
-    let uploadChannel = channel.QueryInterface(Ci.nsIUploadChannel);
-    return !!uploadChannel.uploadStream;
+    const properties = channel.QueryInterface(Ci.nsIPropertyBag2);
+    if (properties.hasKey("brandbrowser-upload") &&
+        properties.getPropertyAsBool("brandbrowser-upload")) {
+      return true;
+    }
+  } catch (ex) {}
+
+  let stream;
+  try {
+    stream = channel.QueryInterface(Ci.nsIUploadChannel).uploadStream;
+    if (stream && Ci?.nsIFileInputStream && stream instanceof Ci.nsIFileInputStream) {
+      return true;
+    }
+  } catch (ex) {}
+  let http;
+  try {
+    http = channel.QueryInterface(Ci.nsIHttpChannel);
+    if (!stream && (http.requestMethod === "GET" || http.requestMethod === "HEAD")) {
+      return false;
+    }
+  } catch (ex) {}
+  try {
+    if (/^multipart\/form-data(?:\s*;|\s*$)/i.test(http?.getRequestHeader("Content-Type"))) {
+      return true;
+    }
+  } catch (ex) {}
+  try {
+    if (numberOrZero(http?.getRequestHeader("Content-Length")) >= LARGE_UPLOAD_BYTES) {
+      return true;
+    }
+  } catch (ex) {}
+  try {
+    return stream?.available() >= LARGE_UPLOAD_BYTES;
   } catch (ex) {
     return false;
   }
+}
+
+function tabContextId(tab, browsingContext = tab.linkedBrowser?.browsingContext) {
+  return numberOrZero(
+    browsingContext?.originAttributes?.userContextId ??
+      tab.userContextId ??
+      tab.getAttribute?.("usercontextid"),
+  );
+}
+
+function isLiveTab(tab) {
+  return !tab.closing && !tab.hasAttribute("pending") && !tab.hasAttribute("discarded");
+}
+
+function hasTaggedUpload(tab, browser = tab.linkedBrowser) {
+  return tab.hasAttribute("brandbrowser-upload") || !!browser?._brandbrowserActiveUpload;
 }
 
 export const BrandTabUnloader = {
@@ -42,6 +93,7 @@ export const BrandTabUnloader = {
   _evaluating: null,
   _networkActivity: new Map(),
   _channelActivity: new WeakMap(),
+  _brandStatus: null,
   _unregisterStatusProvider: null,
   _attachedWindows: new WeakSet(),
 
@@ -92,6 +144,9 @@ export const BrandTabUnloader = {
     }
     this._unregisterStatusProvider?.();
     this._unregisterStatusProvider = null;
+    this._networkActivity.clear();
+    this._channelActivity = new WeakMap();
+    this._brandStatus = null;
   },
 
   QueryInterface: ChromeUtils.generateQI(["nsIObserver"]),
@@ -144,6 +199,7 @@ export const BrandTabUnloader = {
       if (id != null) {
         this._networkActivity.delete(`bc:${id}`);
       }
+      this._brandStatus = null;
       BrandCatalog.notifyListeners("status");
       return;
     }
@@ -151,11 +207,14 @@ export const BrandTabUnloader = {
       return;
     }
     const changed = event.detail?.changed ?? [];
-    if (
-      changed.some((attribute) =>
-        ["soundplaying", "sharing", "pictureinpicture"].includes(attribute),
-      )
-    ) {
+    const mediaChanged = changed.some(attribute =>
+      ["soundplaying", "sharing", "sharingstate", "pictureinpicture"].includes(attribute),
+    );
+    const taggedUploadChanged = changed.includes("brandbrowser-upload") &&
+      !this._networkCountsForBrowser(tab.linkedBrowser).upload &&
+      !tab.linkedBrowser?._brandbrowserActiveUpload;
+    if (mediaChanged || taggedUploadChanged) {
+      this._brandStatus = null;
       BrandCatalog.notifyListeners("status");
     }
   },
@@ -207,18 +266,16 @@ export const BrandTabUnloader = {
     if (!key || this._channelActivity.has(channel)) {
       return;
     }
-    let upload = isUploadChannel(channel);
-    if (!this._networkActivity.has(key)) {
-      this._networkActivity.set(key, { upload: 0, fetch: 0 });
-    }
+    const kind = isUploadChannel(channel) ? "upload" : "fetch";
     let counts = this._networkActivity.get(key);
-    if (upload) {
-      counts.upload++;
-    } else {
-      counts.fetch++;
+    if (!counts) {
+      counts = { upload: 0, fetch: 0 };
+      this._networkActivity.set(key, counts);
     }
-    this._channelActivity.set(channel, { key, upload });
-    if (upload) {
+    counts[kind]++;
+    this._channelActivity.set(channel, { key, kind, counts });
+    if (kind === "upload" && counts.upload === 1) {
+      this._brandStatus = null;
       BrandCatalog.notifyListeners("status");
     }
   },
@@ -229,20 +286,17 @@ export const BrandTabUnloader = {
       return;
     }
     this._channelActivity.delete(channel);
-    let counts = this._networkActivity.get(activity.key);
-    if (!counts) {
+    const { key, kind, counts } = activity;
+    if (this._networkActivity.get(key) !== counts) {
       return;
     }
-    if (activity.upload) {
-      counts.upload = Math.max(0, counts.upload - 1);
-    } else {
-      counts.fetch = Math.max(0, counts.fetch - 1);
-    }
-    if (activity.upload) {
-      BrandCatalog.notifyListeners("status");
-    }
+    counts[kind]--;
     if (!counts.upload && !counts.fetch) {
-      this._networkActivity.delete(activity.key);
+      this._networkActivity.delete(key);
+    }
+    if (kind === "upload" && counts.upload === 0) {
+      this._brandStatus = null;
+      BrandCatalog.notifyListeners("status");
     }
   },
 
@@ -286,16 +340,12 @@ export const BrandTabUnloader = {
         continue;
       }
       for (let tab of Array.from(gBrowser.tabs)) {
-        if (tab.closing || tab.hasAttribute("pending") || tab.hasAttribute("discarded")) {
+        if (!isLiveTab(tab)) {
           continue;
         }
         let browser = tab.linkedBrowser;
         let browsingContext = browser?.browsingContext;
-        let userContextId = numberOrZero(
-          browsingContext?.originAttributes?.userContextId ??
-            tab.userContextId ??
-            tab.getAttribute?.("usercontextid"),
-        );
+        let userContextId = tabContextId(tab, browsingContext);
         let brand = userContextId
           ? BrandCatalog.getCachedBrandByContextId(userContextId)
           : null;
@@ -311,8 +361,7 @@ export const BrandTabUnloader = {
           !window.closed;
         let uploadActive =
           networkCounts.upload > 0 ||
-          tab.hasAttribute("brandbrowser-upload") ||
-          !!browser?._brandbrowserActiveUpload;
+          hasTaggedUpload(tab, browser);
         let fetchActive =
           networkCounts.fetch > 0 ||
           networkCounts.upload > 0 ||
@@ -372,14 +421,39 @@ export const BrandTabUnloader = {
   },
 
   getBrandStatusSignals(brandUuid) {
-    let signals = this.collectTabSignals().filter(
-      (signal) => signal.brandUuid == brandUuid,
-    );
-    return {
-      audio: signals.some((signal) => signal.audio),
-      capture: signals.some((signal) => signal.capture),
-      upload: signals.some((signal) => signal.activeUpload),
-    };
+    if (!this._brandStatus) {
+      const status = new Map();
+      const brandsByContext = new Map(BrandCatalog.getCachedBrands().map(
+        brand => [brand.userContextId, brand.uuid],
+      ));
+      for (const window of Services.wm.getEnumerator("navigator:browser")) {
+        for (const tab of window.gBrowser?.tabs ?? []) {
+          if (!isLiveTab(tab)) {
+            continue;
+          }
+          const uuid = brandsByContext.get(tabContextId(tab));
+          if (!uuid) {
+            continue;
+          }
+          const { linkedBrowser: browser } = tab;
+          const flags = status.get(uuid) ?? { audio: false, capture: false, upload: false };
+          flags.audio ||= tab.hasAttribute("soundplaying");
+          flags.capture ||= tab.hasAttribute("sharing") || tab.hasAttribute("sharingstate") ||
+            !!browser?._sharingState?.webRTC?.sharing;
+          flags.upload ||= this._networkCountsForBrowser(browser).upload > 0 || hasTaggedUpload(tab);
+          status.set(uuid, flags);
+        }
+      }
+      // Rail renders query each brand synchronously. Share that scan for the
+      // batch and discard it before other tasks can observe a stale snapshot.
+      this._brandStatus = status;
+      Promise.resolve().then(() => {
+        if (this._brandStatus === status) {
+          this._brandStatus = null;
+        }
+      });
+    }
+    return this._brandStatus.get(brandUuid) ?? { audio: false, capture: false, upload: false };
   },
 
   _isProtectedSignal(signal) {
@@ -476,6 +550,7 @@ export const BrandTabUnloader = {
       }
     }
     if (unloaded.length) {
+      this._brandStatus = null;
       BrandCatalog.notifyListeners("status");
     }
     return unloaded;

@@ -43,6 +43,12 @@ CREATE TABLE IF NOT EXISTS brands (
   last_active_at INTEGER NOT NULL DEFAULT 0
 );
 
+CREATE TABLE IF NOT EXISTS brand_bookmark_roots (
+  brand_id TEXT PRIMARY KEY REFERENCES brands(id) ON DELETE CASCADE,
+  folder_guid TEXT NOT NULL UNIQUE,
+  updated_at INTEGER NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS brand_items (
   id TEXT PRIMARY KEY,
   brand_id TEXT NOT NULL REFERENCES brands(id) ON DELETE CASCADE,

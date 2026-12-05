@@ -1,0 +1,1353 @@
+--- a/browser/base/content/browser-places.js
++++ b/browser/base/content/browser-places.js
+@@ -32,6 +32,7 @@
+ );
+ 
+ ChromeUtils.defineESModuleGetters(this, {
++  BrandBookmarks: "resource:///modules/brandbrowser/BrandBookmarks.sys.mjs",
+   FaviconUtils: "moz-src:///toolkit/modules/FaviconUtils.sys.mjs",
+   PanelMultiView:
+     "moz-src:///browser/components/customizableui/PanelMultiView.sys.mjs",
+@@ -39,6 +40,23 @@
+     "resource:///modules/sessionstore/RecentlyClosedTabsAndWindowsMenuUtils.sys.mjs",
+   UrlbarShared: "chrome://browser/content/urlbar/UrlbarShared.mjs",
+ });
++
++function activeBookmarkBrand() {
++  return BrandBookmarks.getActiveBrandUuidForWindow(window);
++}
++
++function bookmarkFolderForView(globalGuid) {
++  if (activeBookmarkBrand()) {
++    return BrandBookmarks.getActiveFolderGuidForWindow(window);
++  }
++  return BrandBookmarks.isManagedFolder(globalGuid) ? null : globalGuid;
++}
++
++async function bookmarksForURL(url, brand) {
++  const matches = [];
++  await PlacesUtils.bookmarks.fetch({ url }, b => matches.push(b));
++  return BrandBookmarks.filterBookmarksForBrand(matches, brand);
++}
+ 
+ var StarUI = {
+   userHasTags: undefined,
+@@ -191,7 +209,10 @@
+       gEditItemOverlay;
+     gEditItemOverlay.uninitPanel(true);
+ 
+-    if (this._cancelOnPopupHidden) {
++    const brand = this._brand;
++    if (this._cancelOnPopupHidden || brand !== activeBookmarkBrand()) {
++      this._removeBookmarksOnPopupHidden = false;
++      this._itemGuids = null;
+       this._cancelOnPopupHidden = false;
+       return;
+     }
+@@ -205,9 +226,10 @@
+ 
+     if (removeBookmarksOnPopupHidden && guidsForRemoval) {
+       if (!this._isNewBookmark) {
+-        // Remove all bookmarks for the bookmark's url, this also removes
+-        // the tags for the url.
+-        await PlacesTransactions.Remove(guidsForRemoval).transact();
++        const guids = await BrandBookmarks.filterBookmarksForBrand(guidsForRemoval, brand);
++        if (guids.length && brand === activeBookmarkBrand()) {
++          await PlacesTransactions.Remove(guids).transact();
++        }
+       } else {
+         BookmarkingUI.star.removeAttribute("starred");
+       }
+@@ -218,21 +240,35 @@
+       "browser.bookmarks.editDialog.showForNewBookmarks",
+       this._element("editBookmarkPanel_showForNewBookmarks").checked
+     );
+-    await this._storeRecentlyUsedFolder(selectedFolderGuid, didChangeFolder);
++    let canSave = false;
++    try {
++      canSave = await bookmarkState.canSaveInBrand(brand, window);
++    } finally {
++      if (!canSave && this._isNewBookmark) {
++        BookmarkingUI.updateStarState();
++      }
++    }
++    if (!canSave) {
++      return;
++    }
+     await bookmarkState.save();
++    if (!brand && selectedFolderGuid && !BrandBookmarks.isManagedFolder(selectedFolderGuid)) {
++      await this._storeRecentlyUsedFolder(selectedFolderGuid, didChangeFolder);
++    }
+ 
+     if (this._isNewBookmark) {
+       this.showConfirmation();
+     }
+   },
+ 
+-  async showEditBookmarkPopup(aNode, aIsNewBookmark, aUrl) {
++  async showEditBookmarkPopup(aNode, aIsNewBookmark, aUrl, brand = activeBookmarkBrand()) {
+     // Slow double-clicks (not true double-clicks) shouldn't
+     // cause the panel to flicker.
+-    if (this.panel.state != "closed") {
+-      return;
+-    }
+-
++    if (brand !== activeBookmarkBrand() || this.panel.state != "closed") {
++      return;
++    }
++
++    this._brand = brand;
+     this._isNewBookmark = aIsNewBookmark;
+     this._itemGuids = null;
+ 
+@@ -247,10 +283,14 @@
+     this._element("editBookmarkPanel_showForNewBookmarks").checked =
+       this.showForNewBookmarks;
+ 
+-    this._itemGuids = [];
+-    await PlacesUtils.bookmarks.fetch({ url: aUrl }, bookmark =>
+-      this._itemGuids.push(bookmark.guid)
+-    );
++    const matches = await bookmarksForURL(aUrl, brand);
++    if (brand !== activeBookmarkBrand()) {
++      return;
++    }
++    this._itemGuids = matches.map(bookmark => bookmark.guid);
++    if (!aIsNewBookmark && !this._itemGuids.includes(aNode.bookmarkGuid)) {
++      return;
++    }
+ 
+     let removeButton = this._element("editBookmarkPanelRemoveButton");
+     if (this._isNewBookmark) {
+@@ -280,15 +320,17 @@
+       );
+     };
+ 
+-    let hiddenRows = ["location", "keyword"];
+-
+-    if (this.userHasTags === undefined) {
++    let hiddenRows = ["location", "keyword", "folderPicker"];
++
++    if (brand) {
++      hiddenRows.push("tags");
++    } else if (this.userHasTags === undefined) {
+       // Cache must be initialized
+       const fetchedTags = await PlacesUtils.bookmarks.fetchTags();
+       this.userHasTags = !!fetchedTags.length;
+     }
+ 
+-    if (!this.userHasTags) {
++    if (!brand && !this.userHasTags) {
+       // Hide tags ui because user has no tags defined
+       hiddenRows.push("tags");
+     }
+@@ -301,6 +343,10 @@
+       isNewBookmark: this._isNewBookmark,
+     });
+ 
++    if (brand !== activeBookmarkBrand()) {
++      gEditItemOverlay.uninitPanel(true);
++      return;
++    }
+     this.panel.openPopup(BookmarkingUI.anchor, "bottomright topright");
+   },
+ 
+@@ -410,13 +456,20 @@
+   async bookmarkPage() {
+     let browser = gBrowser.selectedBrowser;
+     let url = URL.fromURI(Services.io.createExposableURI(browser.currentURI));
+-    let info = await PlacesUtils.bookmarks.fetch({ url });
++    const brand = activeBookmarkBrand();
++    let [info] = await bookmarksForURL(url, brand);
++    if (brand !== activeBookmarkBrand()) {
++      return;
++    }
+     let isNewBookmark = !info;
+     let showEditUI = !isNewBookmark || StarUI.showForNewBookmarks;
+     if (isNewBookmark) {
+       // This is async because we have to validate the guid
+       // coming from prefs.
+-      let parentGuid = await PlacesUIUtils.defaultParentGuid;
++      let parentGuid = await PlacesUIUtils.defaultParentGuidForWindow(window);
++      if (brand !== activeBookmarkBrand()) {
++        return;
++      }
+       info = { url, parentGuid };
+       // Bug 1148838 - Make this code work for full page plugins.
+       let charset = null;
+@@ -443,6 +496,11 @@
+         console.error(e);
+       }
+ 
++      if (brand !== activeBookmarkBrand() ||
++          (brand ? BrandBookmarks.getActiveFolderGuidForWindow(window) !== parentGuid
++                 : BrandBookmarks.isManagedFolder(parentGuid))) {
++        return;
++      }
+       if (!StarUI.showForNewBookmarks) {
+         info.guid = await PlacesTransactions.NewBookmark(info).transact();
+       } else {
+@@ -468,7 +526,7 @@
+ 
+     let node = await PlacesUIUtils.promiseNodeLikeFromFetchInfo(info);
+ 
+-    await StarUI.showEditBookmarkPopup(node, isNewBookmark, url);
++    await StarUI.showEditBookmarkPopup(node, isNewBookmark, url, brand);
+   },
+ 
+   /**
+@@ -482,18 +540,31 @@
+    *        The bookmark's guid if the dialog was confirmed, otherwise undefined.
+    */
+   async bookmarkLink(url, title) {
+-    let bm = await PlacesUtils.bookmarks.fetch({ url });
++    const brand = activeBookmarkBrand();
++    let [bm] = await bookmarksForURL(url, brand);
++    if (brand !== activeBookmarkBrand()) {
++      return undefined;
++    }
+     let guid;
+     if (bm) {
+       let node = await PlacesUIUtils.promiseNodeLikeFromFetchInfo(bm);
++      if (brand !== activeBookmarkBrand()) {
++        return undefined;
++      }
+       guid = await PlacesUIUtils.showBookmarkDialog(
+-        { action: "edit", node },
++        {
++          action: "edit", node, brandUuid: brand,
++          hiddenRows: brand ? ["folderPicker", "tags", "keyword"] : [],
++        },
+         window.top
+       );
+       return guid;
+     }
+ 
+-    let parentGuid = await PlacesUIUtils.defaultParentGuid;
++    let parentGuid = await PlacesUIUtils.defaultParentGuidForWindow(window);
++    if (brand !== activeBookmarkBrand()) {
++      return undefined;
++    }
+     let defaultInsertionPoint = new PlacesInsertionPoint({
+       parentGuid,
+     });
+@@ -501,10 +572,11 @@
+       {
+         action: "add",
+         type: "bookmark",
++        brandUuid: brand,
+         uri: Services.io.newURI(url),
+         title,
+         defaultInsertionPoint,
+-        hiddenRows: ["location", "keyword"],
++        hiddenRows: brand ? ["folderPicker", "tags", "location", "keyword"] : ["location", "keyword"],
+       },
+       window.top
+     );
+@@ -519,12 +591,20 @@
+    */
+   async bookmarkTabs(tabs) {
+     tabs = tabs ?? gBrowser.visibleTabs.filter(tab => !tab.pinned);
++    const brand = activeBookmarkBrand();
++    const { BrandCatalog } = ChromeUtils.importESModule(
++      "resource:///modules/brandbrowser/BrandCatalog.sys.mjs"
++    );
++    const contextId = BrandCatalog.getCachedBrand(brand)?.userContextId;
++    tabs = tabs.filter(tab =>
++      brand ? Number(tab.userContextId) === contextId : Number(tab.userContextId ?? 0) < 6
++    );
+     let pages = PlacesCommandHook.getUniquePages(tabs).map(
+       // Bookmark exposable url.
+       page =>
+         Object.assign(page, { uri: Services.io.createExposableURI(page.uri) })
+     );
+-    await PlacesUIUtils.showBookmarkPagesDialog(pages);
++    await PlacesUIUtils.showBookmarkPagesDialog(pages, [], window);
+   },
+ 
+   /**
+@@ -557,6 +637,24 @@
+    *                      AllBookmarks, History, Downloads.
+    */
+   showPlacesOrganizer(item) {
++    if (activeBookmarkBrand()) {
++      const { BrandWindowController } = ChromeUtils.importESModule(
++        "resource:///modules/brandbrowser/BrandWindowController.sys.mjs"
++      );
++      const drawer = BrandWindowController.forWindow(window)?.drawer;
++      if (drawer) {
++        const view = item === "History" ? "history" : item === "Downloads" ? "downloads" : "bookmarks";
++        const wasOpen = drawer.isOpen;
++        drawer.selectView(view);
++        if (!wasOpen) {
++          if (!drawer.isOpen) {
++            drawer.open();
++          }
++          drawer.onBrandChanged();
++        }
++      }
++      return;
++    }
+     var organizer = Services.wm.getMostRecentWindow("Places:Organizer");
+     // Due to bug 528706, getMostRecentWindow can return closed windows.
+     if (!organizer || organizer.closed) {
+@@ -574,10 +672,16 @@
+   },
+ 
+   async searchBookmarks() {
++    if (typeof gURLBar !== "undefined") {
++      gURLBar.search(UrlbarShared.RESTRICT_TOKENS.BOOKMARK, {
++        searchModeEntry: "bookmarkmenu",
++      });
++      return;
++    }
+     let win =
+       BrowserWindowTracker.getTopWindow() ??
+       (await BrowserWindowTracker.promiseOpenWindow());
+     win.gURLBar.search(UrlbarShared.RESTRICT_TOKENS.BOOKMARK, {
+       searchModeEntry: "bookmarkmenu",
+     });
+   },
+@@ -1041,9 +1145,11 @@
+    */
+   onDragOver: function PMDH_onDragOver(event) {
+     PlacesControllerDragHelper.currentDropTarget = event.target;
+-    let ip = new PlacesInsertionPoint({
+-      parentGuid: PlacesUtils.bookmarks.menuGuid,
+-    });
++    const parentGuid = bookmarkFolderForView(PlacesUtils.bookmarks.menuGuid);
++    if (!parentGuid) {
++      return;
++    }
++    let ip = new PlacesInsertionPoint({ parentGuid });
+     if (ip && PlacesControllerDragHelper.canDrop(ip, event.dataTransfer)) {
+       event.preventDefault();
+     }
+@@ -1059,9 +1165,11 @@
+    */
+   onDrop: function PMDH_onDrop(event) {
+     // Put the item at the end of bookmark menu.
+-    let ip = new PlacesInsertionPoint({
+-      parentGuid: PlacesUtils.bookmarks.menuGuid,
+-    });
++    const parentGuid = bookmarkFolderForView(PlacesUtils.bookmarks.menuGuid);
++    if (!parentGuid) {
++      return;
++    }
++    let ip = new PlacesInsertionPoint({ parentGuid });
+     PlacesControllerDragHelper.onDrop(ip, event.dataTransfer);
+     PlacesControllerDragHelper.currentDropTarget = null;
+     event.stopPropagation();
+@@ -1120,11 +1228,22 @@
+       return;
+     }
+ 
++    const guid = bookmarkFolderForView(PlacesUtils.bookmarks.toolbarGuid);
++    if (!guid) {
++      return;
++    }
+     new PlacesToolbar(
+-      `place:parent=${PlacesUtils.bookmarks.toolbarGuid}`,
++      `place:parent=${guid}${activeBookmarkBrand() ? "&excludeQueries=1" : ""}`,
+       document.getElementById("PlacesToolbarItems"),
+       viewElt
+     );
++
++    const mounted = viewElt._placesView;
++    Promise.resolve(mounted.promiseRebuilt()).catch(console.error).then(() => {
++      if (mounted === viewElt._placesView) {
++        viewElt.style.visibility = "";
++      }
++    });
+ 
+     if (toolbar.id == "PersonalToolbar") {
+       // We just created a new view, thus we must check again the empty toolbar
+@@ -1135,6 +1254,18 @@
+         })
+         .catch(console.error);
+     }
++  },
++
++  switchBrandFolder() {
++    const view = this._viewElt;
++    if (!view) {
++      return;
++    }
++    view._placesView?.uninit();
++    view.style.visibility = "hidden";
++    document.getElementById("PlacesToolbarItems")?.replaceChildren();
++    this._realInit();
++    BookmarkingUI.updateEmptyToolbarMessage().catch(console.error);
+   },
+ 
+   async getIsEmpty() {
+@@ -1418,6 +1549,81 @@
+       : this.STATUS_UNSTARRED;
+   },
+ 
++  switchBrandFolder() {
++    this._showOtherBookmarksInstance = null;
++    const other = document.getElementById("OtherBookmarks");
++    if (other && activeBookmarkBrand()) {
++      other.hidden = true;
++    }
++    const starPanel = document.getElementById("editBookmarkPanel");
++    if (starPanel && starPanel.state !== "closed") {
++      StarUI._cancelOnPopupHidden = true;
++      starPanel.hidePopup();
++    }
++    for (const id of ["bookmarksMenuPopup", "BMB_bookmarksPopup"]) {
++      const popup = document.getElementById(id);
++      if (popup) {
++        if (popup.state !== "closed") {
++          popup.hidePopup();
++        }
++        popup._placesView?.uninit();
++        popup.parentNode._placesView?.uninit();
++      }
++    }
++    this._uninitView();
++    this._clearPanelMenuBookmarks();
++    this._itemGuids.clear();
++    this._updateStar();
++    if (this._panelMenuView) {
++      PanelUI.hide();
++    }
++  },
++
++  _clearPanelMenuBookmarks() {
++    const menu = document.getElementById("panelMenu_bookmarksMenu");
++    for (const child of Array.from(menu?.children ?? [])) {
++      if (child._placesNode) {
++        child.remove();
++      }
++    }
++  },
++
++  _scopeMenu(event) {
++    const popup = event.target;
++    const brand = activeBookmarkBrand();
++    for (const menu of popup.querySelectorAll(":scope > menu")) {
++      if (brand && (menu.id || !menu._placesNode) && !menu.hidden) {
++        menu.setAttribute("brand-hidden", "true");
++        menu.hidden = true;
++      } else if (!brand && menu.hasAttribute("brand-hidden")) {
++        menu.removeAttribute("brand-hidden");
++        menu.hidden = false;
++      }
++    }
++    try {
++      const guid = bookmarkFolderForView(PlacesUtils.bookmarks.menuGuid);
++      if (!guid) {
++        popup._placesView?.uninit();
++        popup.parentNode._placesView?.uninit();
++        event.preventDefault();
++        return;
++      }
++      if (brand) {
++        const view = popup.parentNode._placesView ?? popup._placesView;
++        if (view?.brandFolderGuid !== guid) {
++          view?.uninit();
++          const scopedMenu = new PlacesMenu(event, `place:parent=${guid}&excludeQueries=1`);
++          scopedMenu.brandFolderGuid = guid;
++        }
++      }
++    } catch (error) {
++      popup._placesView?.uninit();
++      popup.parentNode._placesView?.uninit();
++      event.preventDefault();
++      console.error(error);
++    }
++  },
++
+   onPopupShowing: function BUI_onPopupShowing(event) {
+     // Don't handle events for submenus.
+     if (event.target.id != "BMB_bookmarksPopup") {
+@@ -1447,13 +1653,18 @@
+       // Don't open a popup in the overflow popup, rather just open the Library.
+       event.preventDefault();
+       widget.node.removeAttribute("closemenu");
+-      PlacesCommandHook.showPlacesOrganizer("BookmarksMenu");
++      if (activeBookmarkBrand()) {
++        this._showSubView(event, widget.node);
++      } else {
++        PlacesCommandHook.showPlacesOrganizer("BookmarksMenu");
++      }
+       return;
+     }
+ 
+     document.getElementById("BMB_mobileBookmarks").hidden =
+-      !SHOW_MOBILE_BOOKMARKS;
+-
++      !!activeBookmarkBrand() || !SHOW_MOBILE_BOOKMARKS;
++
++    this._scopeMenu(event);
+     this.updateLabel(
+       "BMB_viewBookmarksSidebar",
+       SidebarController.currentID == "viewBookmarksSidebar"
+@@ -1654,7 +1865,7 @@
+     // When an element with a placesView attached is removed and re-inserted,
+     // XBL reapplies the binding causing any kind of issues and possible leaks,
+     // so kill current view and let popupshowing generate a new one.
+-    if (this.button._placesView) {
++    if (this.button?._placesView) {
+       this.button._placesView.uninit();
+     }
+     // Also uninit the main menubar placesView, since it would have the same
+@@ -1806,54 +2017,33 @@
+   updateStarState: function BUI_updateStarState() {
+     this._uri = gBrowser.currentURI;
+     this._itemGuids.clear();
+-    let guids = new Set();
+-
+-    // those objects are use to check if we are in the current iteration before
+-    // returning any result.
+-    let pendingUpdate = (this._pendingUpdate = {});
+-
+-    PlacesUtils.bookmarks
+-      .fetch({ url: this._uri }, b => guids.add(b.guid), { concurrent: true })
+-      .catch(console.error)
+-      .then(() => {
+-        if (pendingUpdate != this._pendingUpdate) {
+-          return;
+-        }
+-
+-        // It's possible that "bookmark-added" gets called before the async statement
+-        // calls back.  For such an edge case, retain all unique entries from the
+-        // array.
+-        if (this._itemGuids.size > 0) {
+-          this._itemGuids = new Set(...this._itemGuids, ...guids);
+-        } else {
+-          this._itemGuids = guids;
+-        }
+-
+-        this._updateStar();
+-
+-        // Start observing bookmarks if needed.
+-        if (!this._hasBookmarksObserver) {
+-          try {
+-            this.handlePlacesEvents = this.handlePlacesEvents.bind(this);
+-            PlacesUtils.observers.addListener(
+-              [
+-                "bookmark-added",
+-                "bookmark-removed",
+-                "bookmark-moved",
+-                "bookmark-url-changed",
+-              ],
+-              this.handlePlacesEvents
+-            );
+-            this._hasBookmarksObserver = true;
+-          } catch (ex) {
+-            console.error(
+-              "BookmarkingUI failed adding a bookmarks observer: ",
+-              ex
+-            );
+-          }
+-        }
+-
+-        delete this._pendingUpdate;
++    const brand = activeBookmarkBrand();
++    const pendingUpdate = (this._pendingUpdate = {});
++    if (!this._hasBookmarksObserver) {
++      this.handlePlacesEvents = this.handlePlacesEvents.bind(this);
++      PlacesUtils.observers.addListener(
++        ["bookmark-added", "bookmark-removed", "bookmark-moved", "bookmark-url-changed"],
++        this.handlePlacesEvents
++      );
++      this._hasBookmarksObserver = true;
++    }
++    return bookmarksForURL(this._uri, brand)
++      .then(matches => {
++        if (pendingUpdate === this._pendingUpdate && brand === activeBookmarkBrand()) {
++          this._itemGuids = new Set(matches.map(b => b.guid));
++          this._updateStar();
++        }
++      })
++      .catch(error => {
++        if (pendingUpdate === this._pendingUpdate) {
++          this._updateStar();
++        }
++        console.error(error);
++      })
++      .finally(() => {
++        if (pendingUpdate === this._pendingUpdate) {
++          delete this._pendingUpdate;
++        }
+       });
+   },
+ 
+@@ -1997,7 +2187,8 @@
+     }
+ 
+     document.getElementById("menu_mobileBookmarks").hidden =
+-      !SHOW_MOBILE_BOOKMARKS;
++      !!activeBookmarkBrand() || !SHOW_MOBILE_BOOKMARKS;
++    this._scopeMenu(event);
+   },
+ 
+   showSubView(anchor) {
+@@ -2082,17 +2273,25 @@
+       Ci.nsINavHistoryQueryOptions.SORT_BY_DATEADDED_DESCENDING +
+       "&maxResults=42&excludeQueries=1";
+ 
++    panelview.removeEventListener("ViewShowing", this);
++    panelview.addEventListener("command", this);
++    if (activeBookmarkBrand()) {
++      const guid = BrandBookmarks.getActiveFolderGuidForWindow(window);
++      if (!guid) {
++        this._clearPanelMenuBookmarks();
++        return;
++      }
++      query += `&parent=${guid}`;
++    }
+     this._panelMenuView = new PlacesPanelview(
+       query,
+       document.getElementById("panelMenu_bookmarksMenu"),
+       panelview
+     );
+-    panelview.removeEventListener("ViewShowing", this);
+-    panelview.addEventListener("command", this);
+   },
+ 
+   onPanelMenuViewHiding: function BUI_onViewHiding(aEvent) {
+-    this._panelMenuView.uninit();
++    this._panelMenuView?.uninit();
+     delete this._panelMenuView;
+     let panelview = aEvent.target;
+     panelview.removeEventListener("ViewHiding", this);
+@@ -2104,20 +2303,13 @@
+     let affectsOtherBookmarksFolder = false;
+     let affectsBookmarksToolbarFolder = false;
+ 
++    const toolbarGuid = bookmarkFolderForView(PlacesUtils.bookmarks.toolbarGuid);
+     for (let ev of aEvents) {
++      isStarUpdateNeeded ||= ev.url === this._uri?.spec || this._itemGuids.has(ev.guid) ||
++        ev.type === "bookmark-url-changed" || ev.type === "bookmark-moved" ||
++        ev.type === "bookmark-removed";
+       switch (ev.type) {
+         case "bookmark-added":
+-          // Only need to update the UI if it wasn't marked as starred before:
+-          if (this._itemGuids.size == 0) {
+-            if (ev.url && ev.url == this._uri.spec) {
+-              // If a new bookmark has been added to the tracked uri, register it.
+-              if (!this._itemGuids.has(ev.guid)) {
+-                this._itemGuids.add(ev.guid);
+-                isStarUpdateNeeded = true;
+-              }
+-            }
+-          }
+-
+           if (ev.parentGuid === PlacesUtils.bookmarks.toolbarGuid) {
+             Glean.browserEngagement.bookmarksToolbarBookmarkAdded.add(1);
+           }
+@@ -2126,15 +2318,6 @@
+           }
+           break;
+         case "bookmark-removed":
+-          // If one of the tracked bookmarks has been removed, unregister it.
+-          if (this._itemGuids.has(ev.guid)) {
+-            this._itemGuids.delete(ev.guid);
+-            // Only need to update the UI if the page is no longer starred
+-            if (this._itemGuids.size == 0) {
+-              isStarUpdateNeeded = true;
+-            }
+-          }
+-
+           // Reset the default location if it is equal to the folder
+           // being deleted. Just check the preference directly since we
+           // do not want to do a asynchronous db lookup.
+@@ -2168,39 +2351,17 @@
+             }
+           }
+           break;
+-        case "bookmark-url-changed":
+-          // If the changed bookmark was tracked, check if it is now pointing to
+-          // a different uri and unregister it.
+-          if (this._itemGuids.has(ev.guid) && ev.url != this._uri.spec) {
+-            this._itemGuids.delete(ev.guid);
+-            // Only need to update the UI if the page is no longer starred
+-            if (this._itemGuids.size == 0) {
+-              this._updateStar();
+-            }
+-          } else if (
+-            !this._itemGuids.has(ev.guid) &&
+-            ev.url == this._uri.spec
+-          ) {
+-            // If another bookmark is now pointing to the tracked uri, register it.
+-            this._itemGuids.add(ev.guid);
+-            // Only need to update the UI if it wasn't marked as starred before:
+-            if (this._itemGuids.size == 1) {
+-              this._updateStar();
+-            }
+-          }
+-
+-          break;
+       }
+ 
+       if (ev.parentGuid == PlacesUtils.bookmarks.unfiledGuid) {
+         affectsOtherBookmarksFolder = true;
+-      } else if (ev.parentGuid == PlacesUtils.bookmarks.toolbarGuid) {
++      } else if (ev.parentGuid === toolbarGuid || ev.oldParentGuid === toolbarGuid) {
+         affectsBookmarksToolbarFolder = true;
+       }
+     }
+ 
+     if (isStarUpdateNeeded) {
+-      this._updateStar();
++      this.updateStarState();
+     }
+ 
+     // Run after the notification has been handled by the views.
+@@ -2236,6 +2397,7 @@
+     let placement = CustomizableUI.getPlacementOfWidget("personal-bookmarks");
+     let otherBookmarks = document.getElementById("OtherBookmarks");
+     if (
++      activeBookmarkBrand() ||
+       !SHOW_OTHER_BOOKMARKS ||
+       placement?.area != CustomizableUI.AREA_BOOKMARKS
+     ) {
+@@ -2247,13 +2409,12 @@
+ 
+     let instance = (this._showOtherBookmarksInstance = {});
+     let unfiledGuid = PlacesUtils.bookmarks.unfiledGuid;
+-    let numberOfBookmarks = (await PlacesUtils.bookmarks.fetch(unfiledGuid))
+-      .childCount;
++    const hasBookmarks = await BrandBookmarks.hasGlobalUnfiledBookmarks();
+     if (instance != this._showOtherBookmarksInstance) {
+       return;
+     }
+ 
+-    if (numberOfBookmarks > 0) {
++    if (hasBookmarks) {
+       // Build the "Other Bookmarks" button if it doesn't exist.
+       if (!otherBookmarks) {
+         const node = PlacesUtils.getFolderContents(unfiledGuid).root;
+@@ -2290,8 +2451,8 @@
+       );
+     });
+     // Enable the menuItem if there's unfiled bookmarks
+-    PlacesUtils.bookmarks.fetch(PlacesUtils.bookmarks.unfiledGuid).then(bm => {
+-      if (bm.childCount) {
++    BrandBookmarks.hasGlobalUnfiledBookmarks().then(hasBookmarks => {
++      if (hasBookmarks && !activeBookmarkBrand()) {
+         menuItem.disabled = false;
+       }
+     });
+--- a/browser/components/places/PlacesUIUtils.sys.mjs
++++ b/browser/components/places/PlacesUIUtils.sys.mjs
+@@ -10,6 +10,7 @@
+ 
+ ChromeUtils.defineESModuleGetters(lazy, {
+   CLIENT_NOT_CONFIGURED: "resource://services-sync/constants.sys.mjs",
++  BrandBookmarks: "resource:///modules/brandbrowser/BrandBookmarks.sys.mjs",
+   BrowserUtils: "resource://gre/modules/BrowserUtils.sys.mjs",
+   BrowserWindowTracker: "resource:///modules/BrowserWindowTracker.sys.mjs",
+   ContentSharingUtils:
+@@ -222,6 +223,28 @@
+ 
+   get parentGuid() {
+     return this._newState.parentGuid ?? this._originalState.parentGuid;
++  }
++
++  async canSaveInBrand(brand, win) {
++    if (brand !== lazy.BrandBookmarks.getActiveBrandUuidForWindow(win)) {
++      return false;
++    }
++    if (brand) {
++      const root = lazy.BrandBookmarks.getCachedFolderGuid(brand);
++      if (!root || (this.parentGuid !== root &&
++          !(await lazy.BrandBookmarks.isBookmarkInBrand(this.parentGuid, brand)))) {
++        return false;
++      }
++      if (this._guid !== lazy.PlacesUtils.bookmarks.unsavedGuid &&
++          !(await lazy.BrandBookmarks.isBookmarkInBrand(this._guid, brand))) {
++        return false;
++      }
++    } else if (await lazy.BrandBookmarks.isInsideBrandContainer(this.parentGuid) ||
++               (this._guid !== lazy.PlacesUtils.bookmarks.unsavedGuid &&
++                await lazy.BrandBookmarks.isInsideBrandContainer(this._guid))) {
++      return false;
++    }
++    return brand === lazy.BrandBookmarks.getActiveBrandUuidForWindow(win);
+   }
+ 
+   /**
+@@ -396,14 +419,54 @@
+    *                   undefined otherwise.
+    */
+   async showBookmarkDialog(aInfo, aParentWindow = null) {
+-    this.lastBookmarkDialogDeferred = Promise.withResolvers();
++    const deferred = (this.lastBookmarkDialogDeferred = Promise.withResolvers());
+ 
+     let dialogURL = "chrome://browser/content/places/bookmarkProperties.xhtml";
+     let features = "centerscreen,chrome,modal,resizable=no";
+     let bookmarkGuid;
+ 
+-    if (!aParentWindow) {
+-      aParentWindow = Services.wm.getMostRecentWindow(null);
++    aParentWindow ??= Services.wm.getMostRecentWindow(null);
++    const isBrowser = owner =>
++      owner?.document?.documentElement?.getAttribute("windowtype") === "navigator:browser";
++    const isOrganizer =
++      aParentWindow?.document?.documentElement?.getAttribute("windowtype") === "Places:Organizer";
++    const embedder = aParentWindow?.browsingContext?.embedderWindowGlobal?.browsingContext?.window;
++    const win = isOrganizer ? null :
++      isBrowser(aParentWindow) ? aParentWindow :
++      isBrowser(aParentWindow?.top) ? aParentWindow.top :
++      isBrowser(embedder) ? embedder :
++      isBrowser(aParentWindow?.opener) ? aParentWindow.opener : null;
++    const brand = aInfo.brandUuid !== undefined
++      ? aInfo.brandUuid : lazy.BrandBookmarks.getActiveBrandUuidForWindow(win);
++    if (brand !== lazy.BrandBookmarks.getActiveBrandUuidForWindow(win)) {
++      deferred.resolve(undefined);
++      return undefined;
++    }
++    // The native folder picker enumerates the full, unscoped Places tree.
++    aInfo.hiddenRows = [...new Set([...(aInfo.hiddenRows ?? []), "folderPicker",
++      ...(brand ? ["tags", "keyword"] : [])])];
++    if (aInfo.action === "edit") {
++      const guid = aInfo.node.bookmarkGuid;
++      if (!(await lazy.BrandBookmarks.filterBookmarksForBrand([guid], brand)).length) {
++        deferred.resolve(undefined);
++        return undefined;
++      }
++    } else if (aInfo.action === "add") {
++      const parent = aInfo.defaultInsertionPoint?.parentGuid;
++      if (brand) {
++        const root = await lazy.BrandBookmarks.ensureBrandFolder(brand);
++        if (parent !== root && !(parent && await lazy.BrandBookmarks.isBookmarkInBrand(parent, brand))) {
++          aInfo.defaultInsertionPoint = new win.PlacesInsertionPoint({ parentGuid: root });
++        }
++      } else if (!parent || await lazy.BrandBookmarks.isInsideBrandContainer(parent)) {
++        const parentGuid = await this.defaultParentGuidForWindow(win);
++        const owner = win ?? aParentWindow;
++        aInfo.defaultInsertionPoint = new owner.PlacesInsertionPoint({ parentGuid });
++      }
++    }
++    if (brand !== lazy.BrandBookmarks.getActiveBrandUuidForWindow(win)) {
++      deferred.resolve(undefined);
++      return undefined;
+     }
+ 
+     if (aParentWindow.gDialogBox) {
+@@ -412,14 +475,24 @@
+       aParentWindow.openDialog(dialogURL, "", features, aInfo);
+     }
+ 
+-    if (aInfo.bookmarkState) {
++    if (aInfo.bookmarkState && await aInfo.bookmarkState.canSaveInBrand(brand, win)) {
+       bookmarkGuid = await aInfo.bookmarkState.save();
+-      this.lastBookmarkDialogDeferred.resolve(bookmarkGuid);
++      deferred.resolve(bookmarkGuid);
+       return bookmarkGuid;
+     }
+     bookmarkGuid = undefined;
+-    this.lastBookmarkDialogDeferred.resolve(bookmarkGuid);
++    deferred.resolve(bookmarkGuid);
+     return bookmarkGuid;
++  },
++
++  async defaultParentGuidForWindow(win) {
++    const brand = lazy.BrandBookmarks.getActiveBrandUuidForWindow(win);
++    if (brand) {
++      return lazy.BrandBookmarks.ensureBrandFolder(brand);
++    }
++    const parent = await this.defaultParentGuid;
++    return await lazy.BrandBookmarks.isInsideBrandContainer(parent)
++      ? lazy.PlacesUtils.bookmarks.toolbarGuid : parent;
+   },
+ 
+   /**
+--- a/browser/components/places/content/bookmarksSidebar.js
++++ b/browser/components/places/content/bookmarksSidebar.js
+@@ -8,6 +8,7 @@
+ );
+ 
+ ChromeUtils.defineESModuleGetters(this, {
++  BrandBookmarks: "resource:///modules/brandbrowser/BrandBookmarks.sys.mjs",
+   PlacesTransactions: "resource://gre/modules/PlacesTransactions.sys.mjs",
+   PlacesUIUtils: "moz-src:///browser/components/places/PlacesUIUtils.sys.mjs",
+   PlacesUtils: "resource://gre/modules/PlacesUtils.sys.mjs",
+@@ -27,6 +28,11 @@
+ /* End Shared Places Import */
+ var gCumulativeSearches = 0;
+ 
++function bookmarkSidebarOwner() {
++  return window.top.gBrowser ? window.top :
++    window.browsingContext.embedderWindowGlobal?.browsingContext.window ?? window.top;
++}
++
+ window.addEventListener("load", () => {
+   let uidensity = window.top.document.documentElement.getAttribute("uidensity");
+   if (uidensity) {
+@@ -34,8 +40,31 @@
+   }
+ 
+   let view = document.getElementById("bookmarks-view");
+-  view.place =
+-    "place:type=" + Ci.nsINavHistoryQueryOptions.RESULTS_AS_ROOTS_QUERY;
++  const win = bookmarkSidebarOwner();
++  const searchBox = document.getElementById("search-box");
++  let previousBrand;
++  const refresh = () => {
++    const brand = BrandBookmarks.getActiveBrandUuidForWindow(win);
++    const guid = BrandBookmarks.getActiveFolderGuidForWindow(win);
++    // applyFilter creates a flat result whose root may have no bookmarkGuid.
++    view.brandBookmarkRootGuid = guid;
++    view.hidden = !!brand && !guid;
++    if (brand !== previousBrand) {
++      searchBox.value = "";
++      previousBrand = brand;
++    }
++    view.place = brand
++      ? `place:parent=${guid ?? "nonexistent_"}&excludeQueries=1`
++      : "place:type=" + Ci.nsINavHistoryQueryOptions.RESULTS_AS_ROOTS_QUERY;
++    if (searchBox.value && (!brand || guid)) {
++      view.applyFilter(searchBox.value, brand ? [guid] : PlacesUtils.bookmarks.userContentRoots);
++    }
++  };
++  refresh();
++  win.addEventListener("BrandBookmarksChanged", refresh);
++  window.addEventListener("unload", () => {
++    win.removeEventListener("BrandBookmarksChanged", refresh);
++  }, { once: true });
+   view.addEventListener("keypress", event =>
+     PlacesUIUtils.onSidebarTreeKeyPress(event)
+   );
+@@ -152,7 +181,15 @@
+     Glean.sidebar.search.bookmarks.add(1);
+     Glean.browserUiInteraction.sidebarBookmarks.search.add(1);
+     gCumulativeSearches++;
+-    tree.applyFilter(value, PlacesUtils.bookmarks.userContentRoots);
++    const win = bookmarkSidebarOwner();
++    if (BrandBookmarks.getActiveBrandUuidForWindow(win)) {
++      const guid = BrandBookmarks.getActiveFolderGuidForWindow(win);
++      if (guid) {
++        tree.applyFilter(value, [guid]);
++      }
++    } else {
++      tree.applyFilter(value, PlacesUtils.bookmarks.userContentRoots);
++    }
+   }
+ }
+ 
+--- a/browser/components/places/content/browserPlacesViews.js
++++ b/browser/components/places/content/browserPlacesViews.js
+@@ -90,6 +90,15 @@
+     this._result = val;
+     if (val) {
+       this._resultNode = val.root;
++      this._brandBookmarks ??= ChromeUtils.importESModule(
++        "resource:///modules/brandbrowser/BrandBookmarks.sys.mjs"
++      ).BrandBookmarks;
++      const brand = this._brandBookmarks.getActiveBrandUuidForWindow(window);
++      this._brandRootGuid = this._brandBookmarks.getCachedFolderGuid(brand);
++      const rootGuid = this._resultNode?.bookmarkGuid;
++      this._hideBookmarkContents = (!!brand && !this._brandRootGuid) ||
++        (rootGuid && this._brandBookmarks.isHiddenInTree(this._brandRootGuid, rootGuid) &&
++         this._brandBookmarks.isManagedFolder(rootGuid));
+       this._rootElt._placesNode = this._resultNode;
+       this._domNodes = new Map();
+       this._domNodes.set(this._resultNode, this._rootElt);
+@@ -390,6 +399,33 @@
+     }
+   }
+ 
++  _applyBrandVisibility(element, node) {
++    // Flat queries (including PanelUI) may have a synthetic result root. Use
++    // the scope of the window that created the view in that case too.
++    const rootGuid = this._brandRootGuid;
++    // Native result observers can insert a row before the Places event has
++    // reached the parent index. Keep it hidden until the event batch completes.
++    if (node.itemId > 0 && node.bookmarkGuid && !this._brandBookmarks.hasIndexedItem(node.bookmarkGuid)) {
++      element.hidden = true;
++      element.dataset.brandHidden = "true";
++      queueMicrotask(() => {
++        if (this._resultNode && this._brandBookmarks.hasIndexedItem(node.bookmarkGuid)) {
++          this._applyBrandVisibility(element, node);
++        }
++      });
++      return;
++    }
++    if (this._hideBookmarkContents ||
++        this._brandBookmarks.isHiddenInTree(rootGuid, node.bookmarkGuid) ||
++        this._brandBookmarks.isHiddenInTree(rootGuid, node.targetFolderGuid)) {
++      element.hidden = true;
++      element.dataset.brandHidden = "true";
++    } else if (element.dataset.brandHidden) {
++      delete element.dataset.brandHidden;
++      element.hidden = false;
++    }
++  }
++
+   _createDOMNodeForPlacesNode(aPlacesNode) {
+     this._domNodes.delete(aPlacesNode);
+ 
+@@ -447,6 +483,7 @@
+       }
+     }
+ 
++    this._applyBrandVisibility(element, aPlacesNode);
+     element._placesNode = aPlacesNode;
+     if (!this._domNodes.has(aPlacesNode)) {
+       this._domNodes.set(aPlacesNode, element);
+@@ -1186,6 +1223,7 @@
+       }
+     }
+ 
++    this._applyBrandVisibility(button, aChild);
+     button._placesNode = aChild;
+     let { icon } = button._placesNode;
+     if (icon) {
+@@ -1212,7 +1250,7 @@
+       toolbarNode = toolbarNode.nextElementSibling,
+         node = node.nextElementSibling
+     ) {
+-      node.hidden = toolbarNode.style.visibility != "hidden";
++      node.hidden = !!node.dataset.brandHidden || toolbarNode.style.visibility != "hidden";
+     }
+   }
+ 
+@@ -2411,6 +2449,7 @@
+       }
+     }
+ 
++    this._applyBrandVisibility(element, placesNode);
+     element._placesNode = placesNode;
+     if (!this._domNodes.has(placesNode)) {
+       this._domNodes.set(placesNode, element);
+--- a/browser/components/places/content/treeView.js
++++ b/browser/components/places/content/treeView.js
+@@ -92,6 +92,49 @@
+     }
+   },
+ 
++  _isHiddenBrandNode(aNode) {
++    if (!aNode?.bookmarkGuid && !aNode?.targetFolderGuid) {
++      return false;
++    }
++    try {
++      this._brandBookmarks ??= ChromeUtils.importESModule(
++        "resource:///modules/brandbrowser/BrandBookmarks.sys.mjs"
++      ).BrandBookmarks;
++      const guid = aNode.bookmarkGuid;
++      if (aNode.itemId > 0 && guid && !this._brandBookmarks.hasIndexedItem(guid)) {
++        // A live result can notify this view before the parent index sees the
++        // insert. Rebuild once after that batch for all newly indexed rows.
++        if (!this._pendingBrandRows) {
++          this._pendingBrandRows = new Set();
++          queueMicrotask(() => {
++            const pending = this._pendingBrandRows;
++            delete this._pendingBrandRows;
++            if (this._rootNode?.containerOpen &&
++                Array.from(pending).some(id => this._brandBookmarks.hasIndexedItem(id))) {
++              this.invalidateContainer(this._rootNode);
++            }
++          });
++        }
++        this._pendingBrandRows.add(guid);
++        return true;
++      }
++      // An Organizer selection can outlive a move of its folder into a Brand.
++      // Its result root must never grant it access to the new owner.
++      let rootGuid = this._rootNode?.bookmarkGuid;
++      if ("brandBookmarkRootGuid" in this._element) {
++        // The sidebar explicitly sets null for a global or unavailable scope.
++        rootGuid = this._element.brandBookmarkRootGuid;
++      } else if (document.documentElement.getAttribute("windowtype") === "Places:Organizer") {
++        rootGuid = null;
++      }
++      return this._brandBookmarks.isHiddenInTree(rootGuid, aNode.bookmarkGuid) ||
++        this._brandBookmarks.isHiddenInTree(rootGuid, aNode.targetFolderGuid);
++    } catch (error) {
++      console.error(error);
++      return true;
++    }
++  },
++
+   /**
+    * Plain Container: container result nodes which may never include sub
+    * hierarchies.
+@@ -120,6 +163,9 @@
+       return false;
+     }
+ 
++    if (aContainer.queryOptions.queryType != Ci.nsINavHistoryQueryOptions.QUERY_TYPE_HISTORY) {
++      return false;
++    }
+     switch (aContainer.queryOptions.resultType) {
+       case Ci.nsINavHistoryQueryOptions.RESULTS_AS_DATE_QUERY:
+       case Ci.nsINavHistoryQueryOptions.RESULTS_AS_SITE_QUERY:
+@@ -354,16 +400,12 @@
+ 
+       let row = aFirstChildRow + rowsInserted;
+ 
+-      // Don't display separators when sorted.
+-      if (curChildType == Ci.nsINavHistoryResultNode.RESULT_TYPE_SEPARATOR) {
+-        if (sortingMode != Ci.nsINavHistoryQueryOptions.SORT_BY_NONE) {
+-          // Remove the element for the filtered separator.
+-          // Notice that the rows array was initially resized to include all
+-          // children.
+-          this._nodeDetails.delete(makeNodeDetailsKey(this._rows[row]));
+-          this._rows.splice(row, 1);
+-          continue;
+-        }
++      if (this._isHiddenBrandNode(curChild) ||
++          (curChildType == Ci.nsINavHistoryResultNode.RESULT_TYPE_SEPARATOR &&
++           sortingMode != Ci.nsINavHistoryQueryOptions.SORT_BY_NONE)) {
++        this._nodeDetails.delete(makeNodeDetailsKey(this._rows[row]));
++        this._rows.splice(row, 1);
++        continue;
+       }
+ 
+       this._nodeDetails.delete(makeNodeDetailsKey(this._rows[row]));
+@@ -687,9 +729,15 @@
+       return;
+     }
+ 
++    if (this._isHiddenBrandNode(aNode)) {
++      return;
++    }
+     let parentRow;
+     if (aParentNode != this._rootNode) {
+-      parentRow = this._getRowForNode(aParentNode);
++      parentRow = this._rows.indexOf(aParentNode);
++      if (parentRow < 0 || !aParentNode.containerOpen) {
++        return;
++      }
+ 
+       // Update parent when inserting the first item, since twisty has changed.
+       if (aParentNode.childCount == 1) {
+@@ -713,29 +761,27 @@
+       // can set the new visible index to be right before that.  Note that we
+       // have to search down instead of up, because some siblings could have
+       // children themselves that would be in the way.
+-      let separatorsAreHidden =
+-        PlacesUtils.nodeIsSeparator(aNode) && this.isSorted();
+       for (let i = aNewIndex + 1; i < cc; i++) {
+-        let node = aParentNode.getChild(i);
+-        if (!separatorsAreHidden || PlacesUtils.nodeIsSeparator(node)) {
+-          // The children have not been shifted so the next item will have what
+-          // should be our index.
+-          row = this._getRowForNode(node, false, parentRow, i);
+-          break;
++        const next = aParentNode.getChild(i);
++        if (!this._isHiddenBrandNode(next)) {
++          row = this._rows.indexOf(next);
++          if (row >= 0) {
++            break;
++          }
+         }
+       }
+       if (row < 0) {
+-        // At the end of the child list without finding a visible sibling. This
+-        // is a little harder because we don't know how many rows the last item
+-        // in our list takes up (it could be a container with many children).
+-        let prevChild = aParentNode.getChild(aNewIndex - 1);
+-        let prevIndex = this._getRowForNode(
+-          prevChild,
+-          false,
+-          parentRow,
+-          aNewIndex - 1
+-        );
+-        row = prevIndex + this._countVisibleRowsForNodeAtRow(prevIndex);
++        row = aParentNode == this._rootNode ? 0 : parentRow + 1;
++        for (let i = aNewIndex - 1; i >= 0; i--) {
++          const prev = aParentNode.getChild(i);
++          if (!this._isHiddenBrandNode(prev)) {
++            const prevRow = this._rows.indexOf(prev);
++            if (prevRow >= 0) {
++              row = prevRow + this._countVisibleRowsForNodeAtRow(prevRow);
++              break;
++            }
++          }
++        }
+       }
+     }
+ 
+@@ -783,13 +829,16 @@
+       return;
+     }
+ 
+-    let parentRow =
+-      aParentNode == this._rootNode
+-        ? undefined
+-        : this._getRowForNode(aParentNode, true);
+-    let oldRow = this._getRowForNode(aNode, true, parentRow, aOldIndex);
++    let oldRow = this._rows.indexOf(aNode);
++    if (oldRow < 0 && this._isPlainContainer(aParentNode)) {
++      // History-only containers can still have unmaterialized rows.
++      const parentRow = this._rows.indexOf(aParentNode);
++      if (aParentNode.containerOpen && (aParentNode === this._rootNode || parentRow >= 0)) {
++        oldRow = parentRow + 1 + aOldIndex;
++      }
++    }
+     if (oldRow < 0) {
+-      throw Components.Exception("", Cr.NS_ERROR_UNEXPECTED);
++      return;
+     }
+ 
+     // If the node was exclusively selected, the node next to it will be
+@@ -814,8 +863,7 @@
+ 
+     // Redraw the parent if its twisty state has changed.
+     if (aParentNode != this._rootNode && !aParentNode.hasChildren) {
+-      parentRow = oldRow - 1;
+-      this._tree.invalidateRow(parentRow);
++      this._tree.invalidateRow(oldRow - 1);
+     }
+ 
+     // Restore selection if the node was exclusively selected.
+@@ -847,15 +895,19 @@
+       return;
+     }
+ 
+-    // Note that at this point the node has already been moved by the backend,
+-    // so we must give hints to _getRowForNode to get the old row position.
+-    let oldParentRow =
+-      aOldParent == this._rootNode
+-        ? undefined
+-        : this._getRowForNode(aOldParent, true);
+-    let oldRow = this._getRowForNode(aNode, true, oldParentRow, aOldIndex);
++    const nowHidden = this._isHiddenBrandNode(aNode);
++    let oldRow = this._rows.indexOf(aNode);
++    if (oldRow < 0 && this._isPlainContainer(aOldParent)) {
++      const parentRow = this._rows.indexOf(aOldParent);
++      if (aOldParent.containerOpen && (aOldParent === this._rootNode || parentRow >= 0)) {
++        oldRow = parentRow + 1 + aOldIndex;
++      }
++    }
+     if (oldRow < 0) {
+-      throw Components.Exception("", Cr.NS_ERROR_UNEXPECTED);
++      if (!nowHidden) {
++        this.nodeInserted(aNewParent, aNode, aNewIndex);
++      }
++      return;
+     }
+ 
+     // If this node is a container it could take up more than one row.
+@@ -882,8 +934,9 @@
+     }
+     this._tree.rowCountChanged(oldRow, -count);
+ 
+-    // Insert the node into the new position.
+-    this.nodeInserted(aNewParent, aNode, aNewIndex);
++    if (!nowHidden) {
++      this.nodeInserted(aNewParent, aNode, aNewIndex);
++    }
+ 
+     // Restore selection.
+     if (nodesToReselect.length) {
+@@ -898,8 +951,7 @@
+       return;
+     }
+ 
+-    // Nothing to do for the root node.
+-    if (aNode == this._rootNode) {
++    if (this._isHiddenBrandNode(aNode) || !this._rows.includes(aNode)) {
+       return;
+     }
+ 
+@@ -1031,7 +1083,10 @@
+       }
+     } else {
+       // Update the twisty state.
+-      let row = this._getRowForNode(aContainer);
++      let row = this._rows.indexOf(aContainer);
++      if (row < 0) {
++        return;
++      }
+       this._tree.invalidateRow(row);
+ 
+       // We don't replace the container node itself, so we should decrease the
+--- a/browser/components/urlbar/UrlbarProviderPlaces.sys.mjs
++++ b/browser/components/urlbar/UrlbarProviderPlaces.sys.mjs
+@@ -23,15 +23,21 @@
+ //   - whether the entry is bookmarked (QUERYINDEX_BOOKMARKED)
+ //   - the bookmark title, if it is a bookmark (QUERYINDEX_BOOKMARKTITLE)
+ //   - the tags associated with a bookmarked entry (QUERYINDEX_TAGS)
++// Tag associations are also rows in moz_bookmarks. Only an actual, global
++// bookmark can supply the bookmark bit, a title, or eligibility for tags.
++const GLOBAL_BOOKMARK_ROWS = `
++     FROM moz_bookmarks b JOIN moz_bookmarks bp ON bp.id = b.parent
++     WHERE b.fk = h.id AND bp.parent <> :parent
++       AND bp.guid NOT IN (SELECT value FROM json_each(:brandExcludedParents))`;
+ const SQL_BOOKMARK_TAGS_FRAGMENT = `
+-   EXISTS(SELECT 1 FROM moz_bookmarks WHERE fk = h.id) AS bookmarked,
+-   ( SELECT title FROM moz_bookmarks WHERE fk = h.id AND title NOTNULL
+-     ORDER BY lastModified DESC LIMIT 1
++   EXISTS(SELECT 1 ${GLOBAL_BOOKMARK_ROWS}) AS bookmarked,
++   ( SELECT b.title ${GLOBAL_BOOKMARK_ROWS} AND b.title NOTNULL
++     ORDER BY b.lastModified DESC LIMIT 1
+    ) AS btitle,
+    ( SELECT GROUP_CONCAT(t.title ORDER BY t.title)
+      FROM moz_bookmarks b
+      JOIN moz_bookmarks t ON t.id = +b.parent AND t.parent = :parent
+-     WHERE b.fk = h.id
++     WHERE b.fk = h.id AND EXISTS(SELECT 1 ${GLOBAL_BOOKMARK_ROWS})
+    ) AS tags`;
+ 
+ // TODO bug 412736: in case of a frecency tie, we might break it with h.typed
+@@ -94,6 +100,7 @@
+ import { XPCOMUtils } from "resource://gre/modules/XPCOMUtils.sys.mjs";
+ 
+ const lazy = XPCOMUtils.declareLazy({
++  BrandBookmarks: "resource:///modules/brandbrowser/BrandBookmarks.sys.mjs",
+   KeywordUtils: "resource://gre/modules/KeywordUtils.sys.mjs",
+   ObjectUtils: "resource://gre/modules/ObjectUtils.sys.mjs",
+   PlacesUtils: "resource://gre/modules/PlacesUtils.sys.mjs",
+@@ -660,6 +667,9 @@
+    *        The Sqlite connection.
+    */
+   async execute(conn) {
++    // A rejected init aborts the query through the provider's error handler.
++    await lazy.BrandBookmarks.init();
++    this.#bookmarkRevision = lazy.BrandBookmarks.revision;
+     // A search might be canceled before it starts.
+     if (!this.pending) {
+       return;
+@@ -792,6 +802,7 @@
+   #leadingRestrictionToken;
+   #listener;
+   #matches = [];
++  #bookmarkRevision;
+   #provider;
+   #searchModeEngine;
+   #searchTokens;
+@@ -1353,6 +1364,7 @@
+   get #searchQuery() {
+     let params = {
+       parent: lazy.PlacesUtils.tagsFolderId,
++      brandExcludedParents: JSON.stringify(lazy.BrandBookmarks.getManagedFolderGuids()),
+       matchBehavior: this.#matchBehavior,
+       searchBehavior: this.#behavior,
+       // We only want to search the tokens that we are left with - not the
+@@ -1423,7 +1435,10 @@
+         return;
+       }
+       this.#notifyDelaysCount = 0;
+-      this.#listener(this.#matches, searchOngoing);
++      // A folder can change ownership between binding the SQL parameters and
++      // this deferred notification. Discard results from the obsolete index.
++      const current = this.#bookmarkRevision === lazy.BrandBookmarks.revision;
++      this.#listener(current ? this.#matches : [], searchOngoing);
+       if (!searchOngoing) {
+         // Break possible cycles.
+         this.#listener = null;
+@@ -1507,6 +1522,15 @@
+    * @param {UrlbarQueryContext} queryContext The query context object
++   * @param {UrlbarController} controller The controller running this query
+    */
+-  async isActive(queryContext) {
++  async isActive(queryContext, controller) {
++    const win = controller?.browserWindow ?? controller?.input?.window ?? controller?.window;
++    if (
++      !queryContext.isPrivate &&
++      (queryContext.brandUserContextId ||
++        (win && lazy.BrandBookmarks.getActiveBrandUuidForWindow(win)))
++    ) {
++      return false;
++    }
+     if (
+       !queryContext.trimmedSearchString &&
+       queryContext.searchMode?.engineName

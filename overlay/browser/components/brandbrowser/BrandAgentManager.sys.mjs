@@ -3,6 +3,7 @@ import {
   clearTimeout,
 } from "resource://gre/modules/Timer.sys.mjs";
 import { BrandCatalog } from "resource:///modules/brandbrowser/BrandCatalog.sys.mjs";
+import { MIN_USER_CONTEXT_ID } from "resource:///modules/brandbrowser/core/BrandSchema.mjs";
 import { FileUtils } from "resource://gre/modules/FileUtils.sys.mjs";
 import { BrandAgentFileBroker } from "resource:///modules/brandbrowser/BrandAgentFileBroker.sys.mjs";
 import { BrandTunnelManager } from "resource:///modules/brandbrowser/BrandTunnelManager.sys.mjs";
@@ -136,6 +137,8 @@ export const BrandAgentManager = {
   _nextLeaseEpoch: 0,
   _unregisterStatusProvider: null,
   _attachedWindows: new WeakSet(),
+  _sharedTabs: new WeakMap(),
+  _releasingTabs: new WeakMap(),
   _observerRegistered: false,
 
   init() {
@@ -164,7 +167,7 @@ export const BrandAgentManager = {
         const brand = BrandCatalog.getCachedBrand(session.brandUuid);
         if (!brand?.agentAllowed || brand.archived || BrandCatalog.isDeletionPendingCached(session.brandUuid) ||
             resolveBrandUploadRoot(session.brandUuid) !== session.uploadRoot ||
-            (!brand.allowedOrigins.includes("*") && session.allowedOrigins.some(origin => !brand.allowedOrigins.includes(origin)))) {
+            (!brand.allowedOrigins.includes("*") && session.policyOrigins.some(origin => !brand.allowedOrigins.includes(origin)))) {
           this._stopSession(session, { reason: "policy-changed" }).catch(console.error);
         }
       }
@@ -354,7 +357,9 @@ export const BrandAgentManager = {
     }
     const principal = global.documentPrincipal;
     const url = global.documentURI?.spec;
-    return !!principal && !principal.isSystemPrincipal && principal.originAttributes.userContextId === session.userContextId &&
+    return [...session.tabs.values()].some(record => record.browser.browsingContext === context.top) &&
+      !!principal && !principal.isSystemPrincipal && !principal.originAttributes.privateBrowsingId &&
+      principal.originAttributes.userContextId === session.userContextId &&
       isOriginAllowed(url, session.allowedOrigins) &&
       ((url === "about:blank" && principal.isNullPrincipal) ||
        isOriginAllowed(principal.originNoSuffix, session.allowedOrigins));
@@ -417,6 +422,8 @@ export const BrandAgentManager = {
     // Optional nulls from JSON clients use the same handler defaults as omitted fields.
     params = Object.fromEntries(Object.entries(params).filter(([, value]) => value != null));
     const controlLane = isControlLaneMethod(method) || meta.controlLane === true;
+    const mutate = (operation, control = controlLane) =>
+      this._withSessionMutation(params.session_id, control, operation, params.tab_id);
     switch (method) {
       case "brands.list":
         return this.listAgentBrands();
@@ -427,25 +434,35 @@ export const BrandAgentManager = {
       case "session.stop":
         return this.stopSession(params.session_id);
       case "tab.open":
-        return this._withSessionMutation(params.session_id, controlLane, (session) =>
+        return mutate(session =>
           this.openTab(session, params),
         );
       case "tab.list":
         return this.listTabs(params.session_id);
       case "tab.close":
-        return this._withSessionMutation(params.session_id, controlLane, (session) =>
+        return mutate(session =>
           this.closeTab(session, params.tab_id),
         );
+      case "tab.release":
+        return mutate(session =>
+          this._releaseTab(session, this._tab(session, params.tab_id)), false);
       case "tab.navigate":
-        return this._withSessionMutation(params.session_id, controlLane, (session) =>
+        return mutate(session =>
           this.navigateTab(session, params),
         );
       case "page.snapshot":
-        return this._withSessionMutation(params.session_id, controlLane, (session) =>
+        return mutate(session =>
           this.capturePageSnapshot(session, params),
         );
+      case "page.extract":
+      case "page.fetch":
+        return mutate(session =>
+          this._readPage(session, method, params), false);
+      case "input.batch":
+        return mutate(session =>
+          this._inputBatch(session, params), false);
       case "page.screenshot":
-        return this._withSessionMutation(params.session_id, controlLane, (session) =>
+        return mutate(session =>
           this.capturePageScreenshot(session, params),
         );
       case "input.click":
@@ -456,19 +473,19 @@ export const BrandAgentManager = {
       case "input.insert_text":
       case "input.press_key":
       case "input.select_option":
-        return this._withSessionMutation(params.session_id, controlLane, (session) =>
+        return mutate(session =>
           this.performInput(session, method.slice("input.".length), params),
         );
       case "file.stage":
-        return this._withSessionMutation(params.session_id, controlLane, (session) =>
+        return mutate(session =>
           this.stageFile(session, params.path),
         );
       case "file.upload":
-        return this._withSessionMutation(params.session_id, controlLane, (session) =>
+        return mutate(session =>
           this.uploadFiles(session, params),
         );
       case "page.wait_for":
-        return this._withSessionMutation(params.session_id, controlLane, (session) =>
+        return mutate(session =>
           this.waitFor(session, params),
         );
       case "dialog.handle":
@@ -476,9 +493,9 @@ export const BrandAgentManager = {
       case "handoff.request": {
         // Serialize entry into handoff. Waiting for the operator must happen
         // outside the queue that takeover itself drains.
-        const { response } = await this._withSessionMutation(params.session_id, false, session => ({
+        const { response } = await mutate(session => ({
           response: this.requestHumanHandoff(session, params),
-        }));
+        }), false);
         return response;
       }
       default:
@@ -490,13 +507,147 @@ export const BrandAgentManager = {
     return this.dispatch(method, params, meta);
   },
 
+  _isShareableTab(tab) {
+    const browser = tab?.linkedBrowser;
+    const attrs = browser?.browsingContext?.originAttributes;
+    return tab?.isConnected && !tab.closing && browser?.isConnected &&
+      attrs?.userContextId >= MIN_USER_CONTEXT_ID && attrs.privateBrowsingId === 0;
+  },
+
+  _sharedTabsForBrand(userContextId, windows = Services.wm.getEnumerator("navigator:browser")) {
+    const tabs = [];
+    for (const window of windows) {
+      for (const tab of window.gBrowser?.tabs ?? []) {
+        if (this._sharedTabs.get(tab) === userContextId && this._isShareableTab(tab) && tabUserContextId(tab) === userContextId) {
+          tabs.push(tab);
+        }
+      }
+    }
+    return tabs;
+  },
+
+  getTabAgentState(tab) {
+    const session = this._jobOwnerIds.get(tabJobOwnerId(tab));
+    if (session && this.isLeaseCurrent(session.jobOwnerId) &&
+        [...session.tabs.values()].some(record => record.tab === tab)) {
+      return session.status;
+    }
+    return this._isShareableTab(tab) && this._sharedTabs.get(tab) === tabUserContextId(tab) ? "shared" : null;
+  },
+
+  _attachSharedTab(session, tab) {
+    const browser = tab.linkedBrowser;
+    this._verifyRouteReady(BrandCatalog.getCachedBrand(session.brandUuid));
+    const url = browser.currentURI?.spec;
+    const id = "tab-" + randomHexToken(6);
+    const rect = browser.getBoundingClientRect?.();
+    const viewport = rect?.width > 0 && rect.height > 0 ? normalizeViewport(rect) : DEFAULT_VIEWPORT;
+    const origin = /^https?:\/\//iu.test(url) ? new URL(url).origin : null;
+    this._leaseBrowser(session, browser, null);
+    session.tabs.set(id, {
+      id, tab, browser, window: tab.ownerGlobal, viewport, url,
+      sessionId: session.id, jobOwnerId: session.jobOwnerId, leaseEpoch: session.leaseEpoch,
+      openedAt: Date.now(), snapshotGen: 0, sharedByUser: true, sharedOrigin: origin,
+    });
+    this._syncSessionAllowedOrigins(session);
+  },
+
+  _syncSessionAllowedOrigins(session) {
+    const origins = new Set(session.policyOrigins);
+    for (const record of session.tabs.values()) {
+      if (record.sharedByUser && record.sharedOrigin) {
+        origins.add(record.sharedOrigin);
+      }
+    }
+    session.allowedOrigins = [...origins];
+  },
+
+  _removeSessionTab(session, record) {
+    if (!session.tabs.delete(record.id)) {
+      return;
+    }
+    if (record.sharedByUser) {
+      this._syncSessionAllowedOrigins(session);
+    }
+    if (record.sharedByUser || record.blockMedia) {
+      this._publishContentPolicies();
+    }
+  },
+
+  async toggleTabAgentShare(tab) {
+    if (this._releasingTabs.has(tab)) {
+      await this._releasingTabs.get(tab);
+      return { shared: false, state: null };
+    }
+    const owner = this._jobOwnerIds.get(tabJobOwnerId(tab));
+    const record = owner && [...owner.tabs.values()].find(item => item.tab === tab);
+    if (record) {
+      await this._releaseTab(owner, record, record.pendingAction);
+      return { shared: false, state: null };
+    }
+    if (this._sharedTabs.delete(tab)) {
+      BrandCatalog.notifyListeners("status");
+      return { shared: false, state: null };
+    }
+    if (!this._isShareableTab(tab)) {
+      throw agentError("tab_unavailable", "Sharing requires a live non-private Brand tab");
+    }
+    const brand = BrandCatalog.getCachedBrandByContextId(tabUserContextId(tab));
+    if (!brand || brand.archived || brand.deletionState || tabJobOwnerId(tab)) {
+      throw agentError("tab_unavailable", "This tab cannot be shared");
+    }
+    if (brand.agentAllowed !== true || BrandCatalog.isDeletionPendingCached(brand.uuid)) {
+      throw agentError("agent_not_allowed", "This Brand does not allow agent sharing");
+    }
+    const session = this._sessionForBrand(brand.uuid);
+    if (session && this.isLeaseCurrent(session.jobOwnerId)) {
+      this._attachSharedTab(session, tab);
+      this._publishContentPolicies();
+    }
+    this._sharedTabs.set(tab, brand.userContextId);
+    BrandCatalog.notifyListeners("status");
+    return { shared: true, state: this.getTabAgentState(tab) };
+  },
+
+  async _releaseTab(session, record, drain = null) {
+    record.cancelFetch?.();
+    this._removeSessionTab(session, record);
+    this._sharedTabs.delete(record.tab);
+    for (const dialog of session.pendingDialogs.values()) {
+      if (dialog.tabId === record.id) {
+        this._resolveDialog(dialog, { accept: false, promptText: "" });
+      }
+    }
+    const release = (async () => {
+      await drain?.catch(() => {});
+      await this._releaseTabInput(session, record).catch(console.error);
+      this._clearAgentTabLease(record);
+      BrandCatalog.notifyListeners("status");
+    })();
+    session.tabReleases.add(release);
+    this._releasingTabs.set(record.tab, release);
+    try {
+      await release;
+    } finally {
+      this._releasingTabs.delete(record.tab);
+      session.tabReleases.delete(release);
+    }
+    return { ok: true, released: true };
+  },
+
   async listAgentBrands() {
     await BrandCatalog.init();
     const brands = await BrandCatalog.listBrands();
     return {
       brands: brands.map((brand) => {
         const session = this._sessionForBrand(brand.uuid);
+        const shared = brand.agentAllowed ? this._sharedTabsForBrand(brand.userContextId) : [];
         return {
+          shared_tab_count: shared.length,
+          shared_tabs: shared.map(tab => ({
+            url: tab.linkedBrowser.currentURI?.spec ?? "",
+            title: tab.linkedBrowser.contentTitle ?? tab.label ?? "",
+          })),
           uuid: brand.uuid,
           name: brand.name,
           slug: brand.slug ?? brand.uuid,
@@ -567,6 +718,7 @@ export const BrandAgentManager = {
       userContextId: record.userContextId,
       uploadRoot: resolveBrandUploadRoot(record.uuid) ?? record.uploadDir ?? "",
       allowedOrigins,
+      policyOrigins: [...allowedOrigins],
       createdAt: Date.now(),
       expiresAt,
       ttlMs: ttl,
@@ -576,6 +728,7 @@ export const BrandAgentManager = {
       handoff: null,
       handoffWaiters: new Set(),
       tabs: new Map(),
+      tabReleases: new Set(),
       stagedAssets: new Map(),
       pendingDialogs: new Map(),
       actionQueue: Promise.resolve(),
@@ -587,11 +740,20 @@ export const BrandAgentManager = {
     };
     this._sessions.set(id, session);
     this._jobOwnerIds.set(jobOwnerId, session);
+    try {
+      for (const tab of this._sharedTabsForBrand(session.userContextId)) {
+        this._attachSharedTab(session, tab);
+      }
+    } catch (error) {
+      await this._stopSession(session);
+      throw error;
+    }
     this._publishContentPolicies();
     BrandCatalog.notifyListeners("status");
     return {
       session_id: session.id,
       session_token: session.token,
+      tabs: Array.from(session.tabs.values(), tab => this._summarizeTab(tab)),
       job_owner_id: session.jobOwnerId,
       brand_uuid: session.brandUuid,
       brand_name: session.brandName,
@@ -608,7 +770,14 @@ export const BrandAgentManager = {
     const policies = new Map();
     for (const session of this._sessions.values()) {
       if (this.isLeaseCurrent(session.jobOwnerId)) {
-        policies.set(session.jobOwnerId, { origins: session.allowedOrigins, expiresAt: session.expiresAt });
+        policies.set(session.jobOwnerId, {
+          origins: session.allowedOrigins,
+          expiresAt: session.expiresAt,
+          blockMediaBrowsers: new Set(Array.from(session.tabs.values())
+            .filter(record => record.blockMedia)
+            .map(({ browser }) => browser.browsingContext?.browserId ?? browser.browsingContext?.id)
+            .filter(Boolean)),
+        });
       }
     }
     Services.ppmm.sharedData.set("BrandBrowser:AgentPolicies", policies);
@@ -648,7 +817,7 @@ export const BrandAgentManager = {
     }
   },
 
-  _withSessionMutation(sessionId, controlLane, operation) {
+  _withSessionMutation(sessionId, controlLane, operation, tabId = null) {
     const session = this._session(sessionId);
     if (!controlLane) {
       this._assertSessionMutable(session);
@@ -657,12 +826,22 @@ export const BrandAgentManager = {
       return Promise.resolve().then(() => operation(session));
     }
     const epoch = session.leaseEpoch;
-    const result = session.actionQueue.then(() => {
+    const result = session.actionQueue.then(async () => {
       if (!this.isLeaseCurrent(session.jobOwnerId, epoch)) {
         throw agentError("lease_revoked", "The action belongs to a released lease");
       }
       this._assertSessionMutable(session);
-      return operation(session);
+      const record = session.tabs.get(tabId);
+      if (!record) {
+        return operation(session);
+      }
+      // An operator releasing this tab only needs to drain its in-flight action.
+      record.pendingAction = result;
+      try {
+        return await operation(session);
+      } finally {
+        delete record.pendingAction;
+      }
     });
     session.actionQueue = result.catch(() => {});
     return result;
@@ -675,6 +854,7 @@ export const BrandAgentManager = {
       browsing_context_id: numberOrZero(browser?.browsingContext?.id),
       url: browser?.currentURI?.spec ?? record?.url ?? "",
       title: browser?.contentTitle ?? record?.tab?.label ?? "",
+      shared_by_user: record?.sharedByUser === true,
       viewport: { ...record?.viewport ?? DEFAULT_VIEWPORT },
       active: !!record && !record.tab?.closing && record.browser?.isConnected !== false,
     };
@@ -732,36 +912,28 @@ export const BrandAgentManager = {
     for (const dialog of Array.from(session.pendingDialogs.values())) {
       this._resolveDialog(dialog, { accept: false, promptText: "" });
     }
+    for (const record of session.tabs.values()) {
+      record.cancelFetch?.();
+    }
     await session.actionQueue;
-    if (closeTabs) {
-      await Promise.all(Array.from(session.tabs.values(), async (record) => {
+    await Promise.all(session.tabReleases);
+    await Promise.all(Array.from(session.tabs.values(), async (record) => {
+      await this._releaseTabInput(session, record).catch(console.error);
+      if (!session.tabs.has(record.id)) {
+        return;
+      }
+      if (record.sharedByUser || !closeTabs) {
+        this._clearAgentTabLease(record);
+      } else if (!record.tab?.closing && record.tab?.isConnected) {
         try {
-          await this._releaseTabInput(session, record);
-        } catch (ex) {}
-        try {
-          const window = record.tab?.ownerGlobal;
-          if (!record.tab?.closing && record.tab?.isConnected) {
-            window?.gBrowser?.removeTab(record.tab, {
-              skipPermitUnload: true,
-              skipSessionStore: true,
-              animate: false,
-              closeWindowWithLastTab: false,
-            });
-          }
+          record.tab.ownerGlobal.gBrowser.removeTab(record.tab, {
+            skipPermitUnload: true, skipSessionStore: true, animate: false, closeWindowWithLastTab: false,
+          });
         } catch (ex) {
           console.error("BrandAgentManager: unable to close agent tab", ex);
         }
-      }));
-    } else {
-      await Promise.all(Array.from(session.tabs.values(), async (record) => {
-        try {
-          await this._releaseTabInput(session, record);
-        } catch (ex) {}
-        try {
-          this._clearAgentTabLease(record);
-        } catch (ex) {}
-      }));
-    }
+      }
+    }));
     session.tabs.clear();
     await BrandAgentFileBroker.cleanupSession(session.id).catch(() => {});
     this._sessions.delete(session.id);
@@ -804,7 +976,7 @@ export const BrandAgentManager = {
     return null;
   },
 
-  async openTab(session, { url, viewport } = {}) {
+  async openTab(session, { url, viewport, block_media = false } = {}) {
     this._assertSessionMutable(session);
     const brand = BrandCatalog.getCachedBrand(session.brandUuid);
     if (!brand?.agentAllowed || BrandCatalog.isDeletionPendingCached(session.brandUuid)) {
@@ -827,22 +999,6 @@ export const BrandAgentManager = {
       triggeringPrincipal: principal,
     });
     const browser = tab.linkedBrowser;
-    try {
-      this._leaseBrowser(session, browser, size);
-      if (url !== "about:blank") {
-        browser.loadURI(Services.io.newURI(url), { triggeringPrincipal: principal });
-      }
-    } catch (ex) {
-      try {
-        window.gBrowser.removeTab(tab, {
-          skipPermitUnload: true,
-          skipSessionStore: true,
-          animate: false,
-          closeWindowWithLastTab: false,
-        });
-      } catch (closeError) {}
-      throw ex;
-    }
     const id = "tab-" + randomHexToken(6);
     const record = {
       id,
@@ -853,11 +1009,35 @@ export const BrandAgentManager = {
       jobOwnerId: session.jobOwnerId,
       leaseEpoch: session.leaseEpoch,
       viewport: size,
+      blockMedia: block_media,
       url,
       openedAt: Date.now(),
       snapshotGen: 0,
     };
     session.tabs.set(id, record);
+    try {
+      this._leaseBrowser(session, browser, size);
+      if (block_media) {
+        this._publishContentPolicies();
+      }
+      if (url !== "about:blank") {
+        browser.loadURI(Services.io.newURI(url), { triggeringPrincipal: principal });
+      }
+    } catch (ex) {
+      session.tabs.delete(id);
+      if (block_media) {
+        this._publishContentPolicies();
+      }
+      try {
+        window.gBrowser.removeTab(tab, {
+          skipPermitUnload: true,
+          skipSessionStore: true,
+          animate: false,
+          closeWindowWithLastTab: false,
+        });
+      } catch (closeError) {}
+      throw ex;
+    }
     BrandCatalog.notifyListeners("status");
     return this._summarizeTab(record);
   },
@@ -866,8 +1046,6 @@ export const BrandAgentManager = {
     if (!browser?.browsingContext || !("agentJobOwnerId" in browser.browsingContext)) {
       throw agentError("tab_unavailable", "The tab has no browser element");
     }
-    browser._brandAgentKeepAlive = true;
-    browser._brandAgentJobOwnerId = session.jobOwnerId;
     try {
       browser.browsingContext.agentJobOwnerId = session.jobOwnerId;
     } catch (ex) {
@@ -875,6 +1053,11 @@ export const BrandAgentManager = {
         "agent_lease_unavailable",
         "BrowsingContext agent leases are unavailable in this build",
       );
+    }
+    browser._brandAgentKeepAlive = true;
+    browser._brandAgentJobOwnerId = session.jobOwnerId;
+    if (viewport === null) {
+      return;
     }
     try {
       browser.mute?.();
@@ -956,6 +1139,11 @@ export const BrandAgentManager = {
     try {
       browser.browsingContext.agentJobOwnerId = 0;
     } catch (ex) {}
+    browser._brandAgentKeepAlive = false;
+    delete browser._brandAgentJobOwnerId;
+    if (record.sharedByUser) {
+      return;
+    }
     try {
       browser.unmute?.();
       if (browser.audioMuted !== undefined) {
@@ -963,8 +1151,6 @@ export const BrandAgentManager = {
       }
     } catch (ex) {}
     this._restoreViewport(browser);
-    delete browser._brandAgentKeepAlive;
-    delete browser._brandAgentJobOwnerId;
   },
 
   listTabs(sessionId) {
@@ -976,7 +1162,7 @@ export const BrandAgentManager = {
 
   _tab(session, tabId) {
     const record = session.tabs.get(String(tabId ?? ""));
-    if (!record || record.tab?.closing || !record.browser?.isConnected ||
+    if (!record || record.tab?.closing || record.tab?.linkedBrowser !== record.browser || !record.browser?.isConnected ||
         record.browser.browsingContext?.agentJobOwnerId !== session.jobOwnerId ||
         tabUserContextId(record.tab) !== session.userContextId) {
       throw agentError("tab_not_found", `Unknown agent tab: ${tabId}`);
@@ -986,7 +1172,11 @@ export const BrandAgentManager = {
 
   async closeTab(session, tabId) {
     const record = this._tab(session, tabId);
+    if (record.sharedByUser) {
+      return this._releaseTab(session, record);
+    }
     await this._releaseTabInput(session, record).catch(() => {});
+    this._tab(session, tabId);
     const window = record.window ?? record.tab?.ownerGlobal;
     try {
       window?.gBrowser?.removeTab(record.tab, {
@@ -1000,7 +1190,7 @@ export const BrandAgentManager = {
         throw ex;
       }
     }
-    session.tabs.delete(record.id);
+    this._removeSessionTab(session, record);
     BrandCatalog.notifyListeners("status");
     return { ok: true };
   },
@@ -1061,6 +1251,78 @@ export const BrandAgentManager = {
       jobOwnerId: session.jobOwnerId,
       leaseEpoch: session.leaseEpoch,
     };
+  },
+
+  async _readPage(session, method, params) {
+    const record = this._tab(session, params.tab_id);
+    const context = this._actorContext(session);
+    if (method === "page.fetch") {
+      if (!isOriginAllowed(params.url, session.allowedOrigins)) {
+        return { outcome: "origin_not_allowed" };
+      }
+      this._verifyRouteReady(BrandCatalog.getCachedBrand(session.brandUuid));
+    }
+    const actor = this._actorForTab(record);
+    if (!actor) {
+      throw agentError("actor_unavailable", "The BrandAgent actor is not ready for this tab");
+    }
+    if (method === "page.extract") {
+      return actor.extractPage(params, { ...context, snapshotGen: record.snapshotGen });
+    }
+    record.cancelFetch = () => actor.cancelFetch(context).catch(console.error);
+    let result;
+    try {
+      result = await actor.fetchPage({ ...params, url: new URL(params.url).href }, {
+        ...context, allowedOrigins: session.allowedOrigins, expiresAt: session.expiresAt,
+        userContextId: session.userContextId,
+      });
+    } finally {
+      delete record.cancelFetch;
+    }
+    if (!session.tabs.has(record.id) || !this.isLeaseCurrent(session.jobOwnerId, context.leaseEpoch)) {
+      return { outcome: "lease_revoked" };
+    }
+    if (!isOriginAllowed(params.url, session.allowedOrigins)) {
+      return { outcome: "origin_not_allowed" };
+    }
+    if ((result.outcome === "done" || result.url != null) &&
+        (!/^https?:\/\//iu.test(result.url) || !isOriginAllowed(result.url, session.allowedOrigins))) {
+      return { outcome: "origin_not_allowed" };
+    }
+    return result;
+  },
+
+  async _inputBatch(session, params) {
+    const results = [];
+    let failure;
+    for (const { action, ...fields } of params.steps) {
+      this._assertSessionMutable(session);
+      this._tab(session, params.tab_id);
+      const args = Object.fromEntries(Object.entries(fields.params ?? fields).filter(([, value]) => value != null));
+      args.tab_id = params.tab_id;
+      const result = action === "wait_for"
+        ? await this.waitFor(session, args)
+        : await this.performInput(session, action, args);
+      results.push(result);
+      if (result.outcome !== "done") {
+        failure ??= result.outcome;
+        if (!params.continue_on_error) {
+          break;
+        }
+      }
+    }
+    const response = {
+      outcome: failure ?? "done",
+      completed_steps: results.filter(result => result.outcome === "done").length,
+      total_steps: params.steps.length, results,
+    };
+    if (params.snapshot_after) {
+      this._assertSessionMutable(session);
+      response.snapshot = await this.capturePageSnapshot(session, {
+        tab_id: params.tab_id, interactive_only: params.interactive_only,
+      });
+    }
+    return response;
   },
 
   async capturePageSnapshot(session, params) {
@@ -1630,10 +1892,11 @@ export const BrandAgentManager = {
   },
 
   _noteTabClosed(tab) {
+    const wasShared = this._sharedTabs.delete(tab);
     for (const session of this._sessions.values()) {
       for (const record of Array.from(session.tabs.values())) {
         if (record.tab == tab) {
-          session.tabs.delete(record.id);
+          this._removeSessionTab(session, record);
           for (const dialog of Array.from(session.pendingDialogs.values())) {
             if (dialog.tabId == record.id) {
               this._resolveDialog(dialog, { accept: false, promptText: "" });
@@ -1643,6 +1906,9 @@ export const BrandAgentManager = {
           return;
         }
       }
+    }
+    if (wasShared) {
+      BrandCatalog.notifyListeners("status");
     }
   },
 
@@ -1780,10 +2046,15 @@ export const BrandAgentManager = {
     for (const dialog of session.pendingDialogs.values()) {
       this._resolveDialog(dialog, { accept: false, promptText: "" });
     }
+    for (const record of session.tabs.values()) {
+      record.cancelFetch?.();
+    }
     await session.actionQueue;
+    await Promise.all(session.tabReleases);
     for (const record of session.tabs.values()) {
       await this._releaseTabInput(session, record).catch(console.error);
       this._clearAgentTabLease(record);
+      this._sharedTabs.delete(record.tab);
     }
     clearTimeout(session.expiryTimer);
     this._sessions.delete(session.id);

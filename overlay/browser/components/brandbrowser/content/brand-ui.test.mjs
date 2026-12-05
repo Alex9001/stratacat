@@ -495,7 +495,7 @@ class TestBrowser extends TestEventTarget {
   }
 }
 
-function createBrowserWindow() {
+function createBrowserWindow({ shareControls = false } = {}) {
   const window = new TestEventTarget();
   window.closed = false;
   window.AbortController = AbortController;
@@ -556,6 +556,14 @@ function createBrowserWindow() {
   contentBox.id = "tabbrowser-tabbox";
   browserBox.append(contentBox);
   window.document.body.append(browserBox, toolbox);
+  if (shareControls) {
+    const pageActions = window.document.createXULElement("hbox");
+    pageActions.id = "page-action-buttons";
+    toolbox.append(pageActions);
+    const tabMenu = window.document.createXULElement("menupopup");
+    tabMenu.id = "tabContextMenu";
+    window.document.body.append(tabMenu);
+  }
   return window;
 }
 
@@ -806,8 +814,9 @@ function createBackend(brands = baseBrands(), library = {}) {
       state.brands.push(brand);
       return { ...brand };
     },
-    subscribe() {
-      return () => {};
+    subscribe(listener) {
+      this.notify = listener;
+      return () => { this.notify = null; };
     },
     getBrandStatus() {
       return {};
@@ -840,11 +849,11 @@ function flushAnimationFrames(window, limit = 20) {
   return frames;
 }
 
-async function setupController({ brands, library } = {}) {
+async function setupController({ brands, library, shareControls = false, backendOverrides } = {}) {
   const mocks = installTestGlobals();
-  const window = createBrowserWindow();
+  const window = createBrowserWindow({ shareControls });
   mocks.windows.push(window);
-  const backend = createBackend(brands, library);
+  const backend = Object.assign(createBackend(brands, library), backendOverrides);
   const controller = new BrandWindowController(window, backend);
   await controller.init();
   flushAnimationFrames(window);
@@ -866,6 +875,220 @@ function findL10n(node, id) {
 function contextId(tab) {
   return Number(tab.getAttribute("usercontextid"));
 }
+
+test("native search keeps Ctrl+K and Ctrl+E while Ctrl+Alt+K opens Brand search", async t => {
+  const { controller, window } = await setupController();
+  t.after(() => controller.destroy());
+  let switched = 0;
+  controller.dialogs.openQuickSwitcher = () => switched++;
+  const keydown = (key, altKey = false) => {
+    const event = new TestEvent("keydown", {
+      key, ctrlKey: true, altKey, getModifierState: () => false,
+    });
+    window.dispatchEvent(event);
+    return event;
+  };
+  for (const key of ["k", "e"]) {
+    const event = keydown(key);
+    assert.equal(event.defaultPrevented, false);
+    assert.equal(event.__stopImmediatePropagation, undefined);
+  }
+  await flushMicrotasks();
+  assert.equal(switched, 0);
+  const shortcut = keydown("k", true);
+  assert.equal(shortcut.defaultPrevented, true);
+  assert.equal(shortcut.__stopImmediatePropagation, true);
+  await flushMicrotasks();
+  assert.equal(switched, 1);
+  const button = findL10n(controller.rail.root, "switch-action");
+  assert.equal(button.getAttribute("aria-keyshortcuts"), "Control+Alt+K");
+});
+
+test("the pinned rail starts with brand buttons and no heading", async t => {
+  const brands = baseBrands();
+  brands[0].pinned = true;
+  const { controller } = await setupController({ brands });
+  t.after(() => controller.destroy());
+  const section = controller.rail.list.firstElementChild;
+  assert.ok(section.classList.contains("brandbrowser-rail-pinned"));
+  assert.deepEqual(section.children.map(child => child.dataset.uuid), ["brand-a"]);
+  assert.doesNotMatch(section.textContent, /◆/);
+});
+
+test("agent status updates, page action, and tab context menu share and highlight the intended tab", async t => {
+  const states = new Map();
+  const toggles = [];
+  const switches = [];
+  const { backend, browser, controller, window } = await setupController({
+    shareControls: true,
+    backendOverrides: {
+      getTabAgentState: tab => states.get(tab) ?? null,
+      async toggleTabAgentShare(tab) {
+        toggles.push(tab);
+        states.set(tab, states.get(tab) ? null : "shared");
+      },
+      onBrandSwitched: (...args) => switches.push(args),
+    },
+  });
+  t.after(() => controller.destroy());
+  const { document } = window;
+  const button = document.getElementById("brandbrowser-agent-share-button");
+  const item = document.getElementById("brandbrowser-tab-agent-share");
+  assert.equal(button.parentElement.id, "page-action-buttons");
+  assert.equal(item.parentElement.id, "tabContextMenu");
+  assert.deepEqual(switches, [[window, "brand-a"]]);
+
+  const tab = browser.selectedTab;
+  assert.equal(button.hidden, false);
+  assert.equal(button.getAttribute("aria-pressed"), "false");
+  assert.equal(button.getAttribute("data-l10n-id"), "brandbrowser-agent-share-button");
+  button.click();
+  await flushMicrotasks();
+  assert.deepEqual(toggles, [tab]);
+  assert.equal(tab.getAttribute("brand-agent-state"), "shared");
+  assert.equal(button.getAttribute("aria-pressed"), "true");
+  assert.equal(button.getAttribute("brand-agent-state"), "shared");
+
+  states.set(tab, "active");
+  backend.notify("status");
+  flushAnimationFrames(window);
+  assert.equal(tab.getAttribute("brand-agent-state"), "active");
+  assert.equal(button.getAttribute("brand-agent-state"), "active");
+  button.click();
+  await flushMicrotasks();
+  assert.deepEqual(toggles, [tab, tab]);
+  assert.equal(tab.hasAttribute("brand-agent-state"), false);
+  assert.equal(button.getAttribute("aria-pressed"), "false");
+
+  const other = browser.addTrustedTab("about:blank", { userContextId: 1 });
+  browser.tabContainer.dispatchEvent(new TestEvent("TabOpen", { target: other }));
+  const menu = item.parentElement;
+  window.TabContextMenu = { contextTab: other };
+  menu.dispatchEvent(new TestEvent("popupshowing"));
+  menu.state = "open";
+  assert.equal(item.getAttribute("checked"), "false");
+  menu.state = "closed";
+  menu.dispatchEvent(new TestEvent("popuphidden"));
+  window.TabContextMenu.contextTab = null;
+  await flushMicrotasks();
+  item.dispatchEvent(new TestEvent("command"));
+  await flushMicrotasks();
+  assert.deepEqual(toggles, [tab, tab, other]);
+  assert.equal(other.getAttribute("brand-agent-state"), "shared");
+  assert.equal(tab.hasAttribute("brand-agent-state"), false);
+  assert.equal(item.getAttribute("checked"), "false");
+
+  window.TabContextMenu.contextTab = other;
+  states.set(other, "paused");
+  menu.dispatchEvent(new TestEvent("popupshowing"));
+  menu.state = "open";
+  assert.equal(other.getAttribute("brand-agent-state"), "paused");
+  assert.equal(item.getAttribute("checked"), "true");
+  item.dispatchEvent(new TestEvent("command"));
+  menu.state = "closed";
+  menu.dispatchEvent(new TestEvent("popuphidden"));
+  await flushMicrotasks();
+  assert.deepEqual(toggles, [tab, tab, other, other]);
+  assert.equal(other.hasAttribute("brand-agent-state"), false);
+
+  browser.selectedTab = other;
+  states.set(other, "handoff");
+  browser.tabContainer.dispatchEvent(new TestEvent("TabSelect", { target: other }));
+  assert.equal(other.getAttribute("brand-agent-state"), "handoff");
+  assert.equal(button.getAttribute("brand-agent-state"), "handoff");
+
+  const unbranded = browser.addTrustedTab("about:blank");
+  window.TabContextMenu.contextTab = unbranded;
+  menu.dispatchEvent(new TestEvent("popupshowing"));
+  assert.equal(item.hidden, true);
+  menu.dispatchEvent(new TestEvent("popuphidden"));
+  other.linkedBrowser.browsingContext = { originAttributes: { privateBrowsingId: 1 } };
+  backend.notify("status");
+  flushAnimationFrames(window);
+  assert.equal(button.hidden, true);
+  assert.equal(other.hasAttribute("brand-agent-state"), false);
+
+  controller.switchBrand("brand-b");
+  controller.switchBrand("brand-b");
+  assert.deepEqual(switches, [[window, "brand-a"], [window, "brand-b"]]);
+  states.set(browser.selectedTab, "shared");
+  backend.notify("status");
+  flushAnimationFrames(window);
+  assert.equal(browser.selectedTab.getAttribute("brand-agent-state"), "shared");
+  controller.destroy();
+  assert.equal(document.getElementById(button.id), null);
+  assert.equal(document.getElementById(item.id), null);
+  assert.ok(browser.tabs.every(liveTab => !liveTab.hasAttribute("brand-agent-state")));
+});
+
+test("small MIME form POSTs protect tabs as active fetches without showing an upload badge", () => {
+  class MIMEInputStream {
+    available() { return 32; }
+  }
+  class FileInputStream {}
+  const Ci = {
+    nsIChannel: Symbol(),
+    nsIUploadChannel: Symbol(),
+    nsIHttpChannel: Symbol(),
+    nsIMIMEInputStream: MIMEInputStream,
+    nsIFileInputStream: FileInputStream,
+  };
+  const window = createBrowserWindow();
+  const [brand] = baseBrands();
+  const tab = window.gBrowser.addTrustedTab("about:blank", { userContextId: brand.userContextId });
+  const browsingContext = { id: 1, originAttributes: { userContextId: brand.userContextId } };
+  browsingContext.top = browsingContext;
+  tab.linkedBrowser.browsingContext = browsingContext;
+  const filename = path.resolve(CONTENT_DIR, "../BrandTabUnloader.sys.mjs");
+  const source = readFileSync(filename, "utf8")
+    .replace(/^import\s+[\s\S]*?from\s+"[^"]+";\n/gm, "")
+    .replace(/^export\s+/gm, "");
+  const unloader = vm.runInNewContext(`${source}\nBrandTabUnloader;`, {
+    Ci,
+    ChromeUtils: { generateQI() {} },
+    BrandUnloaderLogicModule: {},
+    BrandCatalog: {
+      getCachedBrandByContextId: () => brand,
+      getCachedBrands: () => [brand],
+      notifyListeners() {},
+    },
+    Services: { wm: { getEnumerator: () => [window] } },
+  }, { filename });
+
+  const checkRequest = (uploadStream, headers, expectedUpload) => {
+    const channel = {
+      loadInfo: { browsingContext, originAttributes: browsingContext.originAttributes },
+      requestMethod: "POST",
+      uploadStream,
+      contentLength: 100000,
+      QueryInterface(iid) {
+        if ([Ci.nsIChannel, Ci.nsIUploadChannel, Ci.nsIHttpChannel].includes(iid)) {
+          return this;
+        }
+        throw new Error("Unsupported interface");
+      },
+      getRequestHeader: name => headers[name],
+    };
+    const getSignal = () => unloader.collectTabSignals().find(signal => signal.tab === tab);
+    unloader.observe(channel, "http-on-opening-request");
+    assert.equal(getSignal().activeFetch, true);
+    assert.equal(getSignal().activeUpload, expectedUpload);
+    assert.equal(unloader.getBrandStatusSignals(brand.uuid).upload, expectedUpload);
+    unloader.observe(channel, "http-on-stop-request");
+    assert.equal(getSignal().activeFetch, false);
+    assert.equal(unloader.getBrandStatusSignals(brand.uuid).upload, false);
+  };
+
+  const formHeaders = { "Content-Type": "application/x-www-form-urlencoded", "Content-Length": "32" };
+  checkRequest(new MIMEInputStream(), formHeaders, false);
+  checkRequest(new FileInputStream(), formHeaders, true);
+  delete Ci.nsIFileInputStream;
+  checkRequest(new MIMEInputStream(), formHeaders, false);
+  checkRequest(new MIMEInputStream(), { "Content-Type": "multipart/form-data; boundary=test" }, true);
+  Ci.nsIFileInputStream = { [Symbol.hasInstance]() { throw new Error("Unavailable"); } };
+  checkRequest(new MIMEInputStream(), { "Content-Length": "65536" }, true);
+  checkRequest({ available: () => 65536 }, {}, true);
+});
 
 test("SSWindowStateReady restores synchronously before a queued TabSelect correction", async () => {
   const { controller, window, browser, sessionStore } = await setupController();
@@ -1472,7 +1695,6 @@ test("Brand Browser chrome uses sidebar theme tokens, tinting, and hidden stock 
     "#nav-bar {",
     ".tab-background[selected]",
     "#urlbar[focused] #urlbar-background",
-    "backdrop-filter: blur(18px) saturate(1.35);",
     "prefers-reduced-motion: reduce",
     "forced-colors: active",
   ]) {
@@ -1510,6 +1732,11 @@ test("Brand Browser chrome uses sidebar theme tokens, tinting, and hidden stock 
   const selectedTabRule = extractRuleBody(/:root\[brandbrowser-active\]\[brandbrowser-tint-chrome\]\s+#tabbrowser-tabs\s+\.tab-background\[selected\],\s*:root\[brandbrowser-active\]\[brandbrowser-tint-chrome\]\s+#tabbrowser-tabs\s+\.tabbrowser-tab\[selected\]\s+\.tab-background\s*\{/);
   assert.match(selectedTabRule, /border-color:\s*var\(--brandbrowser-accent\);/);
   assert.match(selectedTabRule, /outline-color:\s*var\(--brandbrowser-accent\);/);
+  const navBarRule = extractRuleBody(/:root\[brandbrowser-active\]\[brandbrowser-tint-chrome\]\s+#nav-bar\s*\{/);
+  assert.match(navBarRule, /background-image:\s*linear-gradient\(/);
+  assert.doesNotMatch(navBarRule, /backdrop-filter/);
+  assert.match(css, /\.tabbrowser-tab\[usercontextid\] > \.tab-stack > \.tab-background > \.tab-context-line\s*\{\s*display:\s*none\s*!important/);
+  assert.match(css, /\.tabbrowser-tab\[brand-agent-state\] .tab-content::after\s*\{\s*content:\s*"✦ AI"/);
   const urlbarFocusRule = extractRuleBody(/:root\[brandbrowser-active\]\[brandbrowser-tint-chrome\]\s+#urlbar\[focused\]\s+#urlbar-background\s*\{/);
   assert.match(urlbarFocusRule, /outline-color:\s*var\(--brandbrowser-accent\);/);
   assert.match(urlbarFocusRule, /--focus-outline-color:\s*var\(--brandbrowser-accent\);/);
@@ -1563,7 +1790,8 @@ test("rail dragleave ignores bubbling into children and clears only outside exit
   assert.equal(rail.dropTarget, null);
 
   const css = readFileSync(path.join(CONTENT_DIR, "brandbrowser.css"), "utf8");
-  assert.match(css, /\.brandbrowser-rail-brand\s+>\s+\*\s*\{[^}]*pointer-events:\s*none/s);
+  assert.match(css, /\.brandbrowser-rail-status\s*\{[^}]*pointer-events:\s*auto/);
+  assert.match(css, /\.brandbrowser-badge\s*\{[^}]*pointer-events:\s*auto/);
   controller.destroy();
 });
 
@@ -1904,6 +2132,109 @@ test("rail brand button exposes localized agent status and handoff reason", asyn
     assert.equal(button.getAttribute("tooltiptext"), expected);
     assert.equal(button.getAttribute("aria-label"), expected);
   }
+});
+
+test("every rail badge binds both tooltip attributes and the brand describes its active badges", async t => {
+  const brands = baseBrands();
+  brands[0].route = { type: "wireguard" };
+  const { backend, controller, window } = await setupController({ brands });
+  t.after(() => controller.destroy());
+  const locale = readFileSync(path.join(CONTENT_DIR, "../locales/en-US/brandbrowser.ftl"), "utf8");
+  const messages = new Map(locale.split("\n\n").flatMap(block =>
+    [...block.matchAll(/^(brandbrowser-[\w-]+) =\n((?: {4}.*\n?)+)/gm)].map(
+      ([, id, pattern]) => [id, pattern],
+    ),
+  ));
+  const { l10n } = window.document;
+  const { setAttributes } = l10n;
+  const badgeTitle = id => messages.get("brandbrowser-" + id).match(/^    \.title = (.+)/m)[1];
+  l10n.setAttributes = (element, id, args) => {
+    setAttributes(element, id, args);
+    if (element.classList.contains("brandbrowser-badge")) {
+      const pattern = messages.get(id);
+      assert.match(pattern, /^    \.title = .+/m);
+      assert.ok(pattern.includes("    .tooltiptext = { " + id + ".title }"));
+      assert.equal(element.getAttribute("data-l10n-attrs"), "tooltiptext");
+      const title = id.endsWith("-handoff") ? "AI agent needs you: " + args.reason :
+        pattern.match(/^    \.title = (.+)/m)[1];
+      element.setAttribute("title", title);
+      element.setAttribute("tooltiptext", title);
+    } else if (id === "brandbrowser-rail-brand-status") {
+      const { brand, audio, capture, upload, state, reason, vpn } = args;
+      const pattern = messages.get(id);
+      const labels = [brand];
+      for (const [enabled, badge] of [
+        [audio === "on", "badge-audio"],
+        [capture === "on", "badge-capture"],
+        [upload === "on", "badge-upload"],
+        [vpn !== "none", "vpn-" + vpn],
+        [state !== "idle", "badge-agent-" + state],
+      ]) {
+        if (enabled) {
+          assert.ok(pattern.includes("{ brandbrowser-" + badge + "."));
+          labels.push(badge === "badge-agent-handoff" ? "AI agent needs you: " + reason :
+            badgeTitle(badge));
+        }
+      }
+      for (const attr of ["title", "tooltiptext", "aria-label"]) {
+        element.setAttribute(attr, labels.join(" — "));
+      }
+    }
+  };
+  const status = { audio: true, capture: true, upload: true, vpn: "connected", agent: "active" };
+  backend.getBrandStatus = uuid => uuid === "brand-a" ? status : {};
+  const node = controller.rail.statusNodes.get("brand-a");
+  const uploadText = "Upload in progress — a tab in this brand is actively uploading data";
+  const seen = new Set();
+  for (const [vpn, agent] of [
+    ["connected", "active"], ["blocked", "paused"], ["disconnected", "handoff"], [null, "idle"],
+  ]) {
+    Object.assign(status, { vpn, agent, agentReason: "Confirm sign-in" });
+    controller.rail.updateStatus();
+    for (const badge of node.children) {
+      const title = badge.getAttribute("title");
+      assert.ok(title);
+      assert.equal(badge.getAttribute("tooltiptext"), title);
+      if (badge.textContent === "↑") {
+        assert.equal(title, uploadText);
+      }
+      seen.add(badge.getAttribute("data-l10n-id"));
+      for (const attr of ["title", "tooltiptext", "aria-label"]) {
+        assert.ok(node.parentElement.getAttribute(attr).includes(
+          badge.textContent === "↑" ? "Upload in progress" : title,
+        ));
+      }
+    }
+  }
+  assert.equal(seen.size, 10);
+});
+
+test("rail updates skip unchanged status signatures and refresh changed badge text", async t => {
+  const { controller, backend } = await setupController();
+  t.after(() => controller.destroy());
+  const node = controller.rail.statusNodes.get("brand-a");
+  let status = { upload: true, agent: "handoff", agentReason: "Sign in" };
+  backend.getBrandStatus = uuid => uuid === "brand-a" ? { ...status } : {};
+  const { l10n } = controller.document;
+  const { setAttributes } = l10n;
+  let translations = 0;
+  l10n.setAttributes = (...args) => {
+    translations++;
+    setAttributes(...args);
+  };
+  controller.rail.updateStatus();
+  const badges = node.children;
+  assert.ok(translations > 0);
+  translations = 0;
+  status = { ...status, agentTabCount: 2 };
+  controller.rail.updateStatus();
+  assert.equal(translations, 0);
+  assert.equal(node.children, badges);
+
+  status = { ...status, agentReason: "Confirm sign-in" };
+  controller.rail.updateStatus();
+  assert.ok(translations > 0);
+  assert.notEqual(node.children, badges);
 });
 
 test("agent drawer tab appears for the active brand session", async t => {

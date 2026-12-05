@@ -10,3 +10,4 @@
 0010-disable-firefox-home-blank-newtab.patch
 0011-agent-process-focus-and-ime.patch
 0012-agent-chrome-containment.patch
+0013-per-brand-bookmarks.patch

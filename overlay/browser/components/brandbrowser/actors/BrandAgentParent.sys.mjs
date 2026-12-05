@@ -114,6 +114,31 @@ function stableSerialize(value) {
   return JSON.stringify(value);
 }
 
+function compactTree(root) {
+  const lines = [];
+  function append(node, depth) {
+    if (!node) {
+      return;
+    }
+    const name = node.name || node.text;
+    const line = [node.ref, `[${node.role}]`, name && JSON.stringify(name)];
+    if (node.value != null) {
+      line.push("val=" + JSON.stringify(node.value));
+    }
+    for (const flag of ["checked", "disabled", "selected", "expanded"]) {
+      if (node[flag]) {
+        line.push(flag);
+      }
+    }
+    lines.push("  ".repeat(depth) + line.filter(Boolean).join(" "));
+    for (const child of node.children ?? []) {
+      append(child, depth + 1);
+    }
+  }
+  append(root, 0);
+  return lines.join("\n");
+}
+
 function countRefs(node) {
   let count = 0;
   visitNodes(node, (candidate) => {
@@ -179,12 +204,12 @@ export class BrandAgentParent extends JSWindowActorParent {
 
   async _query(command, args = {}) {
     try {
-      if (command !== "ReleaseInput" && command !== "ClearPickerObserver" && !BrandAgentManager.isWindowAuthorized(this.manager)) {
+      if (!["ReleaseInput", "ClearPickerObserver", "CancelFetch"].includes(command) && !BrandAgentManager.isWindowAuthorized(this.manager)) {
         return { outcome: "lease_revoked", detail: "Document is outside this lease" };
       }
       return await this.sendQuery(`BrandAgent:${command}`, { ...args, jobOwnerId: this.agentJobOwnerId });
     } catch (ex) {
-      return { outcome: args.ref ? "stale_ref" : "navigated", detail: ex?.message ?? String(ex) };
+      return { outcome: args.ref || args.scope_ref ? "stale_ref" : "navigated", detail: ex?.message ?? String(ex) };
     }
   }
 
@@ -194,7 +219,9 @@ export class BrandAgentParent extends JSWindowActorParent {
     scope_ref = null,
     interactive_only = false,
     diff_from_gen = 0,
-    maxNodes = DEFAULT_MAX_NODES,
+    max_nodes = DEFAULT_MAX_NODES,
+    maxNodes = max_nodes,
+    format = "json",
     pending_dialogs = [],
   } = {}) {
     this._assertAgentContext({ jobOwnerId, leaseEpoch });
@@ -234,7 +261,7 @@ export class BrandAgentParent extends JSWindowActorParent {
       snapshotGen,
       url: collected?.url ?? "",
       title: collected?.title ?? "",
-      tree,
+      ...(format === "compact" ? { compact_tree: compactTree(tree) } : { tree }),
       refs_count: countRefs(tree),
       pending_dialogs: Array.isArray(pending_dialogs) ? pending_dialogs : [],
       truncated: !!collected?.truncated,
@@ -259,7 +286,7 @@ export class BrandAgentParent extends JSWindowActorParent {
 
   _collectTree(snapshotGen, frames, interactiveOnly, maxNodes, scopeFrame = null, scopeRef = null) {
     const budget = Number.isSafeInteger(maxNodes)
-      ? Math.max(0, Math.min(maxNodes, DEFAULT_MAX_NODES))
+      ? Math.max(0, Math.min(maxNodes, 3000))
       : DEFAULT_MAX_NODES;
     // Ancestor bindings still identify the embedding frames for hit testing.
     let ancestor = scopeFrame;
@@ -644,6 +671,45 @@ export class BrandAgentParent extends JSWindowActorParent {
       result.box = translatedBox(result.box, frameInfo.rootOffset.x, frameInfo.rootOffset.y);
     }
     return result;
+  }
+
+  async extractPage(params, context) {
+    try {
+      this._assertAgentContext(context);
+    } catch {
+      return { outcome: "lease_revoked" };
+    }
+    let actor = this;
+    if (params.scope_ref) {
+      const frame = this._frameForRef(params.scope_ref);
+      if (!frame?.actor || (frame.innerWindowId &&
+          frame.browsingContext.currentWindowGlobal?.innerWindowId !== frame.innerWindowId)) {
+        return { outcome: "stale_ref" };
+      }
+      actor = frame.actor;
+    }
+    return actor._query("ExtractPage", { ...params, expectedSnapshotGen: context.snapshotGen });
+  }
+
+  async fetchPage(params, context) {
+    try {
+      this._assertAgentContext(context);
+    } catch {
+      return { outcome: "lease_revoked" };
+    }
+    return this._query("FetchPage", {
+      ...params, allowedOrigins: context.allowedOrigins,
+      expiresAt: context.expiresAt, userContextId: context.userContextId,
+    });
+  }
+
+  async cancelFetch(context) {
+    try {
+      this._assertAgentContext(context);
+    } catch {
+      return { outcome: "lease_revoked" };
+    }
+    return this._query("CancelFetch");
   }
 
   async pageState(params = {}, context = {}) {

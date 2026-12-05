@@ -12,10 +12,14 @@ export const RPC_METHODS = Object.freeze([
   "tab.open",
   "tab.list",
   "tab.close",
+  "tab.release",
   "tab.navigate",
   "page.snapshot",
+  "page.extract",
+  "page.fetch",
   "page.screenshot",
   "input.click",
+  "input.batch",
   "input.hover",
   "input.drag",
   "input.scroll",
@@ -480,6 +484,84 @@ const ELEMENT_WAIT_STATES = [
   "attached", "detached", "visible", "hidden", "enabled", "disabled", "checked", "editable",
 ];
 
+const BATCH_PARAMETERS = new Map(Object.entries({
+  click: ["ref", "x", "y", "button", "click_count", "modifiers"],
+  hover: ["ref", "x", "y", "steps", "modifiers"],
+  drag: ["from_ref", "from_x", "from_y", "to_ref", "to_x", "to_y", "steps", "button", "modifiers"],
+  scroll: ["ref", "x", "y", "delta_x", "delta_y", "modifiers"],
+  fill: ["ref", "text", "clear"],
+  insert_text: ["ref", "text"],
+  press_key: ["ref", "key", "modifiers"],
+  select_option: ["ref", "value", "values", "label", "index"],
+  wait_for: ["ref", "state", "text", "url_pattern", "value", "timeout_ms"],
+}));
+
+function optionalChoice(params, key, choices, errors) {
+  if (params[key] != null && !choices.includes(params[key])) {
+    errors.push(`${key} must be one of ${choices.join(", ")}`);
+  }
+}
+
+function optionalBoolean(params, key, errors) {
+  if (params[key] != null && typeof params[key] !== "boolean") {
+    errors.push(`${key} must be a boolean`);
+  }
+}
+
+function validateBatchStep(step, target, errors) {
+  if (!isObject(step) || !BATCH_PARAMETERS.has(step.action)) {
+    errors.push("unsupported batch step");
+    return;
+  }
+  const { action, ...fields } = step;
+  const params = fields.params ?? fields;
+  if (!isObject(params) || ("params" in fields && Object.keys(fields).length !== 1) ||
+      Object.keys(params).some(key => !BATCH_PARAMETERS.get(action).includes(key))) {
+    errors.push(`unexpected parameters for ${action}`);
+    return;
+  }
+  const method = action === "wait_for" ? "page.wait_for" : "input." + action;
+  errors.push(...validateRpcParams(method, { ...params, ...target }).errors);
+  for (const key of ["x", "y", "from_x", "from_y", "to_x", "to_y", "delta_x", "delta_y"]) {
+    optionalNumber(params, key, errors);
+  }
+  for (const key of ["steps", "click_count", "index"]) {
+    optionalNumber(params, key, errors, { integer: true, min: key === "index" ? 0 : 1 });
+  }
+  optionalBoolean(params, "clear", errors);
+  optionalChoice(params, "button", ["left", "middle", "right", "back", "forward"], errors);
+  optionalString(params, "label", errors);
+  optionalString(params, "value", errors);
+  if (params.values != null && (!Array.isArray(params.values) || params.values.some(v => typeof v !== "string"))) {
+    errors.push("values must be an array of strings");
+  }
+  if (params.modifiers != null && !Number.isSafeInteger(params.modifiers) &&
+      !(Array.isArray(params.modifiers) && params.modifiers.every(v => typeof v === "string"))) {
+    errors.push("invalid modifiers");
+  }
+}
+
+function validateFetch(params, errors) {
+  const url = parseUrl(params.url);
+  if (!url || !["https:", "http:"].includes(url.protocol) || url.username || url.password) {
+    errors.push("url must be an absolute HTTP(S) URL without userinfo");
+  }
+  optionalChoice(params, "method", ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"], errors);
+  optionalChoice(params, "cache", ["default", "force-cache", "no-cache", "reload"], errors);
+  optionalChoice(params, "response_type", ["text", "json", "headers_only"], errors);
+  optionalString(params, "body", errors);
+  if (params.body != null && ["GET", "HEAD"].includes(params.method ?? "GET")) {
+    errors.push("GET and HEAD cannot have a body");
+  }
+  optionalNumber(params, "max_bytes", errors, { integer: true, min: 1 });
+  if (params.headers != null && (!isObject(params.headers) || Object.entries(params.headers).some(([name, value]) =>
+    !/^[!#$%&'*+.^_`|~a-z0-9-]+$/iu.test(name) ||
+    /^(?:cookie2?$|set-cookie2?$|host$|origin$|referer$|proxy-|sec-)/iu.test(name) ||
+    typeof value !== "string" || /[\r\n\0]/u.test(value)))) {
+    errors.push("invalid fetch headers");
+  }
+}
+
 export function validateRpcParams(method, params = {}) {
   const errors = [];
   if (!isObject(params)) {
@@ -516,6 +598,7 @@ export function validateRpcParams(method, params = {}) {
     case "tab.open":
       requireString(params, "session_id", errors);
       requireString(params, "url", errors);
+      optionalBoolean(params, "block_media", errors);
       if (params.viewport != null) {
         if (!isObject(params.viewport)) {
           errors.push("viewport must be an object");
@@ -525,6 +608,7 @@ export function validateRpcParams(method, params = {}) {
         }
       }
       break;
+    case "tab.release":
     case "tab.close":
       validateSessionAndTab(params, errors, { tab: true });
       break;
@@ -545,7 +629,34 @@ export function validateRpcParams(method, params = {}) {
       }
       validateSessionAndTab(params, errors, { tab: true });
       break;
+    case "page.fetch":
+      validateSessionAndTab(params, errors, { tab: true });
+      validateFetch(params, errors);
+      break;
+    case "page.extract":
+      validateSessionAndTab(params, errors, { tab: true });
+      optionalChoice(params, "mode", ["markdown", "links", "forms", "tables", "text", "all"], errors);
+      optionalNumber(params, "max_chars", errors, { integer: true, min: 1 });
+      break;
+    case "input.batch":
+      validateSessionAndTab(params, errors, { tab: true });
+      for (const key of ["continue_on_error", "snapshot_after", "interactive_only"]) {
+        optionalBoolean(params, key, errors);
+      }
+      if (!Array.isArray(params.steps) || !params.steps.length || params.steps.length > 20) {
+        errors.push("steps must contain 1 to 20 actions");
+      } else {
+        for (const step of params.steps) {
+          validateBatchStep(step, { session_id: params.session_id, tab_id: params.tab_id }, errors);
+        }
+      }
+      break;
     case "page.snapshot":
+      optionalChoice(params, "format", ["json", "compact"], errors);
+      optionalNumber(params, "max_nodes", errors, { min: 1, integer: true });
+      if (params.max_nodes > 3000) {
+        errors.push("max_nodes cannot exceed 3000");
+      }
       validateSessionAndTab(params, errors, { tab: true });
       break;
     case "input.scroll":

@@ -421,3 +421,384 @@ add_task({ skip_if: () => Services.appinfo.OS !== "Linux" }, async function nati
     await IOUtils.remove(uploadRoot, { recursive: true });
   }
 });
+
+add_task(async function adoptLiveTabsAndReturnThemWithoutNavigation() {
+  const policyOrigin = "https://policy.example";
+  const brand = await backend.saveBrand({
+    name: "Shared tabs", agentAllowed: true, allowedOrigins: [policyOrigin],
+  });
+  const win = { gBrowser: { tabs: [], removeTab(tab) { tab.closedByAgent = true; } } };
+  function makeTab(id, origin, attrs = {}) {
+    const tab = {
+      isConnected: true, ownerGlobal: win,
+      linkedBrowser: {
+        isConnected: true, audioMuted: true, contentTitle: "Warm tab " + id,
+        currentURI: Services.io.newURI(origin + "/warm"),
+        browsingContext: {
+          id, agentJobOwnerId: 0,
+          originAttributes: { privateBrowsingId: 0, userContextId: brand.userContextId, ...attrs },
+        },
+        getBoundingClientRect: () => ({ width: 931, height: 674 }),
+        reload() { Assert.ok(false, "Reload on live attachment or release"); },
+        loadURI() { Assert.ok(false, "Navigation on live attachment or release"); },
+      },
+    };
+    win.gBrowser.tabs.push(tab);
+    return tab;
+  }
+  const agent = Object.create(manager);
+  agent._sharedTabsForBrand = id => manager._sharedTabsForBrand(id, [win]);
+  const first = makeTab(1, "https://first.example");
+  const second = makeTab(2, "https://second.example");
+  second.linkedBrowser.getBoundingClientRect = () => ({ width: 0, height: 0 });
+  const privateTab = makeTab(3, "https://private.example", { privateBrowsingId: 1 });
+  const ordinary = makeTab(4, "https://other.example", { userContextId: 0 });
+  await Assert.rejects(agent.toggleTabAgentShare(privateTab), /non-private Brand tab/);
+  await Assert.rejects(agent.toggleTabAgentShare(ordinary), /non-private Brand tab/);
+  const disabled = await backend.saveBrand({ name: "Sharing disabled", agentAllowed: false });
+  const disabledTab = makeTab(5, policyOrigin, { userContextId: disabled.userContextId });
+  await Assert.rejects(agent.toggleTabAgentShare(disabledTab), /does not allow agent sharing/);
+  Assert.equal(agent.getTabAgentState(disabledTab), null);
+  // A retired context can be cached before the Brand's deletion state is visible.
+  await agent.toggleTabAgentShare(first);
+  catalog._retiredContextIds.add(brand.userContextId);
+  try {
+    Assert.deepEqual(await agent.toggleTabAgentShare(first), { shared: false, state: null });
+    await Assert.rejects(agent.toggleTabAgentShare(first), /does not allow agent sharing/);
+  } finally {
+    catalog._retiredContextIds.delete(brand.userContextId);
+  }
+  Assert.deepEqual(await agent.toggleTabAgentShare(first), { shared: true, state: "shared" });
+  const listed = (await agent.listAgentBrands()).brands.find(item => item.uuid === brand.uuid);
+  Assert.equal(listed.shared_tab_count, 1);
+  Assert.deepEqual(listed.shared_tabs, [{ title: "Warm tab 1", url: "https://first.example/warm" }]);
+  const started = await agent.startSession({ brand: brand.uuid });
+  const session = agent.sessionForToken(started.session_token);
+  function checkOrigins(...sharedOrigins) {
+    const expected = [policyOrigin, ...sharedOrigins];
+    Assert.deepEqual(session.policyOrigins, [policyOrigin]);
+    Assert.deepEqual(session.allowedOrigins, expected);
+    const policies = Services.ppmm.sharedData.get("BrandBrowser:AgentPolicies");
+    Assert.deepEqual(policies.get(session.jobOwnerId).origins, expected);
+  }
+  try {
+    Assert.equal(started.tabs.length, 1);
+    Assert.ok(started.tabs[0].shared_by_user);
+    Assert.deepEqual(started.tabs[0].viewport, { width: 931, height: 674 });
+    Assert.deepEqual(started.allowed_origins, [policyOrigin, "https://first.example"]);
+    checkOrigins("https://first.example");
+    Assert.equal(first.linkedBrowser.browsingContext.agentJobOwnerId, session.jobOwnerId);
+    Assert.ok(first.linkedBrowser._brandAgentKeepAlive);
+    Assert.deepEqual(await agent.toggleTabAgentShare(second), { shared: true, state: "active" });
+    checkOrigins("https://first.example", "https://second.example");
+    Assert.deepEqual(agent.listTabs(session.id).tabs[1].viewport, { width: 1280, height: 800 });
+    agent.pauseBrandAgent(brand.uuid);
+    Assert.equal(agent.getTabAgentState(first), "paused");
+    agent.resumeBrandAgent(brand.uuid);
+    Assert.deepEqual(await agent.dispatch("tab.release", {
+      session_id: session.id, tab_id: started.tabs[0].tab_id,
+    }), { ok: true, released: true });
+    Assert.equal(agent.getTabAgentState(first), null);
+    Assert.equal(session.tabs.size, 1);
+    checkOrigins("https://second.example");
+    const unsharing = agent.toggleTabAgentShare(second);
+    checkOrigins();
+    Assert.deepEqual(await unsharing, { shared: false, state: null });
+    Assert.equal(session.tabs.size, 0);
+    await agent.toggleTabAgentShare(first);
+    Assert.deepEqual(await agent.dispatch("tab.close", {
+      session_id: session.id, tab_id: agent.listTabs(session.id).tabs[0].tab_id,
+    }), { ok: true, released: true });
+    Assert.equal(agent.getTabAgentState(first), null);
+    Assert.ok(!first.closedByAgent);
+    checkOrigins();
+    await agent.toggleTabAgentShare(second);
+    const duplicate = makeTab(6, "https://second.example");
+    await agent.toggleTabAgentShare(duplicate);
+    checkOrigins("https://second.example");
+    await agent.toggleTabAgentShare(second);
+    checkOrigins("https://second.example");
+    agent.handleEvent({ type: "TabClose", target: duplicate });
+    checkOrigins();
+    await agent.toggleTabAgentShare(second);
+  } finally {
+    await agent.stopSession(session.id);
+  }
+  Assert.equal(agent.getTabAgentState(second), "shared");
+  for (const tab of [first, second]) {
+    Assert.ok(!tab.closedByAgent);
+    Assert.equal(tab.linkedBrowser.browsingContext.agentJobOwnerId, 0);
+    Assert.equal(tab.linkedBrowser._brandAgentKeepAlive, false);
+    Assert.ok(tab.linkedBrowser.audioMuted);
+  }
+  await agent.toggleTabAgentShare(second);
+});
+
+add_task(async function fetchRequiresAllowedOriginsAndTheSameLeasedBrand() {
+  const brand = await backend.saveBrand({
+    name: "Fetch guard", agentAllowed: true, allowedOrigins: ["https://read.example"],
+  });
+  const agent = Object.create(manager);
+  const started = await agent.startSession({ brand: brand.uuid });
+  const session = agent.sessionForToken(started.session_token);
+  const browser = {
+    isConnected: true,
+    browsingContext: { agentJobOwnerId: session.jobOwnerId, originAttributes: { userContextId: brand.userContextId } },
+  };
+  const record = { id: "fetch", browser, tab: { linkedBrowser: browser } };
+  session.tabs.set(record.id, record);
+  const params = { session_id: session.id, tab_id: record.id };
+  let calls = 0;
+  let finalURL;
+  agent._actorForTab = () => ({
+    fetchPage(request, context) {
+      calls++;
+      Assert.deepEqual(context.allowedOrigins, ["https://read.example"]);
+      return { outcome: "done", url: finalURL || request.url, body: "body" };
+    },
+  });
+  try {
+    const fetch = url => agent.dispatch("page.fetch", { ...params, url });
+    Assert.deepEqual(await fetch("https://denied.example"), { outcome: "origin_not_allowed" });
+    Assert.equal(calls, 0);
+    Assert.equal((await fetch("https://read.example")).body, "body");
+    finalURL = "https://denied.example/redirect";
+    Assert.deepEqual(await fetch("https://read.example"), { outcome: "origin_not_allowed" });
+    browser.browsingContext.originAttributes.userContextId++;
+    await Assert.rejects(fetch("https://read.example"), /Unknown agent tab/);
+    Assert.equal(calls, 2);
+    browser.browsingContext.originAttributes.userContextId = brand.userContextId;
+    const temporaryTab = {
+      isConnected: true,
+      linkedBrowser: {
+        isConnected: true,
+        currentURI: Services.io.newURI("https://temporary.example/page"),
+        browsingContext: {
+          agentJobOwnerId: 0, originAttributes: { userContextId: brand.userContextId, privateBrowsingId: 0 },
+        },
+      },
+    };
+    await agent.toggleTabAgentShare(temporaryTab);
+    agent._actorForTab = () => ({
+      fetchPage() {
+        agent._noteTabClosed(temporaryTab);
+        return { outcome: "done", url: "https://read.example/result", body: "body" };
+      },
+    });
+    Assert.deepEqual(await fetch("https://temporary.example/page"), { outcome: "origin_not_allowed" });
+  } finally {
+    session.tabs.delete(record.id);
+    await agent.stopSession(session.id);
+  }
+});
+
+add_task(async function contentFetchUsesCredentialsAndBoundsTheResponse() {
+  const { BrandAgentChild } = ChromeUtils.importESModule(
+    "resource:///modules/brandbrowser/actors/BrandAgentChild.sys.mjs"
+  );
+  const url = "https://read.example/data";
+  let response = { type: "opaqueredirect", url: "" };
+  const win = {
+    document: { nodePrincipal: { originAttributes: { userContextId: 7, privateBrowsingId: 0 } } },
+    AbortController, async fetch(target, options) {
+      Assert.equal(target, url);
+      Assert.equal(options.credentials, "include");
+      Assert.equal(options.redirect, "manual");
+      Assert.equal(options.cache, "force-cache");
+      return response;
+    },
+  };
+  const fetch = extra => BrandAgentChild.prototype.fetchPage.call({ win }, {
+    url, userContextId: 7, allowedOrigins: ["https://read.example"], expiresAt: Date.now() + 30000, cache: "force-cache", ...extra,
+  });
+  Assert.deepEqual(await fetch({ url: "https://denied.example" }), { outcome: "origin_not_allowed" });
+  const document = win.document;
+  win.document = null;
+  Assert.deepEqual(await fetch({}), { outcome: "lease_revoked" });
+  win.document = document;
+  Assert.deepEqual(await fetch({ userContextId: 8 }), { outcome: "lease_revoked" });
+  Assert.deepEqual(await fetch({}), { outcome: "origin_not_allowed" });
+  response = { url: "https://other.example", status: 200 };
+  Assert.deepEqual(await fetch({}), { outcome: "origin_not_allowed" });
+  const payload = '{"ok":true}';
+  response = {
+    url, status: 200, ok: true, headers: [["content-type", "application/json"], ["Set-Cookie", "secret=value"]],
+    get body() {
+      return new ReadableStream({ start(controller) {
+        controller.enqueue(new TextEncoder().encode(payload));
+        controller.close();
+      } });
+    },
+  };
+  const short = await fetch({ max_bytes: 3 });
+  Assert.equal(short.body, payload.slice(0, 3));
+  Assert.ok(short.truncated);
+  const json = await fetch({ max_bytes: payload.length, response_type: "json" });
+  Assert.deepEqual(json.json, { ok: true });
+  Assert.deepEqual(json.headers, { "content-type": "application/json" });
+  Assert.ok(!json.truncated);
+  Assert.equal((await fetch({ response_type: "headers_only" })).body, null);
+});
+
+add_task(async function batchHonorsFailureAndCapturesOnlyTheRequestedSnapshot() {
+  const calls = [];
+  const agent = Object.create(manager);
+  agent._tab = () => ({});
+  agent.performInput = async (session, action, params) => {
+    calls.push([action, params.tab_id]);
+    return { outcome: action === "click" ? "stale_ref" : "done" };
+  };
+  agent.waitFor = async () => ({ outcome: "done" });
+  agent.capturePageSnapshot = async (session, params) => ({ interactive: params.interactive_only });
+  const request = {
+    tab_id: "one",
+    steps: [{ action: "click", ref: "@f0e1" }, { action: "fill", ref: "@f0e2", text: "" },
+      { action: "wait_for", state: "complete" }],
+  };
+  const session = { status: "active" };
+  const stopped = await agent._inputBatch(session, request);
+  Assert.deepEqual(stopped, { outcome: "stale_ref", completed_steps: 0, total_steps: 3, results: [{ outcome: "stale_ref" }] });
+  const continued = await agent._inputBatch(session, {
+    ...request, continue_on_error: true, snapshot_after: true, interactive_only: true,
+  });
+  Assert.equal(continued.completed_steps, 2);
+  Assert.equal(continued.results.length, 3);
+  Assert.deepEqual(continued.snapshot, { interactive: true });
+  Assert.deepEqual(calls, [["click", "one"], ["click", "one"], ["fill", "one"]]);
+});
+
+add_task(function extractBoundsTextAndOnlyDisclosesCookieNames() {
+  const { BrandAgentChild } = ChromeUtils.importESModule(
+    "resource:///modules/brandbrowser/actors/BrandAgentChild.sys.mjs"
+  );
+  const document = {
+    location: { href: "https://allowed.example" }, title: "Account",
+    cookie: "session=secret=with=padding; pref=another-secret; session=duplicate; =nameless-secret",
+    body: { innerText: "x".repeat(300) },
+  };
+  const actor = { win: { document }, _refs: new Map(), resolveRef: () => ({ element: null }) };
+  const extract = params => BrandAgentChild.prototype.extractPage.call(actor, params);
+  const result = extract({ mode: "text", max_chars: 1 });
+  Assert.deepEqual(result.cookie_names, ["session", "pref"]);
+  Assert.ok(!JSON.stringify(result).includes("secret"));
+  Assert.equal(result.text.length, 256);
+  Assert.deepEqual(extract({ scope_ref: "@f0e1" }), { outcome: "stale_ref" });
+  document.body = null;
+  Assert.deepEqual(extract({}), { outcome: "navigated" });
+});
+
+add_task(function extractReadableContentAndRedactPasswords() {
+  const { BrandAgentChild } = ChromeUtils.importESModule(
+    "resource:///modules/brandbrowser/actors/BrandAgentChild.sys.mjs"
+  );
+  const browser = Services.appShell.createWindowlessBrowser(false);
+  let elementProto;
+  let originalGetBoundingClientRect;
+  try {
+    const doc = browser.document;
+    elementProto = doc.defaultView.Element.prototype;
+    originalGetBoundingClientRect = elementProto.getBoundingClientRect;
+    // Supply geometry for the layoutless browser while preserving computed styles.
+    elementProto.getBoundingClientRect = function() {
+      return { x: 0, y: 0, left: 0, top: 0, right: 120, bottom: 20, width: 120, height: 20 };
+    };
+    doc.body.style.width = "640px";
+    doc.body.innerHTML = `<h1>Account</h1>
+      <a href="https://allowed.example/help">Read <br>more</a>
+      <a href="https://hidden.example/" style="visibility: hidden">Hidden link</a>
+      <input aria-label="Passphrase" type="password" name="passphrase">
+      <table><caption>Orders</caption><tr><th>Item</th><th>Total</th></tr>
+        <tr><td>Book</td><td>12</td></tr></table>`;
+    doc.querySelector("input").value = "private-password-value";
+    const actor = { win: doc.defaultView, _refs: new Map() };
+    const extract = mode => BrandAgentChild.prototype.extractPage.call(actor, { mode });
+    const all = extract("all");
+    Assert.equal(all.outcome, "done");
+    for (const mode of ["markdown", "text", "links", "forms", "tables"]) {
+      Assert.deepEqual(extract(mode)[mode], all[mode], mode);
+    }
+    Assert.ok(all.markdown.includes("# Account"));
+    Assert.ok(all.markdown.includes("[Read more](https://allowed.example/help)"));
+    Assert.ok(!all.markdown.includes("hidden.example"));
+    Assert.ok(all.markdown.includes("Item | Total"));
+    Assert.ok(all.markdown.includes("Book | 12"));
+    Assert.equal(all.links.length, 1);
+    Assert.equal(all.links[0].href, "https://allowed.example/help");
+    Assert.deepEqual(all.forms, [{
+      ref: null, tag: "input", label: "Passphrase", type: "password", name: "passphrase",
+      value: "", checked: false, options: [],
+    }]);
+    Assert.deepEqual(all.tables, [{ caption: "Orders", rows: [["Item", "Total"], ["Book", "12"]] }]);
+    Assert.ok(!JSON.stringify(all).includes("private-password-value"));
+  } finally {
+    if (elementProto) {
+      elementProto.getBoundingClientRect = originalGetBoundingClientRect;
+    }
+    browser.close();
+  }
+});
+
+add_task(async function pageReadsReportLostLeasesAndStaleScopes() {
+  const { BrandAgentParent } = ChromeUtils.importESModule(
+    "resource:///modules/brandbrowser/actors/BrandAgentParent.sys.mjs"
+  );
+  const parent = BrandAgentParent.prototype;
+  const revoked = { _assertAgentContext() { throw new Error("Lease ended"); } };
+  Assert.deepEqual(await parent.extractPage.call(revoked, {}, {}), { outcome: "lease_revoked" });
+  Assert.deepEqual(await parent.fetchPage.call(revoked, {}, {}), { outcome: "lease_revoked" });
+  Assert.deepEqual(await parent.cancelFetch.call(revoked, {}), { outcome: "lease_revoked" });
+  const navigated = {
+    _assertAgentContext() {},
+    _frameForRef: () => ({
+      actor: {}, innerWindowId: 1, browsingContext: { currentWindowGlobal: { innerWindowId: 2 } },
+    }),
+  };
+  Assert.deepEqual(await parent.extractPage.call(navigated, { scope_ref: "@f0e1" }, {}), { outcome: "stale_ref" });
+});
+
+add_task(async function compactSnapshotUsesSameGenerationAndRefBindings() {
+  const { BrandAgentParent } = ChromeUtils.importESModule(
+    "resource:///modules/brandbrowser/actors/BrandAgentParent.sys.mjs"
+  );
+  const actor = {
+    _snapshotGen: 0,
+    _assertAgentContext() {},
+    async _collectTree(gen, frames, interactive, budget) {
+      Assert.equal(budget, 37);
+      return { title: "Form", url: "https://form.example", tree: {
+        role: "document", children: [{ role: "textbox", name: "Display Name", ref: "@f0e1", value: "Ada" }],
+      } };
+    },
+  };
+  const snapshot = params => BrandAgentParent.prototype.captureSnapshot.call(actor, { ...params, max_nodes: 37 });
+  const first = await snapshot({});
+  const compact = await snapshot({ format: "compact", diff_from_gen: first.snapshot_gen, pending_dialogs: [1] });
+  Assert.ok(compact.unchanged);
+  Assert.equal(compact.refs_count, 1);
+  Assert.equal(compact.compact_tree, '[document]\n  @f0e1 [textbox] "Display Name" val="Ada"');
+  Assert.deepEqual(compact.pending_dialogs, [1]);
+  Assert.ok(!("tree" in compact));
+});
+
+add_task(function fastBrowsingPolicyOnlyBlocksMediaInTheMarkedBrowser() {
+  const { agentContentLoadDecision } = ChromeUtils.importESModule(
+    "resource:///modules/brandbrowser/actors/BrandAgentChild.sys.mjs"
+  );
+  const cp = Ci.nsIContentPolicy;
+  const uri = Services.io.newURI("https://allowed.example/resource");
+  const lease = {
+    blockMediaBrowsers: new Set([10]), origins: ["https://allowed.example"], expiresAt: Date.now() + 30000,
+  };
+  const sharedData = new Map([["BrandBrowser:AgentPolicies", new Map([[7, lease]])]]);
+  const load = (type, browserId, owner = 7) => agentContentLoadDecision(uri, {
+    browsingContext: { top: { agentJobOwnerId: owner, browserId } }, externalContentPolicyType: type,
+  }, sharedData);
+  for (const type of [cp.TYPE_IMAGE, cp.TYPE_IMAGESET, cp.TYPE_FONT, cp.TYPE_MEDIA]) {
+    Assert.equal(load(type, 10), cp.REJECT_REQUEST);
+    Assert.equal(load(type, 20), cp.ACCEPT);
+    Assert.equal(load(type, 10, 0), cp.ACCEPT);
+  }
+  for (const type of [cp.TYPE_DOCUMENT, cp.TYPE_SUBDOCUMENT, cp.TYPE_STYLESHEET, cp.TYPE_SCRIPT, cp.TYPE_XMLHTTPREQUEST]) {
+    Assert.equal(load(type, 10), cp.ACCEPT);
+  }
+});

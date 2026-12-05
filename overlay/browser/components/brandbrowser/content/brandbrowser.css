@@ -87,6 +87,77 @@
   display: none !important;
 }
 
+.tabbrowser-tab[usercontextid] > .tab-stack > .tab-background > .tab-context-line {
+  display: none !important;
+}
+
+.tabbrowser-tab[brand-agent-state] {
+  --brandbrowser-agent-color: light-dark(#007b93, #55e6ff);
+  --brandbrowser-agent-tint: 24%;
+  --brandbrowser-agent-glow: 65%;
+}
+
+.tabbrowser-tab[brand-agent-state="paused"] {
+  --brandbrowser-agent-color: light-dark(#486b79, #8caebd);
+  --brandbrowser-agent-tint: 15%;
+  --brandbrowser-agent-glow: 24%;
+}
+
+.tabbrowser-tab[brand-agent-state="handoff"] {
+  --brandbrowser-agent-color: light-dark(#ad5b06, #f5a524);
+}
+
+.tabbrowser-tab[brand-agent-state="shared"] {
+  --brandbrowser-agent-color: light-dark(#438693, #9ddce7);
+  --brandbrowser-agent-tint: 10%;
+  --brandbrowser-agent-glow: 18%;
+}
+
+.tabbrowser-tab[brand-agent-state] > .tab-stack > .tab-background {
+  position: relative;
+}
+
+.tabbrowser-tab[brand-agent-state] > .tab-stack > .tab-background::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border: 1px solid var(--brandbrowser-agent-color);
+  border-radius: inherit;
+  background-color: color-mix(in srgb, var(--brandbrowser-agent-color) var(--brandbrowser-agent-tint), transparent);
+  box-shadow: 0 0 8px color-mix(in srgb, var(--brandbrowser-agent-color) var(--brandbrowser-agent-glow), transparent);
+  pointer-events: none;
+}
+
+.tabbrowser-tab[brand-agent-state="handoff"] > .tab-stack > .tab-background::after {
+  animation: brandbrowser-agent-tab-pulse 1.4s ease-in-out infinite alternate;
+}
+
+@keyframes brandbrowser-agent-tab-pulse {
+  to {
+    opacity: .6;
+  }
+}
+
+.tabbrowser-tab[brand-agent-state] .tab-content::after {
+  content: "✦ AI" / "";
+  flex: none;
+  margin-inline-start: 3px;
+  padding: 1px 3px;
+  border-radius: 8px;
+  background-color: var(--brandbrowser-agent-color);
+  color: light-dark(white, #10232b);
+  font: 700 9px/1.2 sans-serif;
+  white-space: nowrap;
+  pointer-events: none;
+}
+
+.tabbrowser-tab[brand-agent-state][pinned] .tab-content::after {
+  position: absolute;
+  inset-inline-end: 1px;
+  inset-block-end: 1px;
+  font-size: 8px;
+}
+
 #tabbrowser-tabs :is(tab-group, tab-split-view-wrapper):has(.tabbrowser-tab[brand-hidden='true']):not(:has(.tabbrowser-tab:not([brand-hidden='true']))) {
   display: none !important;
 }
@@ -258,7 +329,7 @@
   inset-inline-end: 2px;
   inset-block-end: 1px;
   display: flex;
-  pointer-events: none;
+  pointer-events: auto;
 }
 
 .brandbrowser-badge {
@@ -272,6 +343,7 @@
   background: #505467;
   color: #fff;
   font: 700 9px/1 sans-serif;
+  pointer-events: auto;
 }
 
 .brandbrowser-badge.is-capture,
@@ -322,7 +394,6 @@
   }
 }
 
-.brandbrowser-rail-section-title,
 .brandbrowser-rail-group > summary {
   display: block;
   overflow: hidden;
@@ -426,7 +497,6 @@
   );
   border-color: var(--brandbrowser-tint-border);
   box-shadow: inset 0 -1px var(--brandbrowser-tint-border);
-  backdrop-filter: blur(18px) saturate(1.35);
 }
 
 :root[brandbrowser-active][brandbrowser-tint-chrome] #tabbrowser-tabs .tab-background[selected],
@@ -442,6 +512,27 @@
 :root[brandbrowser-active][brandbrowser-tint-chrome] #urlbar-background {
   border-color: var(--brandbrowser-tint-border) !important;
   box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--brandbrowser-accent) 22%, transparent);
+}
+
+#brandbrowser-agent-share-button {
+  align-self: center;
+  min-inline-size: 24px;
+  min-block-size: 22px;
+  padding: 0 3px;
+  border: 1px solid transparent;
+  border-radius: var(--toolbarbutton-border-radius, 6px);
+  background-color: transparent;
+  color: inherit;
+  font: 700 14px/1 sans-serif;
+}
+
+#brandbrowser-agent-share-button[aria-pressed="true"] {
+  border-color: light-dark(#438693, #9ddce7);
+  color: light-dark(#007186, #9ddce7);
+}
+
+#brandbrowser-agent-share-button:hover {
+  background-color: var(--urlbar-box-hover-bgcolor, var(--toolbarbutton-hover-background));
 }
 
 :root[brandbrowser-active][brandbrowser-tint-chrome] #urlbar[focused] #urlbar-background {
@@ -980,12 +1071,22 @@
   }
 
   .brandbrowser-badge.badge-agent-active,
-  .brandbrowser-badge.badge-agent-handoff {
+  .brandbrowser-badge.badge-agent-handoff,
+  .tabbrowser-tab[brand-agent-state="handoff"] > .tab-stack > .tab-background::after {
     animation: none;
   }
 }
 
 @media (forced-colors: active) {
+  .tabbrowser-tab[brand-agent-state] > .tab-stack > .tab-background::after {
+    animation: none;
+    border-color: Highlight;
+  }
+
+  .tabbrowser-tab[brand-agent-state] .tab-content::after {
+    border: 1px solid Highlight;
+  }
+
   .brandbrowser-badge.badge-agent-active,
   .brandbrowser-badge.badge-agent-paused,
   .brandbrowser-badge.badge-agent-handoff {

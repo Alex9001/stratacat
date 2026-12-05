@@ -44,6 +44,7 @@ test("catalog DDL defines every required catalog table", () => {
     "routes",
     "brands",
     "brand_items",
+    "brand_bookmark_roots",
     "windows",
     "window_brand",
     "tabs",

@@ -10,6 +10,7 @@ var BrandRail = class {
     this.root = root;
     this.collapsed = new Set();
     this.statusNodes = new Map();
+    this.statusSignatures = new Map();
     this.orderedBrands = [];
     controller.label(root, "rail");
     this.list = controller.element("div", "brandbrowser-rail-list");
@@ -28,7 +29,7 @@ var BrandRail = class {
         button.setAttribute("aria-controls", "brandbrowser-drawer");
         button.setAttribute("aria-expanded", "false");
       } else if (id === "switch-action") {
-        button.setAttribute("aria-keyshortcuts", "Control+K");
+        button.setAttribute("aria-keyshortcuts", "Control+Alt+K");
       }
     }
     this.root.replaceChildren(this.list, actions);
@@ -61,17 +62,14 @@ var BrandRail = class {
     }
 
     this.statusNodes.clear();
+    this.statusSignatures.clear();
     this.list.replaceChildren();
     this.orderedBrands = [...pinned, ...ungrouped, ...Array.from(groups.values()).flat()];
 
     const pinnedSection = controller.label(controller.element("section",
       "brandbrowser-rail-section brandbrowser-rail-pinned"), "rail-pinned");
     if (pinned.length) {
-      const heading = controller.label(controller.element("span",
-        "brandbrowser-rail-section-title"), "pinned-short");
-      heading.setAttribute("aria-hidden", "true");
-      heading.textContent = "◆";
-      pinnedSection.append(heading, ...pinned.map(brand => this.brandButton(brand)));
+      pinnedSection.append(...pinned.map(brand => this.brandButton(brand)));
       this.list.append(pinnedSection);
     }
     this.list.append(...ungrouped.map(brand => this.brandButton(brand)));
@@ -194,14 +192,24 @@ var BrandRail = class {
       const brand = controller.brandsByUuid.get(uuid);
       if (brand) {
         const status = controller.backend.getBrandStatus?.(uuid) ?? {};
-        const reason = status.agentReason ?? "";
+        const types = controller.badgeTypes(brand, status);
+        const reason = types.includes("agentHandoff") ? status.agentReason ?? "" : "";
+        const signature = JSON.stringify([brand.name, types, reason]);
+        if (this.statusSignatures.get(uuid) === signature) {
+          continue;
+        }
         controller.label(node.parentElement, "rail-brand-status", {
           brand: brand.name,
-          state: status.agent ?? "idle",
+          audio: types.includes("audio") ? "on" : "off",
+          capture: types.includes("capture") ? "on" : "off",
+          upload: types.includes("upload") ? "on" : "off",
+          vpn: types.find(type => ["connected", "blocked", "disconnected", "pending"].includes(type)) ?? "none",
+          state: types.some(type => type.startsWith("agent")) ? status.agent : "idle",
           reason,
           reasonState: reason ? "some" : "none",
         });
-        node.replaceChildren(...controller.badges(brand, status));
+        node.replaceChildren(...controller.badges(types, reason));
+        this.statusSignatures.set(uuid, signature);
       }
     }
   }

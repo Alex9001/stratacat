@@ -3,6 +3,27 @@ import { clearTimeout, setTimeout } from "resource://gre/modules/Timer.sys.mjs";
 
 let contentPolicyRegistered = false;
 
+const cp = Ci.nsIContentPolicy;
+const mediaTypes = new Set([cp.TYPE_MEDIA, cp.TYPE_FONT, cp.TYPE_IMAGESET, cp.TYPE_IMAGE]);
+
+export function agentContentLoadDecision(uri, info, sharedData = Services.cpmm.sharedData) {
+  const type = info?.externalContentPolicyType;
+  const documentLoad = type === cp.TYPE_DOCUMENT || type === cp.TYPE_SUBDOCUMENT;
+  if (!info || (!documentLoad && !mediaTypes.has(type))) {
+    return cp.ACCEPT;
+  }
+  const top = (info.targetBrowsingContext ?? info.frameBrowsingContext ?? info.browsingContext)?.top;
+  if (!top?.agentJobOwnerId) {
+    return cp.ACCEPT;
+  }
+  const lease = sharedData.get("BrandBrowser:AgentPolicies")?.get(top.agentJobOwnerId);
+  if (documentLoad) {
+    return lease && Date.now() < lease.expiresAt && isOriginAllowed(uri?.spec, lease.origins)
+      ? cp.ACCEPT : cp.REJECT_REQUEST;
+  }
+  return lease?.blockMediaBrowsers?.has(top.browserId ?? top.id) ? cp.REJECT_REQUEST : cp.ACCEPT;
+}
+
 function registerContentPolicy() {
   if (contentPolicyRegistered || Services.appinfo.processType === Ci.nsIXULRuntime.PROCESS_TYPE_DEFAULT) {
     return;
@@ -10,17 +31,7 @@ function registerContentPolicy() {
   const policy = {
     QueryInterface: ChromeUtils.generateQI(["nsIContentPolicy"]),
     shouldLoad(uri, info) {
-      if (!info || ![Ci.nsIContentPolicy.TYPE_DOCUMENT, Ci.nsIContentPolicy.TYPE_SUBDOCUMENT].includes(info.externalContentPolicyType)) {
-        return Ci.nsIContentPolicy.ACCEPT;
-      }
-      const owner = (info.targetBrowsingContext ?? info.frameBrowsingContext ?? info.browsingContext)?.top?.agentJobOwnerId;
-      if (!owner) {
-        return Ci.nsIContentPolicy.ACCEPT;
-      }
-      const lease = Services.cpmm.sharedData.get("BrandBrowser:AgentPolicies")?.get(owner);
-      return lease && Date.now() < lease.expiresAt && isOriginAllowed(uri?.spec, lease.origins)
-        ? Ci.nsIContentPolicy.ACCEPT
-        : Ci.nsIContentPolicy.REJECT_REQUEST;
+      return agentContentLoadDecision(uri, info);
     },
     shouldProcess(uri, info) {
       return this.shouldLoad(uri, info);
@@ -235,6 +246,62 @@ function accessibleName(element) {
   return "";
 }
 
+function readableMarkdown(root, refs, limit) {
+  let output = "";
+  const append = text => { output += text.slice(0, limit - output.length); };
+  const newline = () => {
+    if (output && !output.endsWith("\n")) {
+      append("\n");
+    }
+  };
+  // Traverse iteratively. Inline text stays in its surrounding paragraph.
+  let node = root;
+  while (node && output.length < limit) {
+    let descend = false;
+    if (node.nodeType === 3) {
+      append(node.data.replace(/\s+/gu, " "));
+    } else if (node.nodeType === 1 && !node.matches("script,style,template,noscript,head") &&
+               !hidesSubtree(node, node.ownerDocument.defaultView.getComputedStyle(node))) {
+      const tag = node.localName;
+      if (node.matches("h1,h2,h3,h4,h5,h6,p,li,br,div,section,tr")) {
+        newline();
+      }
+      if (/^h[1-6]$/u.test(tag)) {
+        append("#".repeat(Number(tag[1])) + " ");
+      } else if (tag === "li") {
+        append("- ");
+      } else if ((tag === "td" || tag === "th") && node.cellIndex > 0) {
+        append(" | ");
+      }
+      const ref = refs.get(node);
+      if (node.matches("a[href]")) {
+        if (isElementVisible(node)) {
+          const text = compactText(node.innerText || accessibleName(node), limit);
+          append(`[${text}](${node.href})${ref ? " " + ref : ""}`);
+        }
+      } else if (node.matches("button,input,textarea,select")) {
+        if (isElementVisible(node)) {
+          append(`[${inferredRole(node)} ${accessibleName(node)}]${ref ? " " + ref : ""}`);
+        }
+      } else {
+        descend = true;
+      }
+    }
+    if (descend && node.firstChild) {
+      node = node.firstChild;
+      continue;
+    }
+    while (node !== root && !node.nextSibling) {
+      node = node.parentNode;
+      if (node.matches?.("p,li,div,section,h1,h2,h3,h4,h5,h6,tr")) {
+        newline();
+      }
+    }
+    node = node === root ? null : node.nextSibling;
+  }
+  return output.trim();
+}
+
 function elementBox(element) {
   try {
     const rect = element.getBoundingClientRect();
@@ -443,9 +510,8 @@ export class BrandAgentChild extends JSWindowActorChild {
   }
 
   handleEvent() {
-    if (this.browsingContext?.top?.agentJobOwnerId) {
-      registerContentPolicy();
-    }
+    // A live document may be adopted without another DOMWindowCreated event.
+    registerContentPolicy();
   }
 
   get win() {
@@ -477,6 +543,13 @@ export class BrandAgentChild extends JSWindowActorChild {
     switch (message.name) {
       case "BrandAgent:CaptureSnapshot":
         return this.captureSnapshot(args);
+      case "BrandAgent:ExtractPage":
+        return this.extractPage(args);
+      case "BrandAgent:CancelFetch":
+        this._fetchController?.abort();
+        return { outcome: "done" };
+      case "BrandAgent:FetchPage":
+        return this.fetchPage(args);
       case "BrandAgent:SnapshotMetadata":
         return this.snapshotMetadata();
       case "BrandAgent:ArmPickerObserver":
@@ -544,6 +617,168 @@ export class BrandAgentChild extends JSWindowActorChild {
       return { element: null, outcome: "stale_ref" };
     }
     return { element, entry, outcome: "ready" };
+  }
+
+  extractPage({ scope_ref, expectedSnapshotGen, mode = "markdown", max_chars = 16000 }) {
+    const doc = this.win?.document;
+    const root = scope_ref ? this.resolveRef(scope_ref, { expectedSnapshotGen }).element : doc?.body ?? doc?.documentElement;
+    if (!root) {
+      return { outcome: scope_ref ? "stale_ref" : "navigated" };
+    }
+    const cookieNames = [];
+    try {
+      for (const pair of doc.cookie.split(";")) {
+        const separator = pair.indexOf("=");
+        if (separator > 0) {
+          const name = pair.slice(0, separator).trim();
+          if (name) {
+            cookieNames.push(name);
+          }
+        }
+      }
+    } catch {
+      // Sandboxed documents may have no cookie access.
+    }
+    const result = { outcome: "done", url: doc.location.href, title: doc.title, cookie_names: [...new Set(cookieNames)] };
+    const refs = new WeakMap();
+    for (const [ref, entry] of this._refs.get(expectedSnapshotGen) ?? []) {
+      const element = entry.weak.deref();
+      if (element) {
+        refs.set(element, ref);
+      }
+    }
+    const modes = mode === "all" ? ["markdown", "text", "links", "forms", "tables"] : [mode];
+    const limit = Math.floor(clamp(max_chars, 256, 100000) / modes.length);
+    for (const kind of modes) {
+      let remaining = limit;
+      // Charge empty fields as well so empty controls and cells cannot defeat the limit.
+      const take = value => {
+        const text = String(value ?? "").slice(0, remaining);
+        remaining = Math.max(0, remaining - Math.max(1, text.length));
+        return text;
+      };
+      if (kind === "text") {
+        result.text = take(root.innerText ?? root.textContent);
+        continue;
+      }
+      if (kind === "markdown") {
+        result.markdown = readableMarkdown(root, refs, limit);
+        continue;
+      }
+      const selector = { links: "a[href]", forms: "input,textarea,select,button", tables: "table" }[kind];
+      const entries = result[kind] = [];
+      const matches = doc.createTreeWalker(root, this.win.NodeFilter.SHOW_ELEMENT);
+      for (let el = root; el; el = matches.nextNode()) {
+        if (!remaining) {
+          break;
+        }
+        if (!el.matches(selector) || !isElementVisible(el)) {
+          continue;
+        }
+        if (kind === "links") {
+          entries.push({ text: take(el.innerText || accessibleName(el)), href: take(el.href) });
+        } else if (kind === "forms") {
+          const options = [];
+          const field = {
+            ref: refs.get(el) ?? null, tag: el.localName, label: take(accessibleName(el)),
+            type: take(el.type), name: take(el.name), value: take(el.type === "password" ? "" : el.value),
+            checked: !!el.checked, options,
+          };
+          for (const option of el.options ?? []) {
+            if (!remaining) {
+              break;
+            }
+            options.push({ label: take(option.label), value: take(option.value), selected: option.selected });
+          }
+          entries.push(field);
+        } else {
+          const rows = [];
+          entries.push({ caption: take(el.caption?.innerText), rows });
+          for (const row of el.rows ?? []) {
+            if (!remaining) {
+              break;
+            }
+            remaining--;
+            const cells = [];
+            for (const cell of row.cells) {
+              if (!remaining) {
+                break;
+              }
+              cells.push(take(cell.innerText));
+            }
+            rows.push(cells);
+          }
+        }
+      }
+    }
+    return result;
+  }
+
+  async fetchPage({ url, method = "GET", headers = {}, body, cache = "default",
+    response_type = "text", max_bytes = 262144, allowedOrigins, expiresAt, userContextId }) {
+    if (!isOriginAllowed(url, allowedOrigins) || !/^https?:\/\//iu.test(url)) {
+      return { outcome: "origin_not_allowed" };
+    }
+    const win = this.win;
+    const attrs = win?.document?.nodePrincipal?.originAttributes;
+    if (!attrs || attrs.userContextId !== userContextId || attrs.privateBrowsingId || Date.now() >= expiresAt) {
+      return { outcome: "lease_revoked" };
+    }
+    const controller = this._fetchController = new win.AbortController();
+    const timer = setTimeout(() => controller.abort(), Math.max(1, expiresAt - Date.now()));
+    try {
+      // Construct the request in this content global. Gecko supplies its principal,
+      // origin attributes, cache partition, and cookie jar.
+      const response = await win.fetch(url, {
+        method, headers: Object.entries(headers), body, cache, credentials: "include",
+        mode: "cors", redirect: "manual", signal: controller.signal,
+      });
+      if (response.type === "opaqueredirect" || response.redirected ||
+          [301, 302, 303, 307, 308].includes(response.status) ||
+          !isOriginAllowed(response.url, allowedOrigins) || !/^https?:\/\//iu.test(response.url)) {
+        return { outcome: "origin_not_allowed" };
+      }
+      const result = {
+        outcome: "done", status: response.status, status_text: response.statusText, ok: response.ok,
+        url: response.url, headers: Object.fromEntries([...response.headers].filter(([name]) =>
+          !/^set-cookie2?$/iu.test(name))), body: null, json: null, truncated: false,
+      };
+      if (response_type === "headers_only" || !response.body) {
+        return result;
+      }
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder();
+      const chunks = [];
+      let remaining = clamp(max_bytes, 1, 2097152);
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) {
+          break;
+        }
+        chunks.push(decoder.decode(value.subarray(0, remaining), { stream: true }));
+        remaining -= value.byteLength;
+        if (remaining < 0) {
+          result.truncated = true;
+          break;
+        }
+      }
+      chunks.push(decoder.decode());
+      result.body = chunks.join("");
+      if (response_type === "json" && !result.truncated) {
+        try {
+          result.json = JSON.parse(result.body);
+        } catch {
+          result.outcome = "invalid_json";
+        }
+      }
+      return result;
+    } catch (error) {
+      return { outcome: controller.signal.aborted ? "timeout" : "fetch_failed", detail: error.message };
+    } finally {
+      clearTimeout(timer);
+      controller.abort();
+      this._fetchController = null;
+    }
   }
 
   snapshotMetadata() {
@@ -1049,6 +1284,7 @@ export class BrandAgentChild extends JSWindowActorChild {
   }
 
   didDestroy() {
+    this._fetchController?.abort();
     this.clearPickerObserver();
   }
 

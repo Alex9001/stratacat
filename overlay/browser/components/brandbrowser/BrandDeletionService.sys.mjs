@@ -1,6 +1,7 @@
 import { Downloads } from "resource://gre/modules/Downloads.sys.mjs";
 import { setTimeout } from "resource://gre/modules/Timer.sys.mjs";
 import { BrandCatalog } from "resource:///modules/brandbrowser/BrandCatalog.sys.mjs";
+import { BrandBookmarks } from "resource:///modules/brandbrowser/BrandBookmarks.sys.mjs";
 import { BrandActivityStore } from "resource:///modules/brandbrowser/BrandActivityStore.sys.mjs";
 import { BrandTunnelManager } from "resource:///modules/brandbrowser/BrandTunnelManager.sys.mjs";
 import { BrandRouter } from "resource:///modules/brandbrowser/BrandRouter.sys.mjs";
@@ -179,6 +180,7 @@ export const BrandDeletionService = {
         await this._retireContextualIdentity(userContextId);
       }
 
+      await BrandBookmarks.deleteBrandFolder(uuid);
       await BrandCatalog.finalizeBrandRemoval(uuid);
       return { uuid, userContextId, failedFlags: 0, deleted: true };
     } catch (ex) {
