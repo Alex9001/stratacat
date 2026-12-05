@@ -879,27 +879,51 @@ function contextId(tab) {
 test("native search keeps Ctrl+K and Ctrl+E while Ctrl+Alt+K opens Brand search", async t => {
   const { controller, window } = await setupController();
   t.after(() => controller.destroy());
-  let switched = 0;
-  controller.dialogs.openQuickSwitcher = () => switched++;
-  const keydown = (key, altKey = false) => {
+  let searches = 0;
+  const { document } = window;
+  const searchCommand = document.createXULElement("command");
+  searchCommand.id = "Tools:Search";
+  searchCommand.doCommand = () => searches++;
+  document.body.append(searchCommand);
+
+  const keydown = (key, properties = {}) => {
     const event = new TestEvent("keydown", {
-      key, ctrlKey: true, altKey, getModifierState: () => false,
+      key, ctrlKey: true, getModifierState: () => false, ...properties,
     });
     window.dispatchEvent(event);
     return event;
   };
-  for (const key of ["k", "e"]) {
-    const event = keydown(key);
-    assert.equal(event.defaultPrevented, false);
-    assert.equal(event.__stopImmediatePropagation, undefined);
-  }
+
+  const nativeShortcut = keydown("k");
+  assert.equal(nativeShortcut.defaultPrevented, false);
+  assert.equal(nativeShortcut.__stopImmediatePropagation, undefined);
   await flushMicrotasks();
-  assert.equal(switched, 0);
-  const shortcut = keydown("k", true);
+  assert.equal(searches, 0);
+  assert.equal(controller.dialogs.isOpen, false);
+
+  const searchShortcut = keydown("e");
+  assert.equal(searchShortcut.defaultPrevented, true);
+  assert.equal(searchShortcut.__stopImmediatePropagation, true);
+  await flushMicrotasks();
+  assert.equal(searches, 1);
+  assert.equal(controller.dialogs.isOpen, false);
+
+  const consumedShortcut = keydown("e", { defaultPrevented: true });
+  assert.equal(consumedShortcut.__stopImmediatePropagation, undefined);
+  await flushMicrotasks();
+  assert.equal(searches, 1);
+
+  searchCommand.remove();
+  const shortcutWithoutCommand = keydown("e");
+  assert.equal(shortcutWithoutCommand.defaultPrevented, false);
+  assert.equal(shortcutWithoutCommand.__stopImmediatePropagation, undefined);
+
+  const shortcut = keydown("k", { altKey: true });
   assert.equal(shortcut.defaultPrevented, true);
   assert.equal(shortcut.__stopImmediatePropagation, true);
   await flushMicrotasks();
-  assert.equal(switched, 1);
+  assert.equal(controller.dialogs.isOpen, true);
+  assert.ok(findL10n(controller.dialogs.dialog, "switch-title"));
   const button = findL10n(controller.rail.root, "switch-action");
   assert.equal(button.getAttribute("aria-keyshortcuts"), "Control+Alt+K");
 });

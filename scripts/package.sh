@@ -4,10 +4,30 @@ set -euo pipefail
 # shellcheck source=common.sh
 source "$(dirname -- "${BASH_SOURCE[0]}")/common.sh"
 
+ensure_fresh_binary_buildid() {
+    local bin_dir="$obj_dir/dist/bin" build_id=
+    local purge_file="$bin_dir/browser/.purgecaches"
+    if [[ -f "$obj_dir/buildid.h" ]]; then
+        build_id=$(sed -nE 's/^#define[[:blank:]]+MOZ_BUILDID[[:blank:]]+"?([0-9]+)"?[[:space:]]*$/\1/p' "$obj_dir/buildid.h")
+    fi
+    if [[ -z "$build_id" && -f "$bin_dir/application.ini" ]]; then
+        build_id=$(sed -nE 's/^BuildID=([0-9]+)[[:space:]]*$/\1/p' "$bin_dir/application.ini")
+    fi
+
+    # A faster build can update browser resources without relinking either binary.
+    if [[ -e "$purge_file" || -z "$build_id" ]] ||
+        ! grep -aFq -- "$build_id" "$bin_dir/brand-browser" 2>/dev/null ||
+        ! grep -aFq -- "$build_id" "$bin_dir/libxul.so" 2>/dev/null; then
+        MOZ_BUILD_DATE="${MOZ_BUILD_DATE:-$(date +%Y%m%d%H%M%S)}" run_mach build
+        rm -f -- "$purge_file"
+    fi
+}
+
 (( $# == 0 )) || die "Usage: scripts/package.sh"
 enter_source
 require_build
 ensure_ublock_xpi
+ensure_fresh_binary_buildid
 run_mach package
 
 mach_dist="$obj_dir/dist"
@@ -67,6 +87,7 @@ install -Dm644 -- "$svg_icon" "$app_dir/icons/hicolor/scalable/apps/brand-browse
 install -m644 -- "$repo_dir/LICENSE" "$repo_dir/THIRD_PARTY_NOTICES.md" "$app_dir/"
 
 artifact="brand-browser-1.0-linux-$(uname -m).tar.xz"
+rm -f -- "$app_dir/browser/.purgecaches"
 tar -cJf "$stage/$artifact" -C "$stage/unpacked" -- "${app_dir##*/}"
 (cd -- "$stage" && sha256sum -- "$artifact") > "$stage/SHA256SUMS"
 # Serialize publication of the tarball and its checksum.

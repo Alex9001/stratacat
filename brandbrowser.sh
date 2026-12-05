@@ -134,6 +134,9 @@ if [[ -f "$tarball" ]]; then
         tmp_dir=$(mktemp -d "$repo_dir/dist/.app.XXXXXXXX")
         trap 'rm -rf -- "$tmp_dir"' EXIT
         tar -xf "$tarball" -C "$tmp_dir"
+        if [[ -d "$tmp_dir/brand-browser/browser" ]]; then
+            touch -- "$tmp_dir/brand-browser/browser/.purgecaches"
+        fi
         printf '%s\n' "$want_sha" > "$tmp_dir/.sha256"
         rm -rf -- "$app_root"
         mv -T -- "$tmp_dir" "$app_root"

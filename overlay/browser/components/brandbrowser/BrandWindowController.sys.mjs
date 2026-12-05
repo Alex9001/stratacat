@@ -702,6 +702,12 @@ export class BrandWindowController {
     let action;
     if (accel && event.altKey && !event.shiftKey && key === "k") {
       action = () => this.dialogs.openQuickSwitcher();
+    } else if (accel && !event.altKey && !event.shiftKey && key === "e") {
+      // Firefox binds its alternate search shortcut to Ctrl+J on Linux.
+      const searchCommand = this.document.getElementById("Tools:Search");
+      if (typeof searchCommand?.doCommand === "function") {
+        action = () => searchCommand.doCommand();
+      }
     } else if (accel && !event.altKey && key === "t" && this.activeBrand) {
       action = event.shiftKey ? () => this.reopenTab() : () => this.newTab();
     } else if (event.altKey && !event.ctrlKey && !event.metaKey &&

@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, copyFileSync, readdirSync, rmSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, copyFileSync, readdirSync, rmSync, existsSync, symlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -40,6 +40,50 @@ function bash(dir, env, script) {
   return spawnSync('bash', ['-c', script], { cwd: dir, env, encoding: 'utf8' });
 }
 
+function buildFixture(t) {
+  const dir = mkdtempSync(join(tmpdir(), 'brandbrowser-build-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const objDir = join(dir, 'build', 'obj');
+  const binDir = join(objDir, 'dist', 'bin');
+  const marker = join(binDir, 'browser', '.purgecaches');
+  mkdirSync(join(binDir, 'browser'), { recursive: true });
+  mkdirSync(join(dir, 'scripts'));
+  for (const file of ['build.sh', 'package.sh']) {
+    copyFileSync(join(root, 'scripts', file), join(dir, 'scripts', file));
+  }
+  // Stub Mach and unrelated asset installs so the cache behavior runs without a Gecko checkout.
+  writeFileSync(join(dir, 'scripts', 'common.sh'), `
+repo_dir=$PWD
+build_dir="$repo_dir/build"
+obj_dir="$build_dir/obj"
+UBLOCK_ORIGIN_XPI=fixture.xpi
+ublock_xpi="$build_dir/$UBLOCK_ORIGIN_XPI"
+die() { printf '%s\\n' "$*" >&2; exit 1; }
+enter_source() { :; }
+require_build() { :; }
+ensure_ublock_xpi() { :; }
+install() { :; }
+run_mach() {
+    if [[ $1 == package && -e "$obj_dir/dist/bin/browser/.purgecaches" ]]; then
+        die "Cache marker survived until Mach packaging"
+    fi
+    if [[ $* == build ]]; then
+        bash -c 'printf "build %s\\n" "$MOZ_BUILD_DATE"'
+    else
+        printf '%s\\n' "$*"
+    fi
+}
+`);
+  const env = { ...process.env, BRANDBROWSER_PREBUILT_AGENT: '1', BRANDBROWSER_PREBUILT_VPN_BRIDGE: '1' };
+  delete env.MOZ_BUILD_DATE;
+  const run = (args, overrides = {}) => execFileSync('bash', args, {
+    cwd: dir,
+    env: { ...env, ...overrides },
+    encoding: 'utf8',
+  }).trim().split('\n');
+  return { dir, objDir, binDir, marker, run };
+}
+
 test('lock pins the official uBlock release', () => {
   const lock = readFileSync(join(root, 'upstream.lock'), 'utf8');
   for (const [name, value] of Object.entries(expected)) {
@@ -50,8 +94,82 @@ test('lock pins the official uBlock release', () => {
 });
 
 test('packaging scripts have valid bash syntax', () => {
-  for (const file of ['common.sh', 'fetch-upstream.sh', 'package.sh']) {
+  for (const file of ['common.sh', 'fetch-upstream.sh', 'build.sh', 'package.sh']) {
     execFileSync('bash', ['-n', join(root, 'scripts', file)]);
+  }
+});
+
+test('faster builds mark the Gecko cache for purging and full builds clear the marker', t => {
+  const { marker, run } = buildFixture(t);
+  assert.deepEqual(run(['scripts/build.sh', '--faster']), ['build faster']);
+  assert.ok(existsSync(marker));
+  const [build] = run(['scripts/build.sh']);
+  assert.match(build, /^build [0-9]{14}$/);
+  assert.equal(existsSync(marker), false);
+  const buildDate = '20261205010101';
+  assert.deepEqual(run(['scripts/build.sh'], { MOZ_BUILD_DATE: buildDate }), [`build ${buildDate}`]);
+});
+
+test('packaging checks embedded BuildIDs and excludes the Gecko cache marker from the release', async t => {
+  const buildId = '20261205010101';
+  const olderId = '20261204010101';
+  for (const [name, options] of Object.entries({
+    'matching BuildIDs': {},
+    'application.ini fallback': { omitHeader: true },
+    'cache marker': { markCache: true, rebuild: true },
+    'stale executable': { staleBinary: 'brand-browser', rebuild: true },
+    'stale libxul with a caller-supplied build date': {
+      staleBinary: 'libxul.so', rebuild: true, buildDate: '20261201010101',
+    },
+    'missing BuildID': { omitHeader: true, omitIniId: true, rebuild: true },
+    'missing BuildID files': { omitHeader: true, omitIni: true, rebuild: true },
+  })) {
+    await t.test(name, t => {
+      const { dir, objDir, binDir, marker, run } = buildFixture(t);
+      const applicationIni = options.omitIniId ? '[App]\n' : `[App]\nBuildID=${buildId}\n`;
+      if (!options.omitIni) {
+        writeFileSync(join(binDir, 'application.ini'), applicationIni);
+      }
+      if (!options.omitHeader) {
+        writeFileSync(join(objDir, 'buildid.h'), `#define MOZ_BUILDID ${buildId}\n`);
+      }
+      for (const binary of ['brand-browser', 'libxul.so']) {
+        writeFileSync(join(binDir, binary), `\0${binary === options.staleBinary ? olderId : buildId}\0`);
+      }
+      if (options.markCache) {
+        writeFileSync(marker, '');
+      }
+
+      symlinkSync(join(root, 'overlay'), join(dir, 'overlay'), 'dir');
+      mkdirSync(join(dir, 'build', 'bin'));
+      for (const binary of ['brandbrowser-agent', 'brandbrowser-vpn-bridge']) {
+        writeFileSync(join(dir, 'build', 'bin', binary), '');
+      }
+      const payload = join(dir, 'payload');
+      const app = join(payload, 'brand-browser');
+      mkdirSync(join(app, 'browser'), { recursive: true });
+      writeFileSync(join(app, 'application.ini'), applicationIni);
+      writeFileSync(join(app, 'browser', '.purgecaches'), '');
+      const inputTarball = join(objDir, 'dist', 'brand-browser-fixture.tar.xz');
+      execFileSync('tar', ['-cJf', inputTarball, '-C', payload, 'brand-browser']);
+
+      const overrides = options.buildDate ? { MOZ_BUILD_DATE: options.buildDate } : {};
+      const output = run(['scripts/package.sh'], overrides);
+      const artifact = output.pop();
+      if (options.rebuild) {
+        const build = output.shift();
+        if (options.buildDate) {
+          assert.equal(build, `build ${options.buildDate}`);
+        } else {
+          assert.match(build, /^build [0-9]{14}$/);
+        }
+      }
+      assert.deepEqual(output, ['package']);
+      assert.equal(existsSync(marker), false);
+      const files = execFileSync('tar', ['-tJf', artifact], { encoding: 'utf8' }).trim().split('\n');
+      assert.ok(files.includes('brand-browser/application.ini'));
+      assert.ok(!files.includes('brand-browser/browser/.purgecaches'));
+    });
   }
 });
 

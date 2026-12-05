@@ -352,14 +352,39 @@ add_task(async function test_shared_tab_optimal_browsing_and_chrome_defaults() {
   is(Services.prefs.getIntPref("browser.uidensity"), 1, "The default UI density is compact");
 
   await SimpleTest.promiseFocus(window);
+  const resetSearch = () => {
+    gBrowser.selectedBrowser.focus();
+    gURLBar.view.close();
+    gURLBar.searchMode = null;
+  };
+  const nativeSearchActive = () =>
+    document.getElementById("searchbar")?.contains(document.activeElement) ||
+    (gURLBar.focused && !!gURLBar.searchMode);
   for (const key of ["k", "e"]) {
+    resetSearch();
+    const shortcut = `Ctrl+${key.toUpperCase()}`;
     EventUtils.synthesizeKey(key, { ctrlKey: true });
-    await TestUtils.waitForTick();
+    await BrowserTestUtils.waitForCondition(
+      () => nativeSearchActive() || controller.dialogs.isOpen,
+      `${shortcut} triggers a search or opens the Brand quick switcher`,
+    );
     ok(
       !controller.dialogs.isOpen,
-      `Ctrl+${key.toUpperCase()} leaves the Brand quick switcher closed`,
+      `${shortcut} leaves the Brand quick switcher closed`,
     );
+    ok(nativeSearchActive(), `${shortcut} activates native Firefox search`);
   }
+  resetSearch();
+  EventUtils.synthesizeKey("k", { ctrlKey: true, altKey: true });
+  await BrowserTestUtils.waitForCondition(
+    () => controller.dialogs.isOpen,
+    "Ctrl+Alt+K opens the Brand quick switcher",
+  );
+  EventUtils.synthesizeKey("KEY_Escape");
+  await BrowserTestUtils.waitForCondition(
+    () => !controller.dialogs.isOpen,
+    "Escape closes the Brand quick switcher",
+  );
 
   const brand = await testBrand("Shared Agent Tab");
   await catalog.setBrandAgentPolicy(brand.uuid, {
