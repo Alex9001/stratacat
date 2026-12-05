@@ -1,0 +1,697 @@
+import {
+  parseFrameRef,
+} from "resource:///modules/brandbrowser/core/BrandAgentProtocol.mjs";
+
+import { BrandAgentFileBroker } from "resource:///modules/brandbrowser/BrandAgentFileBroker.sys.mjs";
+import { BrandAgentManager } from "resource:///modules/brandbrowser/BrandAgentManager.sys.mjs";
+
+let nextElementIndex = 1;
+const DEFAULT_MAX_NODES = 2400;
+
+function numberOrZero(value) {
+  const numeric = Number(value ?? 0);
+  return Number.isFinite(numeric) ? numeric : 0;
+}
+
+function cloneBox(box = {}) {
+  return {
+    x: numberOrZero(box.x ?? box.left),
+    y: numberOrZero(box.y ?? box.top),
+    width: numberOrZero(box.width),
+    height: numberOrZero(box.height),
+    left: numberOrZero(box.left ?? box.x),
+    top: numberOrZero(box.top ?? box.y),
+    right: numberOrZero(box.right ?? numberOrZero(box.x ?? box.left) + numberOrZero(box.width)),
+    bottom: numberOrZero(box.bottom ?? numberOrZero(box.y ?? box.top) + numberOrZero(box.height)),
+  };
+}
+
+function translatedBox(box, dx, dy) {
+  const source = cloneBox(box);
+  return {
+    x: source.x + dx,
+    y: source.y + dy,
+    width: source.width,
+    height: source.height,
+    left: source.left + dx,
+    top: source.top + dy,
+    right: source.right + dx,
+    bottom: source.bottom + dy,
+  };
+}
+
+function intersectBox(a, b) {
+  if (!a) {
+    return b ? cloneBox(b) : null;
+  }
+  if (!b) {
+    return cloneBox(a);
+  }
+  const left = Math.max(a.left, b.left);
+  const top = Math.max(a.top, b.top);
+  const right = Math.min(a.right, b.right);
+  const bottom = Math.min(a.bottom, b.bottom);
+  return {
+    x: left,
+    y: top,
+    width: Math.max(0, right - left),
+    height: Math.max(0, bottom - top),
+    left,
+    top,
+    right: Math.max(left, right),
+    bottom: Math.max(top, bottom),
+  };
+}
+
+function boxesIntersect(a, b) {
+  if (!a || !b) {
+    return true;
+  }
+  return a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top;
+}
+
+function transformNode(node, dx, dy, clip = null) {
+  if (!node || typeof node != "object") {
+    return node;
+  }
+  const copy = { ...node };
+  if (node.box) {
+    copy.box = translatedBox(node.box, dx, dy);
+    if (node.interactive && !boxesIntersect(copy.box, clip)) {
+      copy.clipped = true;
+    }
+  }
+  copy.children = Array.isArray(node.children)
+    ? node.children.map((child) => transformNode(child, dx, dy, clip)).filter(Boolean)
+    : [];
+  return copy;
+}
+
+function visitNodes(node, callback) {
+  if (!node || typeof node != "object") {
+    return false;
+  }
+  if (callback(node)) {
+    return true;
+  }
+  for (const child of Array.isArray(node.children) ? node.children : []) {
+    if (visitNodes(child, callback)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function stableSerialize(value) {
+  if (Array.isArray(value)) {
+    return "[" + value.map(stableSerialize).join(",") + "]";
+  }
+  if (value && typeof value == "object") {
+    return "{" + Object.keys(value).sort().map((key) =>
+      JSON.stringify(key) + ":" + stableSerialize(value[key]),
+    ).join(",") + "}";
+  }
+  return JSON.stringify(value);
+}
+
+function countRefs(node) {
+  let count = 0;
+  visitNodes(node, (candidate) => {
+    if (candidate.ref) {
+      count++;
+    }
+    return false;
+  });
+  return count;
+}
+
+function errorOutcome(outcome, detail = "") {
+  const error = new Error(detail || outcome);
+  error.outcome = outcome;
+  return error;
+}
+
+export class BrandAgentParent extends JSWindowActorParent {
+  constructor() {
+    super();
+    this._frames = new Map();
+    this._snapshotGen = 0;
+    this._lastSnapshotHash = "";
+    this._lastSnapshotGen = 0;
+  }
+
+  get topBrowsingContext() {
+    try {
+      return this.browsingContext?.top ?? this.browsingContext ?? null;
+    } catch (ex) {
+      return null;
+    }
+  }
+
+  get agentJobOwnerId() {
+    try {
+      return numberOrZero(this.topBrowsingContext?.agentJobOwnerId);
+    } catch (ex) {
+      return 0;
+    }
+  }
+
+  _assertAgentContext(context = {}) {
+    const owner = this.agentJobOwnerId;
+    if (!owner || (context.jobOwnerId && owner !== numberOrZero(context.jobOwnerId))) {
+      throw errorOutcome("lease_revoked", "The browsing context is not leased to this agent job");
+    }
+    return owner;
+  }
+
+  receiveMessage({ name, data }) {
+    if (name === "BrandAgent:PickerOpening" && BrandAgentManager.isWindowAuthorized(this.manager)) {
+      BrandAgentFileBroker.notePickerOpening({
+        jobOwnerId: this.agentJobOwnerId,
+        leaseEpoch: data.leaseEpoch,
+        actionId: data.actionId,
+        browsingContextId: this.browsingContext.id,
+        innerWindowId: this.manager.innerWindowId,
+        principalOrigin: this.manager.documentPrincipal.origin,
+      });
+    }
+  }
+
+  async _query(command, args = {}) {
+    try {
+      if (command !== "ReleaseInput" && command !== "ClearPickerObserver" && !BrandAgentManager.isWindowAuthorized(this.manager)) {
+        return { outcome: "lease_revoked", detail: "Document is outside this lease" };
+      }
+      return await this.sendQuery(`BrandAgent:${command}`, { ...args, jobOwnerId: this.agentJobOwnerId });
+    } catch (ex) {
+      return { outcome: args.ref ? "stale_ref" : "navigated", detail: ex?.message ?? String(ex) };
+    }
+  }
+
+  async captureSnapshot({
+    jobOwnerId = 0,
+    leaseEpoch = 0,
+    scope_ref = null,
+    interactive_only = false,
+    diff_from_gen = 0,
+    maxNodes = DEFAULT_MAX_NODES,
+    pending_dialogs = [],
+  } = {}) {
+    this._assertAgentContext({ jobOwnerId, leaseEpoch });
+    const scopeFrame = scope_ref && this._frameForRef(scope_ref);
+    if (scope_ref && !scopeFrame?.actor) {
+      return { outcome: "stale_ref" };
+    }
+    const snapshotGen = ++this._snapshotGen;
+    const frames = new Map();
+    let collected;
+    try {
+      collected = await this._collectTree(snapshotGen, frames, interactive_only, maxNodes, scopeFrame, scope_ref);
+      if (scopeFrame && scopeFrame.actor !== this) {
+        const metadata = await this._query("SnapshotMetadata");
+        if (metadata.outcome) {
+          return metadata;
+        }
+        Object.assign(collected, metadata);
+      }
+    } catch (error) {
+      if (scope_ref && error.outcome) {
+        return { outcome: error.outcome };
+      }
+      throw error;
+    }
+    const tree = collected.tree;
+    for (const { actor } of frames.values()) {
+      actor._frames = frames;
+    }
+    const hash = stableSerialize(tree);
+    const unchanged = !!diff_from_gen && Number(diff_from_gen) == this._lastSnapshotGen && hash == this._lastSnapshotHash;
+    this._lastSnapshotHash = hash;
+    this._lastSnapshotGen = snapshotGen;
+
+    return {
+      snapshot_gen: snapshotGen,
+      snapshotGen,
+      url: collected?.url ?? "",
+      title: collected?.title ?? "",
+      tree,
+      refs_count: countRefs(tree),
+      pending_dialogs: Array.isArray(pending_dialogs) ? pending_dialogs : [],
+      truncated: !!collected?.truncated,
+      diff_from_gen: diff_from_gen || undefined,
+      unchanged,
+      viewport: collected?.viewport ?? null,
+    };
+  }
+
+  async collectAnnotations(context) {
+    this._assertAgentContext(context);
+    const { tree } = await this._collectTree(0, new Map(), true, DEFAULT_MAX_NODES);
+    const annotations = [];
+    visitNodes(tree, node => {
+      if (node.ref && node.interactive && node.box && !node.clipped) {
+        annotations.push(node);
+      }
+      return false;
+    });
+    return annotations;
+  }
+
+  _collectTree(snapshotGen, frames, interactiveOnly, maxNodes, scopeFrame = null, scopeRef = null) {
+    const budget = Number.isSafeInteger(maxNodes)
+      ? Math.max(0, Math.min(maxNodes, DEFAULT_MAX_NODES))
+      : DEFAULT_MAX_NODES;
+    // Ancestor bindings still identify the embedding frames for hit testing.
+    let ancestor = scopeFrame;
+    while (ancestor?.parentFrameIndex != null) {
+      const parent = this._frames.get(ancestor.parentFrameIndex);
+      if (!parent || ancestor.browsingContext.parent !== parent.browsingContext) {
+        throw errorOutcome("stale_ref");
+      }
+      if (!BrandAgentManager.isWindowAuthorized(parent.actor.manager)) {
+        throw errorOutcome("lease_revoked", "Embedding document is outside this lease");
+      }
+      frames.set(parent.frameIndex, parent);
+      ancestor = parent;
+    }
+    const frameIndex = scopeFrame?.frameIndex ?? 0;
+    return (scopeFrame?.actor ?? this)._collectSnapshotFrame({
+      frameIndex,
+      scopeFrame,
+      scopeRef,
+      snapshotGen,
+      parentInfo: null,
+      frameMeta: null,
+      clip: null,
+      interactiveOnly,
+      counter: { nextFrameIndex: frameIndex + 1, remaining: budget, previousGen: this._lastSnapshotGen },
+      frames,
+    });
+  }
+
+  async _collectSnapshotFrame({
+    frameIndex,
+    scopeFrame,
+    scopeRef,
+    snapshotGen,
+    parentInfo,
+    frameMeta,
+    clip,
+    interactiveOnly,
+    counter,
+    frames,
+  }) {
+    const browsingContext = this.browsingContext;
+    const localOffset = parentInfo && frameMeta
+      ? {
+          x: parentInfo.rootOffset.x + numberOrZero(frameMeta.box?.x ?? frameMeta.box?.left),
+          y: parentInfo.rootOffset.y + numberOrZero(frameMeta.box?.y ?? frameMeta.box?.top),
+        }
+      : { x: 0, y: 0 };
+    const frameBoxRoot = parentInfo && frameMeta
+      ? {
+          x: localOffset.x,
+          y: localOffset.y,
+          left: localOffset.x,
+          top: localOffset.y,
+          width: numberOrZero(frameMeta.box?.width),
+          height: numberOrZero(frameMeta.box?.height),
+          right: localOffset.x + numberOrZero(frameMeta.box?.width),
+          bottom: localOffset.y + numberOrZero(frameMeta.box?.height),
+        }
+      : null;
+    const ownClip = clip && frameBoxRoot ? intersectBox(clip, frameBoxRoot) : (frameBoxRoot ?? clip);
+    const info = scopeFrame ? { ...scopeFrame, snapshotGen } : {
+      frameIndex,
+      actor: this,
+      browsingContext,
+      browsingContextId: browsingContext?.id ?? 0,
+      parentFrameIndex: parentInfo?.frameIndex ?? null,
+      snapshotGen,
+      hostRef: frameMeta?.ref ?? null,
+      frameBoxRoot,
+      rootOffset: localOffset,
+      clip: ownClip,
+      innerWindowId: 0,
+      principalOrigin: "",
+    };
+    frames.set(frameIndex, info);
+    const maxNodes = counter.remaining;
+    const firstElementIndex = nextElementIndex;
+    nextElementIndex += maxNodes + 1;
+    const local = await this._query("CaptureSnapshot", {
+      firstElementIndex,
+      frameIndex,
+      snapshotGen,
+      previousGen: counter.previousGen,
+      scopeRef,
+      interactive_only: interactiveOnly,
+      maxNodes,
+    });
+    if (local.outcome) {
+      throw errorOutcome(local.outcome, local.detail);
+    }
+    counter.remaining -= local.nodes_visited;
+    info.innerWindowId = numberOrZero(local.inner_window_id);
+    info.principalOrigin = String(local.principal_origin ?? "");
+    const tree = transformNode(local.tree, info.rootOffset.x, info.rootOffset.y, info.clip);
+    let refsCount = numberOrZero(local.refs_count);
+    let truncated = !!local.truncated;
+    const childContexts = Array.from(browsingContext?.children ?? []);
+    const frameDescriptors = Array.isArray(local.frames) ? [...local.frames] : [];
+    const usedDescriptors = new Set();
+
+    for (const childContext of childContexts) {
+      let descriptorIndex = frameDescriptors.findIndex((descriptor, index) =>
+        !usedDescriptors.has(index) &&
+        numberOrZero(descriptor.browsingContextId ?? descriptor.browsing_context_id) === numberOrZero(childContext.id) &&
+        numberOrZero(childContext.id) !== 0,
+      );
+      if (counter.remaining <= 0) {
+        truncated = true;
+        break;
+      }
+      const descriptor = descriptorIndex >= 0 ? frameDescriptors[descriptorIndex] : null;
+      if (descriptorIndex >= 0) {
+        usedDescriptors.add(descriptorIndex);
+      }
+      if (!descriptor) {
+        continue;
+      }
+      let childActor = null;
+      try {
+        childActor = childContext.currentWindowGlobal?.getActor?.("BrandAgent") ?? null;
+      } catch (ex) {}
+      if (!childActor || !BrandAgentManager.isWindowAuthorized(childActor.manager)) {
+        truncated = true;
+        continue;
+      }
+      const childFrameIndex = counter.nextFrameIndex++;
+      try {
+        const childCollected = await childActor._collectSnapshotFrame({
+          frameIndex: childFrameIndex,
+          snapshotGen,
+          parentInfo: info,
+          frameMeta: descriptor,
+          clip: info.clip,
+          interactiveOnly,
+          counter,
+          frames,
+        });
+        refsCount += numberOrZero(childCollected?.refs_count);
+        truncated ||= !!childCollected?.truncated;
+        this._attachFrameTree(tree, descriptor, childCollected?.tree);
+      } catch (ex) {
+        truncated = true;
+      }
+    }
+
+    return {
+      tree,
+      refs_count: refsCount,
+      truncated,
+      url: local.url ?? "",
+      title: local.title ?? "",
+      viewport: local.viewport ?? null,
+    };
+  }
+
+  _attachFrameTree(tree, descriptor, childTree) {
+    if (!tree || !childTree) {
+      return;
+    }
+    const ordinal = descriptor.ordinal;
+    let host = null;
+    visitNodes(tree, (node) => {
+      if (node.frame_ordinal === ordinal || node.ref == descriptor.ref) {
+        host = node;
+        return true;
+      }
+      return false;
+    });
+    const frameNode = {
+      role: "frame-document",
+      name: childTree.name ?? "",
+      frame_ordinal: ordinal,
+      children: Array.isArray(childTree.children) ? childTree.children : [childTree],
+    };
+    if (host) {
+      host.children = Array.isArray(host.children) ? host.children : [];
+      host.children.push(frameNode);
+    } else {
+      tree.children = Array.isArray(tree.children) ? tree.children : [];
+      tree.children.push(frameNode);
+    }
+  }
+
+  _frameForRef(ref) {
+    const parsed = parseFrameRef(ref);
+    if (!parsed) {
+      return null;
+    }
+    if (parsed.frameIndex == 0 && !this._frames.has(0)) {
+      const info = {
+        frameIndex: 0,
+        actor: this,
+        browsingContext: this.browsingContext,
+        rootOffset: { x: 0, y: 0 },
+        parentFrameIndex: null,
+      };
+      this._frames.set(0, info);
+    }
+    return this._frames.get(parsed.frameIndex) ?? null;
+  }
+
+  _targetFrame(params = {}) {
+    const ref = params.ref ?? params.from_ref ?? null;
+    if (!ref) {
+      if (!this._frames.has(0)) {
+        this._frames.set(0, {
+          frameIndex: 0,
+          actor: this,
+          browsingContext: this.browsingContext,
+          rootOffset: { x: 0, y: 0 },
+          parentFrameIndex: null,
+        });
+      }
+      return this._frames.get(0);
+    }
+    return this._frameForRef(ref);
+  }
+
+  async performInput(action, params = {}, context = {}) {
+    try {
+      this._assertAgentContext(context);
+    } catch (ex) {
+      return { outcome: "lease_revoked", detail: ex?.message ?? String(ex) };
+    }
+    const frameInfo = action === "drag"
+      ? this._targetFrame({ ref: params.from_ref ?? params.to_ref })
+      : this._targetFrame(params);
+    if (!frameInfo?.actor) {
+      return { outcome: "stale_ref", detail: "target frame is no longer available" };
+    }
+    if (action === "drag" && params.to_ref) {
+      const endFrame = this._frameForRef(params.to_ref);
+      if (!endFrame?.actor) {
+        return { outcome: "stale_ref", detail: "destination frame is no longer available" };
+      }
+      if (frameInfo !== endFrame) {
+        return { outcome: "cross_frame_drag" };
+      }
+    }
+    return frameInfo.actor._performLocalInput(action, params, context, frameInfo);
+  }
+
+  async _performLocalInput(action, params = {}, context = {}, frameInfo = null) {
+    frameInfo ??= this._frames.get(params.frame_index ?? 0) ?? null;
+    const mouseActions = new Set(["click", "hover", "drag", "scroll"]);
+    const command = {
+      click: "Click",
+      hover: "Hover",
+      drag: "Drag",
+      scroll: "Scroll",
+      fill: "Fill",
+      insert_text: "InsertText",
+      press_key: "PressKey",
+      select_option: "SelectOption",
+    }[action];
+    if (!command) {
+      return { outcome: "unsupported", detail: `unsupported input action ${action}` };
+    }
+
+    const localParams = {
+      ...params,
+      expectedSnapshotGen: context.snapshotGen ?? 0,
+    };
+    if (action === "scroll" && params.ref == null && params.x == null && params.y == null) {
+      localParams.useViewportCenter = true;
+    }
+    if (mouseActions.has(action)) {
+      const prepareArgs = action == "drag"
+        ? { ref: params.from_ref ?? null, x: params.from_x, y: params.from_y, expectedSnapshotGen: context.snapshotGen ?? 0 }
+        : { ref: params.ref ?? null, x: params.x, y: params.y, useViewportCenter: localParams.useViewportCenter, expectedSnapshotGen: context.snapshotGen ?? 0 };
+      const prepared = await this._query("PrepareTarget", prepareArgs);
+      if (prepared.outcome != "ready") {
+        return prepared;
+      }
+      const chain = await this._verifyAncestorHitChain(frameInfo, prepared.x, prepared.y);
+      if (chain.outcome != "ready") {
+        return chain;
+      }
+      if (action == "drag") {
+        const end = await this._query("PrepareTarget", {
+          ref: params.to_ref ?? null,
+          x: params.to_x,
+          y: params.to_y,
+          expectedSnapshotGen: context.snapshotGen ?? 0,
+        });
+        if (end.outcome != "ready") {
+          return end;
+        }
+        const endChain = await this._verifyAncestorHitChain(frameInfo, end.x, end.y);
+        if (endChain.outcome != "ready") {
+          return endChain;
+        }
+        localParams.verifiedEnd = { x: end.x, y: end.y };
+      }
+      localParams.verifiedStart = { x: prepared.x, y: prepared.y };
+    }
+    const grant = context.chooserGrant;
+    if (grant) {
+      const identity = { actionId: grant.actionId, leaseEpoch: context.leaseEpoch, expiresAt: grant.expiresAt };
+      try {
+        const armed = await this._query("ArmPickerObserver", identity);
+        if (armed.outcome !== "ready") {
+          return armed;
+        }
+        const clicked = await this._query(command, localParams);
+        if (clicked.outcome !== "done") {
+          return clicked;
+        }
+        return await grant.consumed ? clicked : { outcome: "chooser_cancelled", files: [] };
+      } finally {
+        await this._query("ClearPickerObserver", identity);
+      }
+    }
+    const result = await this._query(command, localParams);
+    if (result?.outcome == "stale_ref") {
+      return { outcome: "stale_ref" };
+    }
+    return result ?? { outcome: "input_failed", detail: "no response from content actor" };
+  }
+
+  async _verifyAncestorHitChain(frameInfo, x, y) {
+    if (!frameInfo) {
+      return { outcome: "ready" };
+    }
+    let current = frameInfo;
+    while (current?.parentFrameIndex != null) {
+      const parentInfo = this._frames.get(current.parentFrameIndex);
+      if (!parentInfo?.actor || current.browsingContext.parent !== parentInfo.browsingContext) {
+        return { outcome: "stale_ref", detail: "ancestor frame changed" };
+      }
+      const verification = await parentInfo.actor._query("VerifyFrameHit", {
+        browsingContextId: current.browsingContextId,
+        ref: current.hostRef,
+        expectedSnapshotGen: parentInfo.snapshotGen,
+        x, y,
+      });
+      if (verification?.outcome !== "ready") {
+        return verification ?? { outcome: "stale_ref" };
+      }
+      x = verification.x;
+      y = verification.y;
+      current = parentInfo;
+    }
+    return { outcome: "ready" };
+  }
+
+  async inspectRef(params = {}, context = {}) {
+    try {
+      this._assertAgentContext(context);
+    } catch (ex) {
+      return { outcome: "lease_revoked", detail: ex?.message ?? String(ex) };
+    }
+    const frameInfo = this._targetFrame(params);
+    if (!frameInfo?.actor) {
+      return { outcome: "stale_ref" };
+    }
+    const result = await frameInfo.actor._query("InspectRef", {
+      ...params,
+      expectedSnapshotGen: context.snapshotGen ?? 0,
+    });
+    if (result.box && params.scrollIntoView) {
+      let current = frameInfo;
+      while (current.parentFrameIndex != null) {
+        const parent = this._frames.get(current.parentFrameIndex);
+        if (!parent || current.browsingContext.parent !== parent.browsingContext) {
+          return { outcome: "stale_ref" };
+        }
+        const projected = await parent.actor._query("ProjectFrameBox", {
+          browsingContextId: current.browsingContextId,
+          ref: current.hostRef,
+          expectedSnapshotGen: parent.snapshotGen,
+          box: result.box,
+        });
+        if (projected.outcome !== "ready") {
+          return projected;
+        }
+        result.box = projected.box;
+        current = parent;
+      }
+    } else if (result.box) {
+      result.box = translatedBox(result.box, frameInfo.rootOffset.x, frameInfo.rootOffset.y);
+    }
+    return result;
+  }
+
+  async pageState(params = {}, context = {}) {
+    try {
+      this._assertAgentContext(context);
+    } catch (ex) {
+      return { outcome: "lease_revoked", detail: ex?.message ?? String(ex) };
+    }
+    const frameInfo = this._targetFrame(params);
+    if (!frameInfo?.actor || (params.ref && frameInfo.innerWindowId &&
+        frameInfo.browsingContext.currentWindowGlobal?.innerWindowId !== frameInfo.innerWindowId)) {
+      return { outcome: "stale_ref" };
+    }
+    return frameInfo.actor._query("PageState", {
+      ...params,
+      expectedSnapshotGen: context.snapshotGen ?? 0,
+    });
+  }
+
+  async directUpload(params = {}, context = {}) {
+    try {
+      this._assertAgentContext(context);
+    } catch (ex) {
+      return { outcome: "lease_revoked", detail: ex?.message ?? String(ex) };
+    }
+    const frameInfo = this._targetFrame(params);
+    if (!frameInfo?.actor) {
+      return { outcome: "stale_ref" };
+    }
+    return frameInfo.actor._query("DirectUpload", {
+      ...params,
+      expectedSnapshotGen: context.snapshotGen ?? 0,
+    });
+  }
+
+  async releaseInput(context = {}) {
+    const results = [];
+    const actors = new Set([this, ...Array.from(this._frames.values(), (frame) => frame.actor)].filter(Boolean));
+    for (const actor of actors) {
+      try {
+        actor._assertAgentContext?.(context);
+        results.push(await actor._query("ReleaseInput", {}));
+      } catch (ex) {
+        results.push({ outcome: "input_failed", detail: ex?.message ?? String(ex) });
+      }
+    }
+    return results.every((result) => !result?.outcome || result.outcome == "done")
+      ? { outcome: "done" }
+      : { outcome: "input_failed", detail: "one or more frames did not release input cleanly" };
+  }
+}

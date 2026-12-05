@@ -1,9 +1,46 @@
+diff --git a/dom/html/HTMLInputElement.cpp b/dom/html/HTMLInputElement.cpp
+index 8418cc3..a32fc2b 100644
+--- a/dom/html/HTMLInputElement.cpp
++++ b/dom/html/HTMLInputElement.cpp
+@@ -19,6 +19,7 @@
+ #include "mozilla/MappedDeclarationsBuilder.h"
+ #include "mozilla/Maybe.h"
+ #include "mozilla/MouseEvents.h"
++#include "mozilla/OriginAttributes.h"
+ #include "mozilla/PresShell.h"
+ #include "mozilla/PresState.h"
+ #include "mozilla/RestyleManager.h"
+@@ -1116,6 +1117,13 @@ nsresult UploadLastDir::StoreLastUsedDirectory(Document* aDoc, nsIFile* aDir) {
+   // service doesn't persistently store this directory for this domain if the
+   // user is using private browsing:
+   nsCOMPtr<nsILoadContext> loadContext = aDoc->GetLoadContext();
++  if (loadContext) {
++    mozilla::OriginAttributes originAttributes;
++    loadContext->GetOriginAttributes(originAttributes);
++    if (originAttributes.mUserContextId > 0) {
++      return NS_OK;
++    }
++  }
+   return contentPrefService->Set(spec, CPS_PREF_NAME, prefValue, loadContext,
+                                  nullptr);
+ }
+diff --git a/dom/ipc/FilePickerParent.cpp b/dom/ipc/FilePickerParent.cpp
+index 96916f3..46b7714 100644
 --- a/dom/ipc/FilePickerParent.cpp
 +++ b/dom/ipc/FilePickerParent.cpp
-@@ -12,10 +12,13 @@
+@@ -5,6 +5,7 @@
+ #include "FilePickerParent.h"
+
+ #include "mozilla/dom/BrowserParent.h"
++#include "mozilla/dom/BrowsingContext.h"
+ #include "mozilla/dom/CanonicalBrowsingContext.h"
+ #include "mozilla/dom/ContentParent.h"
+ #include "mozilla/dom/Document.h"
+@@ -12,11 +13,16 @@
  #include "mozilla/dom/FileBlobImpl.h"
  #include "mozilla/dom/FileSystemSecurity.h"
  #include "mozilla/dom/IPCBlobUtils.h"
++#include "mozilla/dom/WindowGlobalParent.h"
 +#include "mozilla/Services.h"
  #include "nsBaseFilePicker.h"
  #include "nsComponentManagerUtils.h"
@@ -12,22 +49,151 @@
  #include "nsISimpleEnumerator.h"
 +#include "nsIWritablePropertyBag2.h"
  #include "nsNetCID.h"
- 
++#include "prio.h"
+
  using namespace mozilla::dom;
-@@ -188,7 +191,8 @@
+
+@@ -45,12 +51,14 @@ FilePickerParent::~FilePickerParent() = default;
+ // 3. The main thread sends the results over IPC.
+ FilePickerParent::IORunnable::IORunnable(
+     FilePickerParent* aFPParent, nsTArray<nsCOMPtr<nsIFile>>&& aFiles,
+-    nsTArray<RefPtr<BlobImpl>>&& aFilesInWebKitDirectory, bool aIsDirectory)
++    nsTArray<RefPtr<BlobImpl>>&& aFilesInWebKitDirectory, bool aIsDirectory,
++    bool aRequireAllFiles)
+     : mozilla::Runnable("dom::FilePickerParent::IORunnable"),
+       mFilePickerParent(aFPParent),
+       mFiles(std::move(aFiles)),
+       mFilesInWebKitDirectory(std::move(aFilesInWebKitDirectory)),
+-      mIsDirectory(aIsDirectory) {
++      mIsDirectory(aIsDirectory),
++      mRequireAllFiles(aRequireAllFiles) {
+   MOZ_ASSERT_IF(aIsDirectory, mFiles.Length() == 1);
+ }
+
+@@ -72,8 +80,12 @@ FilePickerParent::IORunnable::Run() {
+   // results.
+   if (NS_IsMainThread()) {
+     if (mFilePickerParent) {
+-      mFilePickerParent->SendFilesOrDirectories(mResults,
+-                                                mFilesInWebKitDirectory);
++      if (mRequireAllFiles && mResults.Length() != mFiles.Length()) {
++        mFilePickerParent->CancelIO();
++      } else {
++        mFilePickerParent->SendFilesOrDirectories(
++            mResults, mFilesInWebKitDirectory, mRequireAllFiles);
++      }
+     }
+     return NS_OK;
+   }
+@@ -94,18 +106,39 @@ FilePickerParent::IORunnable::Run() {
+       continue;
+     }
+
++    if (mRequireAllFiles) {
++      // Blob metadata and serialization may succeed without opening the file.
++      PRFileDesc* fd = nullptr;
++      if (NS_FAILED(mFiles[i]->OpenNSPRFileDesc(PR_RDONLY, 0, &fd)) || !fd) {
++        break;
++      }
++      PRFileInfo64 info;
++      const bool isFile = PR_GetOpenFileInfo64(fd, &info) == PR_SUCCESS &&
++                          info.type == PR_FILE_FILE;
++      PR_Close(fd);
++      if (!isFile) {
++        break;
++      }
++    }
++
+     RefPtr<BlobImpl> blobImpl = new FileBlobImpl(mFiles[i]);
+
+     ErrorResult error;
+     blobImpl->GetSize(error);
+     if (NS_WARN_IF(error.Failed())) {
+       error.SuppressException();
++      if (mRequireAllFiles) {
++        break;
++      }
+       continue;
+     }
+
+     blobImpl->GetLastModified(error);
+     if (NS_WARN_IF(error.Failed())) {
+       error.SuppressException();
++      if (mRequireAllFiles) {
++        break;
++      }
+       continue;
+     }
+
+@@ -129,7 +162,8 @@ void FilePickerParent::IORunnable::Destroy() { mFilePickerParent = nullptr; }
+
+ void FilePickerParent::SendFilesOrDirectories(
+     const nsTArray<BlobImplOrString>& aData,
+-    const nsTArray<RefPtr<BlobImpl>>& aFilesInWebKitDirectory) {
++    const nsTArray<RefPtr<BlobImpl>>& aFilesInWebKitDirectory,
++    bool aRequireAllFiles) {
+   ContentParent* parent = BrowserParent::GetFrom(Manager())->Manager();
+
+   if (mMode == nsIFilePicker::modeGetFolder) {
+@@ -173,6 +207,11 @@ void FilePickerParent::SendFilesOrDirectories(
+     MOZ_ASSERT(aData[i].mType == BlobImplOrString::eBlobImpl);
+     nsresult rv = IPCBlobUtils::Serialize(aData[i].mBlobImpl, ipcBlob);
+     if (NS_WARN_IF(NS_FAILED(rv))) {
++      if (aRequireAllFiles) {
++        ipcBlobs.Clear();
++        CancelIO();
++        return;
++      }
+       break;
+     }
+
+@@ -185,10 +224,41 @@ void FilePickerParent::SendFilesOrDirectories(
+   (void)Send__delete__(this, inblobs, mResult);
+ }
+
++void FilePickerParent::CancelIO() {
++  mResult = nsIFilePicker::returnCancel;
++  if (CanSend()) {
++    (void)Send__delete__(this, void_t(), mResult);
++  }
++}
++
++void FilePickerParent::CompleteWithValidatedFiles(
++    nsTArray<nsCOMPtr<nsIFile>>&& aFiles, bool aRequireAllFiles) {
++  if (mRunnable || !CanSend()) {
++    return;
++  }
++
++  if (aFiles.IsEmpty()) {
++    CancelIO();
++    return;
++  }
++
++  nsTArray<RefPtr<BlobImpl>> blobsInWebKitDirectory;
++  mRunnable = new IORunnable(this, std::move(aFiles),
++                             std::move(blobsInWebKitDirectory),
++                             /* aIsDirectory */ false, aRequireAllFiles);
++
++  if (!mRunnable->Dispatch()) {
++    mRunnable->Destroy();
++    mRunnable = nullptr;
++    CancelIO();
++  }
++}
++
  void FilePickerParent::Done(nsIFilePicker::ResultCode aResult) {
    mResult = aResult;
- 
+
 -  if (mResult != nsIFilePicker::returnOK) {
 +  if (mResult != nsIFilePicker::returnOK &&
 +      mResult != nsIFilePicker::returnReplace) {
      (void)Send__delete__(this, void_t(), mResult);
      return;
    }
-@@ -216,7 +220,53 @@
+@@ -216,15 +286,61 @@ void FilePickerParent::Done(nsIFilePicker::ResultCode aResult) {
      }
    }
- 
+
 -  if (files.IsEmpty()) {
 +  nsCOMPtr<nsIObserverService> observerService =
 +      mozilla::services::GetObserverService();
@@ -79,10 +245,186 @@
      (void)Send__delete__(this, void_t(), mResult);
      return;
    }
-@@ -316,6 +366,25 @@
+
+-  nsTArray<RefPtr<BlobImpl>> blobsInWebKitDirectory;
++  if (mMode == nsIFilePicker::modeGetFolder) {
++    nsTArray<RefPtr<BlobImpl>> blobsInWebKitDirectory;
+
+ #ifdef MOZ_WIDGET_ANDROID
+-  if (mMode == nsIFilePicker::modeGetFolder) {
+     nsCOMPtr<nsISimpleEnumerator> iter;
+     if (NS_SUCCEEDED(
+             mFilePicker->GetDomFilesInWebKitDirectory(getter_AddRefs(iter)))) {
+@@ -240,18 +356,25 @@ void FilePickerParent::Done(nsIFilePicker::ResultCode aResult) {
+         }
+       }
+     }
+-  }
+ #endif
+
+-  MOZ_ASSERT(!mRunnable);
+-  mRunnable =
+-      new IORunnable(this, std::move(files), std::move(blobsInWebKitDirectory),
+-                     mMode == nsIFilePicker::modeGetFolder);
++    MOZ_ASSERT(!mRunnable);
++    mRunnable = new IORunnable(this, std::move(files),
++                               std::move(blobsInWebKitDirectory),
++                               /* aIsDirectory */ true,
++                               /* aRequireAllFiles */ false);
+
+-  // Dispatch to background thread to do I/O:
+-  if (!mRunnable->Dispatch()) {
+-    (void)Send__delete__(this, void_t(), nsIFilePicker::returnCancel);
++    // Dispatch to background thread to do I/O:
++    if (!mRunnable->Dispatch()) {
++      mRunnable->Destroy();
++      mRunnable = nullptr;
++      (void)Send__delete__(this, void_t(), nsIFilePicker::returnCancel);
++    }
++    return;
+   }
++
++  CompleteWithValidatedFiles(std::move(files),
++                             /* aRequireAllFiles */ false);
+ }
+
+ bool FilePickerParent::CreateFilePicker() {
+@@ -276,6 +399,131 @@ mozilla::ipc::IPCResult FilePickerParent::RecvOpen(
+     nsTArray<nsString>&& aRawFilters, const nsString& aDisplayDirectory,
+     const nsString& aDisplaySpecialDirectory, const nsString& aOkButtonLabel,
+     const nsIFilePicker::CaptureTarget& aCapture) {
++  BrowsingContext* topBrowsingContext =
++      mBrowsingContext ? mBrowsingContext->Top() : nullptr;
++  const uint64_t agentJobOwnerId =
++      topBrowsingContext ? topBrowsingContext->GetAgentJobOwnerId() : 0;
++  if (agentJobOwnerId != 0) {
++    RefPtr<FilePickerParent> kungFuDeathGrip(this);
++    bool intercepted = false;
++    int32_t interceptionResult = nsIFilePicker::returnCancel;
++    nsString interceptionPaths;
++
++    nsCOMPtr<nsIObserverService> observerService =
++        mozilla::services::GetObserverService();
++    nsCOMPtr<nsIWritablePropertyBag2> props =
++        do_CreateInstance("@mozilla.org/hash-property-bag;1");
++    if (observerService && props) {
++      uint64_t innerWindowId = 0;
++      const uint32_t userContextId =
++          mBrowsingContext->OriginAttributesRef().mUserContextId;
++      nsAutoCString principalOrigin;
++      if (WindowGlobalParent* windowGlobal =
++              mBrowsingContext->Canonical()->GetCurrentWindowGlobal()) {
++        innerWindowId = windowGlobal->InnerWindowId();
++        if (nsIPrincipal* principal = windowGlobal->DocumentPrincipal()) {
++          (void)principal->GetOriginNoSuffix(principalOrigin);
++        }
++      }
++
++      props->SetPropertyAsInterface(u"browsingContext"_ns,
++                                    mBrowsingContext.get());
++      props->SetPropertyAsUint64(u"innerWindowId"_ns, innerWindowId);
++      props->SetPropertyAsUint32(u"userContextId"_ns, userContextId);
++      props->SetPropertyAsUint64(u"agentJobOwnerId"_ns, agentJobOwnerId);
++      props->SetPropertyAsInt32(u"mode"_ns, static_cast<int32_t>(mMode));
++      props->SetPropertyAsAString(u"title"_ns, mTitle);
++      props->SetPropertyAsACString(u"principalOrigin"_ns, principalOrigin);
++      props->SetPropertyAsBool(u"intercepted"_ns, false);
++      props->SetPropertyAsInt32(u"result"_ns, nsIFilePicker::returnCancel);
++      props->SetPropertyAsAString(u"paths"_ns, u""_ns);
++
++      observerService->NotifyObservers(
++          props, "brandbrowser-intercept-filepicker", nullptr);
++
++      (void)props->GetPropertyAsBool(u"intercepted"_ns, &intercepted);
++      (void)props->GetPropertyAsInt32(u"result"_ns, &interceptionResult);
++      (void)props->GetPropertyAsAString(u"paths"_ns, interceptionPaths);
++    }
++
++    // The observer notification is synchronous, but it may run script which
++    // tears down this actor.  Never enqueue I/O or send a completion after
++    // ActorDestroy has run.
++    if (!CanSend()) {
++      return IPC_OK();
++    }
++
++    // Defense in depth: agent-leased documents must never cause a native
++    // file picker to be constructed or opened.  Folder and save pickers are
++    // intentionally not interceptable because they cannot be represented as
++    // a read-only staged file upload.
++    const bool mustCancel =
++        !intercepted || interceptionResult != nsIFilePicker::returnOK ||
++        mMode == nsIFilePicker::modeGetFolder ||
++        mMode == nsIFilePicker::modeSave || interceptionPaths.IsEmpty();
++    if (mustCancel) {
++      if (CanSend()) {
++        (void)Send__delete__(this, void_t(), nsIFilePicker::returnCancel);
++      }
++      return IPC_OK();
++    }
++
++    nsTArray<nsCOMPtr<nsIFile>> validatedFiles;
++    bool valid = true;
++    nsAutoString currentPath;
++    auto validatePath = [&](const nsAString& aPath) {
++      if (!valid) {
++        return;
++      }
++      if (aPath.IsEmpty()) {
++        valid = false;
++        return;
++      }
++      nsCOMPtr<nsIFile> file;
++      if (NS_FAILED(NS_NewLocalFile(aPath, getter_AddRefs(file))) || !file) {
++        valid = false;
++        return;
++      }
++      bool exists = false;
++      bool isFile = false;
++      if (NS_FAILED(file->Exists(&exists)) || !exists ||
++          NS_FAILED(file->IsFile(&isFile)) || !isFile) {
++        valid = false;
++        return;
++      }
++      validatedFiles.AppendElement(file);
++    };
++
++    for (uint32_t index = 0; index < interceptionPaths.Length(); ++index) {
++      const char16_t ch = interceptionPaths[index];
++      if (ch == u'\n') {
++        validatePath(currentPath);
++        currentPath.Truncate();
++      } else {
++        currentPath.Append(ch);
++      }
++    }
++    validatePath(currentPath);
++
++    if (validatedFiles.IsEmpty() ||
++        (mMode != nsIFilePicker::modeOpenMultiple &&
++         validatedFiles.Length() != 1)) {
++      valid = false;
++    }
++
++    if (!valid) {
++      if (CanSend()) {
++        (void)Send__delete__(this, void_t(), nsIFilePicker::returnCancel);
++      }
++      return IPC_OK();
++    }
++
++    mResult = nsIFilePicker::returnOK;
++    CompleteWithValidatedFiles(std::move(validatedFiles),
++                                 /* aRequireAllFiles */ true);
++    return IPC_OK();
++  }
++
+   if (!CreateFilePicker()) {
+     (void)Send__delete__(this, void_t(), nsIFilePicker::returnCancel);
+     return IPC_OK();
+@@ -316,6 +564,25 @@ mozilla::ipc::IPCResult FilePickerParent::RecvOpen(
    MOZ_ASSERT(!mCallback);
    mCallback = new FilePickerShownCallback(this);
- 
+
 +  if (nsCOMPtr<nsIObserverService> observerService =
 +          mozilla::services::GetObserverService()) {
 +    uint32_t userContextId =
@@ -105,30 +447,47 @@
    mFilePicker->Open(mCallback);
    return IPC_OK();
  }
---- a/dom/html/HTMLInputElement.cpp
-+++ b/dom/html/HTMLInputElement.cpp
-@@ -19,6 +19,7 @@
- #include "mozilla/MappedDeclarationsBuilder.h"
- #include "mozilla/Maybe.h"
- #include "mozilla/MouseEvents.h"
-+#include "mozilla/OriginAttributes.h"
- #include "mozilla/PresShell.h"
- #include "mozilla/PresState.h"
- #include "mozilla/RestyleManager.h"
-@@ -1116,6 +1117,13 @@
-   // service doesn't persistently store this directory for this domain if the
-   // user is using private browsing:
-   nsCOMPtr<nsILoadContext> loadContext = aDoc->GetLoadContext();
-+  if (loadContext) {
-+    mozilla::OriginAttributes originAttributes;
-+    loadContext->GetOriginAttributes(originAttributes);
-+    if (originAttributes.mUserContextId > 0) {
-+      return NS_OK;
-+    }
-+  }
-   return contentPrefService->Set(spec, CPS_PREF_NAME, prefValue, loadContext,
-                                  nullptr);
- }
+diff --git a/dom/ipc/FilePickerParent.h b/dom/ipc/FilePickerParent.h
+index b71e0a8..ecfdb33 100644
+--- a/dom/ipc/FilePickerParent.h
++++ b/dom/ipc/FilePickerParent.h
+@@ -43,7 +43,8 @@ class FilePickerParent : public PFilePickerParent {
+
+   void SendFilesOrDirectories(
+       const nsTArray<BlobImplOrString>& aData,
+-      const nsTArray<RefPtr<BlobImpl>>& aFilesInWebKitDirectory);
++      const nsTArray<RefPtr<BlobImpl>>& aFilesInWebKitDirectory,
++      bool aRequireAllFiles = false);
+
+   mozilla::ipc::IPCResult RecvOpen(
+       const int16_t& aSelectedType, const bool& aAddToRecentDocs,
+@@ -72,6 +73,9 @@ class FilePickerParent : public PFilePickerParent {
+
+  private:
+   bool CreateFilePicker();
++  void CompleteWithValidatedFiles(nsTArray<nsCOMPtr<nsIFile>>&& aFiles,
++                                  bool aRequireAllFiles = false);
++  void CancelIO();
+
+   // This runnable is used to do some I/O operation on a separate thread.
+   class IORunnable : public Runnable {
+@@ -81,12 +85,13 @@ class FilePickerParent : public PFilePickerParent {
+     nsCOMPtr<nsIEventTarget> mEventTarget;
+     nsTArray<RefPtr<BlobImpl>> mFilesInWebKitDirectory;
+     bool mIsDirectory;
++    bool mRequireAllFiles;
+
+    public:
+     IORunnable(FilePickerParent* aFPParent,
+                nsTArray<nsCOMPtr<nsIFile>>&& aFiles,
+                nsTArray<RefPtr<BlobImpl>>&& aFilesInWebKitDirectory,
+-               bool aIsDirectory);
++               bool aIsDirectory, bool aRequireAllFiles);
+
+     bool Dispatch();
+     NS_IMETHOD Run() override;
+diff --git a/widget/gtk/nsFilePicker.cpp b/widget/gtk/nsFilePicker.cpp
+index ee0f640..673967d 100644
 --- a/widget/gtk/nsFilePicker.cpp
 +++ b/widget/gtk/nsFilePicker.cpp
 @@ -22,6 +22,7 @@
@@ -137,10 +496,10 @@
  #include "mozilla/dom/Promise.h"
 +#include "mozilla/dom/BrowsingContext.h"
  #include "mozilla/dom/Document.h"
- 
+
  #include "nsArrayEnumerator.h"
-@@ -802,9 +803,12 @@
- 
+@@ -802,9 +803,12 @@ void nsFilePicker::OpenNonPortal() {
+
  already_AddRefed<nsIFile> nsFilePicker::GetDefaultPath() {
    nsCOMPtr<nsIFile> defaultPath;
 +  bool useGlobalFallback =
@@ -152,4 +511,4 @@
 +  } else if (useGlobalFallback && sPrevDisplayDirectory) {
      sPrevDisplayDirectory->Clone(getter_AddRefs(defaultPath));
    }
- 
+

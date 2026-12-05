@@ -39,6 +39,34 @@ brandbrowser-vpn-disconnected =
 brandbrowser-vpn-pending =
     .aria-label = Waiting for network route status
     .title = Waiting for network route status
+brandbrowser-badge-agent-active =
+    .aria-label = AI agent running
+    .title = AI agent running
+brandbrowser-badge-agent-paused =
+    .aria-label = AI agent paused
+    .title = AI agent paused
+# $reason (String) - Why the agent needs attention.
+# $reasonState (String) - "none" when there is no handoff reason.
+brandbrowser-badge-agent-handoff =
+    .aria-label = AI agent needs attention
+    .title = { $reasonState ->
+        [none] AI agent needs attention
+       *[other] AI agent needs you: { $reason }
+    }
+
+# $brand (String) - The brand name.
+# $state (String) - The agent status.
+# $reason (String) - Why the agent needs attention.
+# $reasonState (String) - "none" when there is no handoff reason.
+brandbrowser-rail-brand-status =
+    .title = { $state ->
+        [active] { $brand } — { brandbrowser-badge-agent-active.title }
+        [paused] { $brand } — { brandbrowser-badge-agent-paused.title }
+        [handoff] { $brand } — { brandbrowser-badge-agent-handoff.title }
+       *[idle] { $brand }
+    }
+    .tooltiptext = { brandbrowser-rail-brand-status.title }
+    .aria-label = { brandbrowser-rail-brand-status.title }
 
 brandbrowser-edit-menu =
     .label = Edit Brand…
@@ -54,6 +82,16 @@ brandbrowser-archive-menu =
     .label = Archive Brand
 brandbrowser-delete-menu =
     .label = Delete Brand…
+brandbrowser-agent-watch-menu =
+    .label = Watch Agent Live
+brandbrowser-agent-pause-menu =
+    .label = Pause Agent
+brandbrowser-agent-resume-menu =
+    .label = Resume Agent
+brandbrowser-agent-take-over-menu =
+    .label = Take Over Agent Tab
+brandbrowser-agent-stop-menu =
+    .label = Stop Agent (Kill Switch)
 
 brandbrowser-create-title = Create Brand
 brandbrowser-edit-title = Edit Brand
@@ -129,6 +167,10 @@ brandbrowser-proxy-host = Proxy hostname or IP address
 brandbrowser-proxy-port = Proxy port
 brandbrowser-fail-closed = Fail-closed kill switch
 
+brandbrowser-agent-section = AI Agent
+brandbrowser-agent-allowed = Allow local AI agent access
+brandbrowser-agent-allowed-origins = Allowed origins (one per line, optional; use * for any site)
+
 brandbrowser-cancel = Cancel
 brandbrowser-save = Save Brand
 brandbrowser-ok = OK
@@ -164,6 +206,7 @@ brandbrowser-drawer-views =
 brandbrowser-drawer-bookmarks = Bookmarks
 brandbrowser-drawer-history = History
 brandbrowser-drawer-downloads = Downloads
+brandbrowser-drawer-agent = Agent
 brandbrowser-pinned-apps = Pinned Apps
 brandbrowser-bookmarks-title = Bookmarks
 brandbrowser-pinned-empty = No pinned apps for this brand.
@@ -178,3 +221,27 @@ brandbrowser-history-clear = Clear Brand History
 brandbrowser-open-download-folder = Open Containing Folder
 brandbrowser-library-loading = Loading brand library…
 brandbrowser-library-error = Couldn’t load the brand library.
+
+# $brand (String) - The watched brand's name.
+brandbrowser-agent-watch-title = { $brand } Agent
+brandbrowser-agent-status-running = Running
+brandbrowser-agent-status-paused = Paused
+brandbrowser-agent-status-idle = Not running
+# $reason (String) - Why the agent needs attention.
+# $reasonState (String) - "none" when there is no handoff reason.
+brandbrowser-agent-status-handoff =
+    { $reasonState ->
+        [none] Needs you
+       *[other] Needs you: { $reason }
+    }
+brandbrowser-agent-watch-tab = Agent tab
+brandbrowser-agent-watch-loading = Waiting for the live agent preview…
+brandbrowser-agent-watch-unavailable = Live agent preview is unavailable.
+brandbrowser-agent-watch-error = Couldn’t load the live agent preview.
+# $brand (String) - The watched brand's name.
+brandbrowser-agent-watch-image =
+    .alt = Live preview of the { $brand } AI agent tab
+brandbrowser-agent-watch-take-over = Take Over
+brandbrowser-agent-watch-pause = Pause
+brandbrowser-agent-watch-resume = Resume
+brandbrowser-agent-watch-stop = Stop (Kill Switch)

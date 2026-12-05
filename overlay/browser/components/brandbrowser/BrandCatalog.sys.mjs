@@ -7,11 +7,14 @@ ChromeUtils.defineESModuleGetters(lazy, {
     "resource:///modules/brandbrowser/BrandActivityStore.sys.mjs",
   BrandDeletionService:
     "resource:///modules/brandbrowser/BrandDeletionService.sys.mjs",
+  BrandAgentManager:
+    "resource:///modules/brandbrowser/BrandAgentManager.sys.mjs",
 });
 import {
   CATALOG_DDL,
   allocateNextUserContextId,
 } from "resource:///modules/brandbrowser/core/BrandSchema.mjs";
+import { normalizeAllowedOrigins } from "resource:///modules/brandbrowser/core/BrandAgentProtocol.mjs";
 
 const DATABASE_FILE = "brands.sqlite";
 // An unavailable catalog cannot distinguish a native container from one whose
@@ -214,12 +217,32 @@ function defaultDownloadRoot(uuid) {
   );
 }
 
+function parseAgentAllowedOrigins(value) {
+  try {
+    const parsed = JSON.parse(value ?? "[]");
+    return normalizeAllowedOrigins(Array.isArray(parsed) ? parsed : []);
+  } catch (ex) {
+    return [];
+  }
+}
+
+async function writeAgentPolicy(db, uuid, agentAllowed, allowedOrigins, updatedAt) {
+  await db.execute(
+    `INSERT INTO brand_agent_policy(brand_id,agent_allowed,allowed_origins_json,updated_at)
+     VALUES(:uuid,:allowed,:origins,:time)
+     ON CONFLICT(brand_id) DO UPDATE SET agent_allowed=excluded.agent_allowed,
+     allowed_origins_json=excluded.allowed_origins_json,updated_at=excluded.updated_at`,
+    { uuid, allowed: Number(agentAllowed), origins: JSON.stringify(allowedOrigins), time: updatedAt },
+  );
+}
+
 function rowBrand(row) {
   const field = (key) => row.getResultByName(key);
   return {
     ...JSON.parse(field("presentation") ?? "{}"),
     uuid: field("id"),
     name: field("name"),
+    slug: field("slug"),
     userContextId: field("user_context_id"),
     group: field("group_id") ?? "",
     position: field("position") ?? 0,
@@ -229,6 +252,8 @@ function rowBrand(row) {
     downloadDir: field("download_root"),
     uploadLastDir: field("last_dir"),
     route: field("config_json") ? JSON.parse(field("config_json")) : null,
+    agentAllowed: !!Number(field("agent_allowed") ?? 0),
+    allowedOrigins: parseAgentAllowedOrigins(field("allowed_origins_json")),
   };
 }
 
@@ -486,8 +511,11 @@ export const BrandCatalog = {
 
   async _refresh() {
     const rows = await this._db
-      .execute(`SELECT b.*, r.position, r.presentation, routes.config_json
-      FROM brands b LEFT JOIN brand_rail r ON r.brand_id=b.id LEFT JOIN routes ON routes.id=b.route_id
+      .execute(`SELECT b.*, r.position, r.presentation, routes.config_json,
+        policy.agent_allowed, policy.allowed_origins_json
+      FROM brands b LEFT JOIN brand_rail r ON r.brand_id=b.id
+      LEFT JOIN routes ON routes.id=b.route_id
+      LEFT JOIN brand_agent_policy policy ON policy.brand_id=b.id
       ORDER BY r.position, b.created_at, b.id`);
     this._brandCache = new Map(
       rows.map((row) => {
@@ -568,8 +596,10 @@ export const BrandCatalog = {
   async _save(draft, uuid = null) {
     const old = uuid ? await this.assertBrandWritable(uuid) : null;
     const brand = { ...old, ...draft };
-    if (old && draft.accent === undefined) {
-      brand.accent = old.accent;
+    for (const key of ["accent", "agentAllowed", "allowedOrigins"]) {
+      if (old && draft[key] === undefined) {
+        brand[key] = old[key];
+      }
     }
     brand.uuid = old?.uuid ?? newBrandUuid();
     brand.name = String(brand.name ?? "").trim();
@@ -586,6 +616,10 @@ export const BrandCatalog = {
       old?.userContextId ??
       allocateNextUserContextId(identities, this._retiredContextIds);
     brand.route = await persistRoute(brand.route);
+    brand.agentAllowed = brand.agentAllowed === true;
+    brand.allowedOrigins = normalizeAllowedOrigins(
+      Array.isArray(brand.allowedOrigins) ? brand.allowedOrigins : [],
+    );
     if (brand.avatar != null && !isStoredAvatarPath(brand.avatar)) {
       brand.avatar = brand.avatar === "" ? null : await this.saveAvatar(brand.avatar);
     }
@@ -660,6 +694,7 @@ export const BrandCatalog = {
           "INSERT OR REPLACE INTO brand_rail VALUES(:id,:position,:presentation)",
           { id, position, presentation },
         );
+        await writeAgentPolicy(db, id, brand.agentAllowed, brand.allowedOrigins, time);
         for (const template of brand.socialTemplates ?? []) {
           if (
             template.url &&
@@ -753,6 +788,37 @@ export const BrandCatalog = {
 
   setBrandFileLocations(uuid, locations) {
     return this.updateBrand(uuid, locations);
+  },
+
+  getBrandAgentPolicy(uuid) {
+    return this._run(async () => {
+      const brand = await this.assertBrandWritable(uuid);
+      return {
+        agentAllowed: brand.agentAllowed === true,
+        allowedOrigins: Array.isArray(brand.allowedOrigins)
+          ? [...brand.allowedOrigins]
+          : [],
+      };
+    });
+  },
+
+  setBrandAgentPolicy(uuid, policy = {}) {
+    return this._run(async () => {
+      const brand = await this.assertBrandWritable(uuid);
+      const agentAllowed =
+        policy.agentAllowed === undefined
+          ? brand.agentAllowed === true
+          : policy.agentAllowed === true;
+      const allowedOrigins = normalizeAllowedOrigins(
+        policy.allowedOrigins === undefined
+          ? brand.allowedOrigins
+          : policy.allowedOrigins,
+      );
+      await writeAgentPolicy(this._db, brand.uuid, agentAllowed, allowedOrigins, Date.now());
+      await this._refresh();
+      this.notifyListeners("brands");
+      return { agentAllowed, allowedOrigins };
+    });
   },
 
   async saveAvatar(source) {
@@ -950,7 +1016,15 @@ export const BrandCatalog = {
   },
 
   getBrandStatus(uuid) {
-    let status = { audio: false, capture: false, upload: false, vpn: null };
+    let status = {
+      audio: false,
+      capture: false,
+      upload: false,
+      vpn: null,
+      agent: "idle",
+      agentReason: "",
+      agentTabCount: 0,
+    };
     for (let provider of this._statusProviders) {
       try {
         let partial =
@@ -965,6 +1039,15 @@ export const BrandCatalog = {
         status.upload ||= !!partial.upload;
         if (status.vpn == null && partial.vpn !== undefined) {
           status.vpn = partial.vpn;
+        }
+        if (partial.agent !== undefined) {
+          status.agent = partial.agent;
+        }
+        if (partial.agentReason !== undefined) {
+          status.agentReason = partial.agentReason;
+        }
+        if (partial.agentTabCount !== undefined) {
+          status.agentTabCount = partial.agentTabCount;
         }
       } catch (ex) {
         console.error("BrandCatalog: brand status provider failed", ex);
@@ -1045,5 +1128,37 @@ export const BrandBackendAdapter = {
 
   avatarURL(path) {
     return BrandCatalog.avatarURL(path);
+  },
+
+  getBrandAgentPolicy(uuid) {
+    return BrandCatalog.getBrandAgentPolicy(uuid);
+  },
+
+  setBrandAgentPolicy(uuid, policy) {
+    return BrandCatalog.setBrandAgentPolicy(uuid, policy);
+  },
+
+  getAgentBrandSnapshot(uuid) {
+    return lazy.BrandAgentManager.getAgentBrandSnapshot(uuid);
+  },
+
+  captureAgentWatchFrame(uuid, tabId = null) {
+    return lazy.BrandAgentManager.captureAgentWatchFrame(uuid, tabId);
+  },
+
+  pauseBrandAgent(uuid) {
+    return lazy.BrandAgentManager.pauseBrandAgent(uuid);
+  },
+
+  resumeBrandAgent(uuid) {
+    return lazy.BrandAgentManager.resumeBrandAgent(uuid);
+  },
+
+  takeOverBrandAgent(uuid, tabId = null, window = null) {
+    return lazy.BrandAgentManager.takeOverBrandAgent(uuid, tabId, window);
+  },
+
+  stopBrandAgent(uuid) {
+    return lazy.BrandAgentManager.stopBrandAgent(uuid);
   },
 };

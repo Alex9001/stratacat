@@ -110,6 +110,7 @@ var BrandRail = class {
     button.title = brand.name;
     button.setAttribute("tooltiptext", brand.name);
     button.setAttribute("aria-label", brand.name);
+    button.setAttribute("data-l10n-attrs", "tooltiptext");
     if (brand.uuid === controller.active_brand_uuid) {
       button.setAttribute("aria-current", "true");
     }
@@ -117,7 +118,14 @@ var BrandRail = class {
     const status = controller.element("span", "brandbrowser-rail-status");
     this.statusNodes.set(brand.uuid, status);
     button.append(controller.avatar(brand), status);
-    button.addEventListener("click", () => controller.run(() => controller.switchBrand(brand.uuid)));
+    button.addEventListener("click", () => controller.run(() => {
+      const status = controller.backend.getBrandStatus?.(brand.uuid) ?? {};
+      if (status.agent === "handoff") {
+        controller.drawer.openAgentWatch(brand.uuid);
+      } else {
+        controller.switchBrand(brand.uuid);
+      }
+    }));
     button.addEventListener("contextmenu", event => {
       event.preventDefault();
       this.openMenu(brand, button, event);
@@ -181,17 +189,40 @@ var BrandRail = class {
   }
 
   updateStatus() {
+    const { controller } = this;
     for (const [uuid, node] of this.statusNodes) {
-      const brand = this.controller.brandsByUuid.get(uuid);
+      const brand = controller.brandsByUuid.get(uuid);
       if (brand) {
-        node.replaceChildren(...this.controller.badges(brand));
+        const status = controller.backend.getBrandStatus?.(uuid) ?? {};
+        const reason = status.agentReason ?? "";
+        controller.label(node.parentElement, "rail-brand-status", {
+          brand: brand.name,
+          state: status.agent ?? "idle",
+          reason,
+          reasonState: reason ? "some" : "none",
+        });
+        node.replaceChildren(...controller.badges(brand, status));
       }
     }
   }
 
   openMenu(brand, button, event) {
     const { controller } = this;
+    const agentState = controller.backend.getBrandStatus?.(brand.uuid)?.agent;
+    const agentActions = [];
+    if (["active", "paused", "handoff"].includes(agentState)) {
+      agentActions.push(
+        ["agent-watch-menu", () => controller.drawer.openAgentWatch(brand.uuid)],
+        agentState === "paused" ?
+          ["agent-resume-menu", async () => controller.backend.resumeBrandAgent?.(brand.uuid)] :
+          ["agent-pause-menu", async () => controller.backend.pauseBrandAgent?.(brand.uuid)],
+        ["agent-take-over-menu", async () =>
+          controller.backend.takeOverBrandAgent?.(brand.uuid, undefined, controller.window)],
+        ["agent-stop-menu", async () => controller.backend.stopBrandAgent?.(brand.uuid)],
+      );
+    }
     const actions = [
+      ...agentActions,
       ["edit-menu", () => controller.dialogs.openEditor(brand)],
       ["new-tab-menu", () => controller.newTab(brand.uuid)],
       ["new-window-menu", () => controller.openInNewWindow(brand.uuid)],

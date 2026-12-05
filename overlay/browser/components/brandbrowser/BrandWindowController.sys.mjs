@@ -33,6 +33,9 @@ const BADGES = {
   blocked: ["!", "vpn-blocked"],
   disconnected: ["–", "vpn-disconnected"],
   pending: ["…", "vpn-pending"],
+  agentActive: ["✦", "badge-agent-active"],
+  agentPaused: ["⏸", "badge-agent-paused"],
+  agentHandoff: ["!", "badge-agent-handoff"],
 };
 
 /**
@@ -189,6 +192,7 @@ export class BrandWindowController {
     this.unsubscribe = this.backend.subscribe?.(kind => {
       if (kind === "status") {
         this.queueStatus();
+        this.drawer.onAgentStatusChanged();
       } else if (kind === "library") {
         this.drawer.refresh();
       } else {
@@ -786,8 +790,7 @@ export class BrandWindowController {
     }
   }
 
-  badges(brand) {
-    const status = this.backend.getBrandStatus?.(brand.uuid) ?? {};
+  badges(brand, status = this.backend.getBrandStatus?.(brand.uuid) ?? {}) {
     const tabs = this.tabStatus?.get(brand.uuid);
     const types = [];
     if (status.audio || tabs?.audio) {
@@ -799,15 +802,26 @@ export class BrandWindowController {
     if (status.upload) {
       types.push("upload");
     }
+    const agentType = {
+      active: "agentActive",
+      paused: "agentPaused",
+      handoff: "agentHandoff",
+    }[status.agent];
+    if (agentType) {
+      types.push(agentType);
+    }
     if (brand.route?.type && brand.route.type !== "direct") {
       const reported = status.vpn;
       types.push(["connected", "blocked", "disconnected"].includes(reported) ? reported : "pending");
     }
     return types.map(type => {
       const [symbol, id] = BADGES[type];
-      const badge = this.element("span", `brandbrowser-badge is-${type}`);
+      const agentClass = type.startsWith("agent") ? ` ${id}` : "";
+      const badge = this.element("span", `brandbrowser-badge is-${type}${agentClass}`);
       badge.setAttribute("role", "img");
-      this.label(badge, id);
+      const reason = status.agentReason ?? "";
+      this.label(badge, id, type === "agentHandoff" ?
+        { reason, reasonState: reason ? "some" : "none" } : undefined);
       badge.textContent = symbol;
       return badge;
     });

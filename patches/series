@@ -8,3 +8,5 @@
 0008-about-and-settings-branding.patch
 0009-settings-layout-and-cleanup.patch
 0010-disable-firefox-home-blank-newtab.patch
+0011-agent-process-focus-and-ime.patch
+0012-agent-chrome-containment.patch

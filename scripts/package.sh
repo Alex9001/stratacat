@@ -41,6 +41,15 @@ else
     go build -C "$repo_dir/tools/vpn-bridge" -trimpath -o "$bridge" ./cmd/brandbrowser-vpn-bridge
 fi
 install -m755 -- "$bridge" "$app_dir/brandbrowser-vpn-bridge"
+agent="$stage/brandbrowser-agent"
+if [[ -v BRANDBROWSER_PREBUILT_AGENT ]]; then
+    agent="$build_dir/bin/brandbrowser-agent"
+    [[ -f "$agent" ]] || die "Missing $agent"
+else
+    command -v go >/dev/null || die "Install Go or set BRANDBROWSER_PREBUILT_AGENT to use the prebuilt agent."
+    go build -C "$repo_dir/tools/agent-mcp" -trimpath -o "$agent" ./cmd/brandbrowser-agent
+fi
+install -m755 -- "$agent" "$app_dir/brandbrowser-agent"
 install -Dm644 -- "$repo_dir/config/policies.json" "$app_dir/distribution/policies.json"
 install -Dm644 -- "$ublock_xpi" "$app_dir/distribution/extensions/$UBLOCK_ORIGIN_XPI"
 if [[ -f "$repo_dir/packaging/brand-browser.desktop" ]]; then

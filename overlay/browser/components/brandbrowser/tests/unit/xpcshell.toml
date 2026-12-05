@@ -9,3 +9,4 @@ brand-browser-appdir = "browser"
 ["test_route_policy_failclosed.js"]
 ["test_startup_recovery.js"]
 ["test_tunnel_regressions.js"]
+["test_brand_agent_policy_and_broker.js"]

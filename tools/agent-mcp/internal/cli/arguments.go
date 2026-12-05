@@ -1,0 +1,169 @@
+package cli
+
+import (
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"strconv"
+	"strings"
+
+	"brandbrowser-agent/internal/browser"
+)
+
+type command struct {
+	tool       string
+	positional []string
+}
+
+var commands = map[string]command{
+	"brands":         {"list_brands", nil},
+	"session start":  {"session_start", []string{"brand"}},
+	"session status": {"session_status", nil},
+	"session stop":   {"session_stop", nil},
+	"tabs":           {"list_tabs", nil},
+	"open":           {"open_tab", []string{"url"}},
+	"close":          {"close_tab", []string{"tab_id"}},
+	"navigate":       {"navigate", []string{"tab_id", "url"}},
+	"snapshot":       {"snapshot", []string{"tab_id"}},
+	"screenshot":     {"screenshot", []string{"tab_id"}},
+	"click":          {"click", []string{"tab_id", "ref"}},
+	"hover":          {"hover", []string{"tab_id", "ref"}},
+	"drag":           {"drag", []string{"tab_id", "from_ref", "to_ref"}},
+	"scroll":         {"scroll", []string{"tab_id", "ref"}},
+	"fill":           {"fill", []string{"tab_id", "ref", "text"}},
+	"insert":         {"insert_text", []string{"tab_id", "text"}},
+	"press":          {"press_key", []string{"tab_id", "key"}},
+	"select":         {"select_option", []string{"tab_id", "ref", "value"}},
+	"upload":         {"upload_file", []string{"tab_id", "ref"}},
+	"wait":           {"wait_for", []string{"tab_id"}},
+	"dialog":         {"handle_dialog", []string{"tab_id", "dialog_id"}},
+	"handoff":        {"request_human_handoff", []string{"tab_id", "reason"}},
+}
+
+type argument struct {
+	property browser.Property
+	value    json.RawMessage
+	list     []string
+}
+
+func (a *argument) String() string   { return string(a.value) }
+func (a *argument) IsBoolFlag() bool { return a.property.Type == "boolean" }
+func (a *argument) Set(s string) error {
+	var value any
+	var err error
+	switch a.property.Type {
+	case "string":
+		if len(a.property.Enum) > 0 {
+			valid := false
+			for _, item := range a.property.Enum {
+				valid = valid || item == s
+			}
+			if !valid {
+				return fmt.Errorf("expected one of %s", strings.Join(a.property.Enum, ", "))
+			}
+		}
+		value = s
+	case "integer":
+		value, err = strconv.ParseInt(s, 10, 64)
+	case "number":
+		value, err = strconv.ParseFloat(s, 64)
+	case "boolean":
+		value, err = strconv.ParseBool(s)
+	case "array":
+		var items []string
+		if strings.HasPrefix(s, "[") && json.Unmarshal([]byte(s), &items) == nil {
+			return a.appendItems(items...)
+		}
+		return a.appendItems(s)
+	case "object":
+		var object map[string]json.RawMessage
+		if err := json.Unmarshal([]byte(s), &object); err != nil || object == nil {
+			return errors.New("expected a JSON object")
+		}
+		for _, key := range a.property.Required {
+			if object[key] == nil {
+				return fmt.Errorf("missing %s", key)
+			}
+		}
+		value = object
+	}
+	if err != nil {
+		return err
+	}
+	a.value, err = json.Marshal(value)
+	return err
+}
+
+func (a *argument) appendItems(items ...string) error {
+	if a.list == nil {
+		a.list = []string{}
+	}
+	a.list = append(a.list, items...)
+	var err error
+	a.value, err = json.Marshal(a.list)
+	return err
+}
+
+func commandArgs(fs *flag.FlagSet, args []string, cmd command, tool browser.Tool) (map[string]json.RawMessage, string, error) {
+	fields := make(map[string]*argument)
+	for key, property := range tool.InputSchema.Properties {
+		if key == "session_id" {
+			continue
+		}
+		name := strings.ReplaceAll(key, "_", "-")
+		arg := &argument{property: property}
+		fields[key] = arg
+		description := property.Type
+		if property.Type == "array" {
+			description = "Repeat this flag or pass a JSON array"
+		}
+		fs.Var(arg, name, description)
+	}
+	for alias, key := range map[string]string{"tab": "tab_id", "path": "paths", "asset-id": "asset_ids", "origin": "allowed_origins"} {
+		if arg := fields[key]; arg != nil {
+			canonical := "--" + strings.ReplaceAll(key, "_", "-")
+			if arg.property.Type == "array" {
+				fs.Func(alias, "Append one item to "+canonical, func(item string) error {
+					return arg.appendItems(item)
+				})
+			} else {
+				fs.Var(arg, alias, "Alias for "+canonical)
+			}
+		}
+	}
+	var output string
+	if tool.Name == "screenshot" {
+		fs.StringVar(&output, "o", "", "Write the decoded image to this path")
+	}
+	if err := parseFlags(fs, args); err != nil {
+		return nil, "", err
+	}
+	positional := fs.Args()
+	for _, key := range cmd.positional {
+		if len(positional) == 0 {
+			break
+		}
+		if arg := fields[key]; arg.value == nil {
+			if err := arg.Set(positional[0]); err != nil {
+				return nil, "", fmt.Errorf("%s: %w", key, err)
+			}
+			positional = positional[1:]
+		}
+	}
+	if len(positional) != 0 {
+		return nil, "", fmt.Errorf("unexpected positional argument %q", positional[0])
+	}
+	params := make(map[string]json.RawMessage)
+	for key, arg := range fields {
+		if arg.value != nil {
+			params[key] = arg.value
+		}
+	}
+	for _, key := range tool.InputSchema.Required {
+		if params[key] == nil {
+			return nil, "", fmt.Errorf("missing --%s", strings.ReplaceAll(key, "_", "-"))
+		}
+	}
+	return params, output, nil
+}

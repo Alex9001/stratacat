@@ -1,0 +1,682 @@
+export const AGENT_PROTOCOL_VERSION = "1.0";
+export const AGENT_SOCKET_MAX_PATH_BYTES = 103;
+export const AGENT_SOCKET_PATH_BUDGET = 28;
+export const DEFAULT_NDJSON_MAX_LINE_BYTES = 1024 * 1024;
+
+export const RPC_METHODS = Object.freeze([
+  "auth",
+  "brands.list",
+  "session.start",
+  "session.status",
+  "session.stop",
+  "tab.open",
+  "tab.list",
+  "tab.close",
+  "tab.navigate",
+  "page.snapshot",
+  "page.screenshot",
+  "input.click",
+  "input.hover",
+  "input.drag",
+  "input.scroll",
+  "input.fill",
+  "input.insert_text",
+  "input.press_key",
+  "input.select_option",
+  "file.stage",
+  "file.upload",
+  "page.wait_for",
+  "dialog.handle",
+  "handoff.request",
+]);
+
+export const CONTROL_LANE_METHODS = Object.freeze([
+  "dialog.handle",
+  "session.status",
+  "session.stop",
+]);
+
+export const AGENT_CAPABILITIES = Object.freeze(
+  RPC_METHODS.filter((method) => method !== "auth"),
+);
+
+const encoder = new TextEncoder();
+const decoder = new TextDecoder("utf-8", { fatal: true });
+
+export function utf8ByteLength(value) {
+  return encoder.encode(String(value ?? "")).length;
+}
+
+function isObject(value) {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function normalizePathSlashes(path) {
+  return String(path ?? "").replace(/\\+/g, "/").replace(/\/{2,}/g, "/");
+}
+
+function stripTrailingSlashes(path) {
+  const normalized = normalizePathSlashes(path).replace(/\/+$/u, "");
+  return normalized || "/";
+}
+
+function joinPosix(directory, leaf) {
+  const base = stripTrailingSlashes(directory);
+  return (base === "/" ? "" : base) + "/" + leaf;
+}
+
+function safeProfileHash8(profileHash) {
+  const cleaned = String(profileHash ?? "")
+    .toLowerCase()
+    .replace(/[^a-z0-9]/g, "x");
+  return (cleaned + "00000000").slice(0, 8);
+}
+
+function safeUint(value, fallback = 0) {
+  const numeric = Number(value);
+  return Number.isSafeInteger(numeric) && numeric >= 0 ? numeric : fallback;
+}
+
+/**
+ * Compute the private Unix-domain-socket layout used by the native agent.
+ *
+ * NSPR exposes PRNetAddr.local.path as a fixed 104-byte buffer including the
+ * terminating NUL, so every pathname used here must fit in 103 UTF-8 bytes.
+ * The caller supplied runtime directory is preferred, but the conservative
+ * 28-byte leaf budget from the protocol is enforced before the socket is
+ * created. If it does not fit, the short per-user /tmp fallback is used.
+ */
+export function computeAgentSocketLayout({
+  runtimeDir = "",
+  uid = 0,
+  profileHash = "",
+  pid = 0,
+} = {}) {
+  const numericUid = safeUint(uid, 0);
+  const numericPid = safeUint(pid, 0);
+  const hash8 = safeProfileHash8(profileHash);
+  const socketName = `${hash8}-${numericPid}.sock`;
+  const discoveryName = `${hash8}-${numericPid}.json`;
+  const absoluteRuntime = typeof runtimeDir === "string" && runtimeDir.startsWith("/");
+  const preferredRuntime = stripTrailingSlashes(typeof runtimeDir === "string" ? runtimeDir : "/");
+  const preferredDirectory = joinPosix(preferredRuntime, "bb");
+  const fallbackDirectory = `/tmp/bb-${numericUid}`;
+
+  let directory = preferredDirectory;
+  let usedFallback = false;
+  // The protocol budget leaves room for the slash, profile hash, pid, suffix,
+  // and future-proofing of very large pids. It is deliberately stricter than
+  // measuring only the current leaf name.
+  if (!absoluteRuntime || utf8ByteLength(directory) + AGENT_SOCKET_PATH_BUDGET > AGENT_SOCKET_MAX_PATH_BYTES) {
+    directory = fallbackDirectory;
+    usedFallback = true;
+  }
+
+  let socketPath = joinPosix(directory, socketName);
+  let discoveryPath = joinPosix(directory, discoveryName);
+  if (
+    utf8ByteLength(socketPath) > AGENT_SOCKET_MAX_PATH_BYTES ||
+    utf8ByteLength(discoveryPath) > AGENT_SOCKET_MAX_PATH_BYTES
+  ) {
+    if (!usedFallback) {
+      directory = fallbackDirectory;
+      usedFallback = true;
+      socketPath = joinPosix(directory, socketName);
+      discoveryPath = joinPosix(directory, discoveryName);
+    }
+  }
+
+  const socketPathBytes = utf8ByteLength(socketPath);
+  const discoveryPathBytes = utf8ByteLength(discoveryPath);
+  if (
+    socketPathBytes > AGENT_SOCKET_MAX_PATH_BYTES ||
+    discoveryPathBytes > AGENT_SOCKET_MAX_PATH_BYTES
+  ) {
+    throw new RangeError(
+      `Agent socket path exceeds ${AGENT_SOCKET_MAX_PATH_BYTES} UTF-8 bytes`,
+    );
+  }
+
+  return Object.freeze({
+    version: 1,
+    uid: numericUid,
+    pid: numericPid,
+    profileHash: String(profileHash ?? ""),
+    profileHash8: hash8,
+    runtimeDirectory: preferredRuntime,
+    directory,
+    preferredDirectory,
+    fallbackDirectory,
+    usedFallback,
+    socketName,
+    discoveryName,
+    socketPath,
+    discoveryPath,
+    socketFile: socketPath,
+    discoveryFile: discoveryPath,
+    socketPathBytes,
+    discoveryPathBytes,
+    maxPathBytes: AGENT_SOCKET_MAX_PATH_BYTES,
+  });
+}
+
+function parseUrl(value) {
+  if (value instanceof URL) {
+    return value;
+  }
+  if (typeof value !== "string" || !value.trim()) {
+    return null;
+  }
+  try {
+    return new URL(value.trim());
+  } catch {
+    return null;
+  }
+}
+
+export function isExplicitlyBlockedUrl(value) {
+  const url = parseUrl(value);
+  if (!url) {
+    return true;
+  }
+  return url.href !== "about:blank" && !["http:", "https:"].includes(url.protocol);
+}
+
+export function isNavigableAgentUrl(value) {
+  return !isExplicitlyBlockedUrl(value);
+}
+
+export function normalizeAllowedOrigin(pattern) {
+  if (typeof pattern !== "string") {
+    return null;
+  }
+  const trimmed = pattern.trim();
+  if (trimmed === "*") {
+    return "*";
+  }
+  if (!/^https?:\/\/[^/?#@*\\\s]+\/?$/iu.test(trimmed)) {
+    return null;
+  }
+  return parseUrl(trimmed)?.origin ?? null;
+}
+
+export function normalizeAllowedOrigins(patterns = []) {
+  return Array.isArray(patterns)
+    ? [...new Set(patterns.map(normalizeAllowedOrigin).filter(Boolean))]
+    : [];
+}
+
+export function isOriginAllowed(value, allowedOrigins = []) {
+  const url = parseUrl(value);
+  if (!url) {
+    return false;
+  }
+  if (url.href === "about:blank") {
+    return true;
+  }
+  if (url.protocol !== "http:" && url.protocol !== "https:") {
+    return false;
+  }
+  const origins = normalizeAllowedOrigins(allowedOrigins);
+  return origins.includes("*") || origins.includes(url.origin);
+}
+
+export function isRedirectAllowed(fromUrl, toUrl, allowedOrigins = []) {
+  return isOriginAllowed(fromUrl, allowedOrigins) &&
+    isOriginAllowed(toUrl, allowedOrigins);
+}
+
+export class NdjsonFrameError extends Error {
+  constructor(code, message, details = {}) {
+    super(message);
+    this.name = "NdjsonFrameError";
+    this.code = code;
+    Object.assign(this, details);
+  }
+}
+
+function bytesFromChunk(chunk) {
+  if (typeof chunk === "string") {
+    return encoder.encode(chunk);
+  }
+  if (chunk instanceof Uint8Array) {
+    return chunk;
+  }
+  if (chunk instanceof ArrayBuffer) {
+    return new Uint8Array(chunk);
+  }
+  if (ArrayBuffer.isView(chunk)) {
+    return new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength);
+  }
+  throw new TypeError("NDJSON chunks must be strings or byte arrays");
+}
+
+export class NdjsonFramer {
+  constructor({ maxLineBytes = DEFAULT_NDJSON_MAX_LINE_BYTES } = {}) {
+    if (!Number.isSafeInteger(maxLineBytes) || maxLineBytes < 1) {
+      throw new RangeError("maxLineBytes must be a positive integer");
+    }
+    this.maxLineBytes = maxLineBytes;
+    this._pending = new Uint8Array(Math.min(4096, maxLineBytes + 1));
+    this.bytesBuffered = 0;
+  }
+
+  get pendingBytes() {
+    return this.bytesBuffered;
+  }
+
+  reset() {
+    this.bytesBuffered = 0;
+  }
+
+  push(chunk) {
+    const bytes = bytesFromChunk(chunk);
+    const frames = [];
+    let start = 0;
+    while (start < bytes.length) {
+      const newline = bytes.indexOf(10, start);
+      const end = newline === -1 ? bytes.length : newline;
+      const size = this.bytesBuffered + end - start;
+      const last = end > start ? bytes[end - 1] : this._pending[this.bytesBuffered - 1];
+      if (size > this.maxLineBytes + (last === 13 ? 1 : 0)) {
+        this.reset();
+        throw new NdjsonFrameError("NDJSON_LINE_TOO_LONG", "NDJSON line exceeds byte limit");
+      }
+      if (size > this._pending.length) {
+        const capacity = Math.min(this.maxLineBytes + 1, Math.max(size, this._pending.length * 2));
+        const buffer = new Uint8Array(capacity);
+        buffer.set(this._pending.subarray(0, this.bytesBuffered));
+        this._pending = buffer;
+      }
+      this._pending.set(bytes.subarray(start, end), this.bytesBuffered);
+      this.bytesBuffered = size;
+      if (newline === -1) {
+        break;
+      }
+      frames.push(...this.end());
+      start = newline + 1;
+    }
+    return frames;
+  }
+
+  feed(chunk) {
+    return this.push(chunk);
+  }
+
+  end({ allowPartial = true } = {}) {
+    if (!this.bytesBuffered) {
+      return [];
+    }
+    if (!allowPartial) {
+      const length = this.bytesBuffered;
+      this.reset();
+      throw new NdjsonFrameError(
+        "NDJSON_TRUNCATED_FRAME",
+        "Stream ended in the middle of an NDJSON frame",
+        { bufferedBytes: length },
+      );
+    }
+    let line = this._pending.subarray(0, this.bytesBuffered);
+    if (line.length && line[line.length - 1] === 0x0d) {
+      line = line.subarray(0, -1);
+    }
+    this.reset();
+    return line.length ? [this._parseLine(line)] : [];
+  }
+
+  _parseLine(bytes) {
+    let text;
+    try {
+      text = decoder.decode(bytes);
+    } catch (cause) {
+      throw new NdjsonFrameError(
+        "NDJSON_INVALID_UTF8",
+        "NDJSON frame is not valid UTF-8",
+        { cause },
+      );
+    }
+    try {
+      return JSON.parse(text);
+    } catch (cause) {
+      throw new NdjsonFrameError(
+        "NDJSON_INVALID_JSON",
+        "NDJSON frame is not valid JSON",
+        { cause },
+      );
+    }
+  }
+
+  static encode(value) {
+    return JSON.stringify(value) + "\n";
+  }
+}
+
+export function encodeNdjsonFrame(value) {
+  return NdjsonFramer.encode(value);
+}
+
+export function parseFrameRef(ref) {
+  const match = /^@f(\d+)e(\d+)$/u.exec(String(ref ?? ""));
+  if (!match) {
+    return null;
+  }
+  const frameIndex = Number(match[1]);
+  const elementIndex = Number(match[2]);
+  if (!Number.isSafeInteger(frameIndex) || !Number.isSafeInteger(elementIndex)) {
+    return null;
+  }
+  return { frameIndex, elementIndex };
+}
+
+export function parseFrameRefOrThrow(ref) {
+  const parsed = parseFrameRef(ref);
+  if (!parsed) {
+    throw new TypeError(`Invalid frame-qualified element ref: ${String(ref)}`);
+  }
+  return parsed;
+}
+
+export function formatFrameRef(frameIndex, elementIndex) {
+  if (
+    !Number.isSafeInteger(Number(frameIndex)) ||
+    !Number.isSafeInteger(Number(elementIndex)) ||
+    Number(frameIndex) < 0 ||
+    Number(elementIndex) < 0
+  ) {
+    throw new RangeError("Frame and element indexes must be non-negative integers");
+  }
+  return `@f${Number(frameIndex)}e${Number(elementIndex)}`;
+}
+
+export class RpcValidationError extends Error {
+  constructor(message, code = -32602, details = {}) {
+    super(message);
+    this.name = "RpcValidationError";
+    this.code = code;
+    Object.assign(this, details);
+  }
+}
+
+export function isRpcMethod(method) {
+  return RPC_METHODS.includes(String(method ?? ""));
+}
+
+export function isControlLaneMethod(method) {
+  return CONTROL_LANE_METHODS.includes(String(method ?? ""));
+}
+
+export function validateRpcRequest(frame) {
+  const errors = [];
+  if (!isObject(frame)) {
+    errors.push("request must be an object");
+    return { ok: false, errors, value: null };
+  }
+  if (frame.jsonrpc !== "2.0") {
+    errors.push('jsonrpc must be "2.0"');
+  }
+  if (typeof frame.method !== "string" || !frame.method) {
+    errors.push("method must be a non-empty string");
+  }
+  if (
+    Object.hasOwn(frame, "params") &&
+    frame.params !== undefined &&
+    !isObject(frame.params)
+  ) {
+    errors.push("params must be an object when present");
+  }
+  if (
+    Object.hasOwn(frame, "id") &&
+    frame.id !== null &&
+    !["string", "number"].includes(typeof frame.id)
+  ) {
+    errors.push("id must be a string, number, or null");
+  }
+  return {
+    ok: errors.length === 0,
+    errors,
+    value: errors.length
+      ? null
+      : {
+          jsonrpc: "2.0",
+          id: Object.hasOwn(frame, "id") ? frame.id : undefined,
+          method: frame.method,
+          params: isObject(frame.params) ? frame.params : {},
+          notification: !Object.hasOwn(frame, "id"),
+        },
+  };
+}
+
+function requireString(params, key, errors, { allowEmpty = false } = {}) {
+  if (typeof params[key] !== "string" || (!allowEmpty && !params[key])) {
+    errors.push(`${key} must be a non-empty string`);
+  }
+}
+
+function optionalString(params, key, errors) {
+  if (params[key] != null && typeof params[key] !== "string") {
+    errors.push(`${key} must be a string`);
+  }
+}
+
+function optionalNumber(params, key, errors, { min = -Infinity, integer = false } = {}) {
+  if (params[key] == null) {
+    return;
+  }
+  const numeric = params[key];
+  if (!Number.isFinite(numeric) || numeric < min || (integer && !Number.isInteger(numeric))) {
+    errors.push(`${key} must be a${integer ? "n integer" : " number"} >= ${min}`);
+  }
+}
+
+function validateSessionAndTab(params, errors, { tab = false } = {}) {
+  requireString(params, "session_id", errors);
+  if (tab) {
+    requireString(params, "tab_id", errors);
+  }
+}
+
+export const DOCUMENT_WAIT_STATES = Object.freeze(["loading", "interactive", "complete"]);
+const ELEMENT_WAIT_STATES = [
+  "attached", "detached", "visible", "hidden", "enabled", "disabled", "checked", "editable",
+];
+
+export function validateRpcParams(method, params = {}) {
+  const errors = [];
+  if (!isObject(params)) {
+    return { ok: false, errors: ["params must be an object"] };
+  }
+  for (const key of ["ref", "scope_ref", "from_ref", "to_ref"]) {
+    if (params[key] != null && !parseFrameRef(params[key])) {
+      errors.push(`${key} must be a frame-qualified element reference`);
+    }
+  }
+  switch (method) {
+    case "auth":
+      requireString(params, "token", errors);
+      break;
+    case "brands.list":
+      break;
+    case "session.start":
+      requireString(params, "brand", errors);
+      if (
+        params.allowed_origins != null &&
+        (!Array.isArray(params.allowed_origins) ||
+          params.allowed_origins.some((origin) => typeof origin !== "string"))
+      ) {
+        errors.push("allowed_origins must be an array of strings");
+      }
+      optionalNumber(params, "ttl_ms", errors, { min: 1, integer: true });
+      optionalString(params, "client_name", errors);
+      break;
+    case "session.status":
+    case "session.stop":
+    case "tab.list":
+      requireString(params, "session_id", errors);
+      break;
+    case "tab.open":
+      requireString(params, "session_id", errors);
+      requireString(params, "url", errors);
+      if (params.viewport != null) {
+        if (!isObject(params.viewport)) {
+          errors.push("viewport must be an object");
+        } else {
+          optionalNumber(params.viewport, "width", errors, { min: 1, integer: true });
+          optionalNumber(params.viewport, "height", errors, { min: 1, integer: true });
+        }
+      }
+      break;
+    case "tab.close":
+      validateSessionAndTab(params, errors, { tab: true });
+      break;
+    case "tab.navigate": {
+      validateSessionAndTab(params, errors, { tab: true });
+      const action = params.action ?? "goto";
+      if (!["goto", "back", "forward", "reload"].includes(action)) {
+        errors.push('action must be "goto", "back", "forward", or "reload"');
+      }
+      if (action === "goto") {
+        requireString(params, "url", errors);
+      }
+      break;
+    }
+    case "page.screenshot":
+      if (params.format != null && !["png", "webp"].includes(params.format)) {
+        errors.push("format must be png or webp");
+      }
+      validateSessionAndTab(params, errors, { tab: true });
+      break;
+    case "page.snapshot":
+      validateSessionAndTab(params, errors, { tab: true });
+      break;
+    case "input.scroll":
+      validateSessionAndTab(params, errors, { tab: true });
+      if ((params.x != null || params.y != null) &&
+          (!Number.isFinite(params.x) || !Number.isFinite(params.y))) {
+        errors.push("scroll coordinates must include finite x and y");
+      }
+      break;
+    case "input.click":
+    case "input.hover":
+      validateSessionAndTab(params, errors, { tab: true });
+      if (params.ref == null && (!Number.isFinite(params.x) || !Number.isFinite(params.y))) {
+        errors.push("a ref or x/y coordinates are required");
+      }
+      break;
+    case "input.drag":
+      validateSessionAndTab(params, errors, { tab: true });
+      if (
+        params.from_ref == null &&
+        (!Number.isFinite(params.from_x) || !Number.isFinite(params.from_y))
+      ) {
+        errors.push("from_ref or from_x/from_y are required");
+      }
+      if (
+        params.to_ref == null &&
+        (!Number.isFinite(params.to_x) || !Number.isFinite(params.to_y))
+      ) {
+        errors.push("to_ref or to_x/to_y are required");
+      }
+      break;
+    case "input.fill":
+      if (typeof params.text !== "string") {
+        errors.push("text must be a string");
+      }
+      validateSessionAndTab(params, errors, { tab: true });
+      requireString(params, "ref", errors);
+      break;
+    case "input.select_option":
+      if ([params.value, params.label, params.index, params.values].every(value => value == null)) {
+        errors.push("option selector is required");
+      }
+      validateSessionAndTab(params, errors, { tab: true });
+      requireString(params, "ref", errors);
+      break;
+    case "input.insert_text":
+      validateSessionAndTab(params, errors, { tab: true });
+      if (typeof params.text !== "string") {
+        errors.push("text must be a string");
+      }
+      break;
+    case "input.press_key":
+      validateSessionAndTab(params, errors, { tab: true });
+      requireString(params, "key", errors);
+      break;
+    case "file.stage":
+      requireString(params, "session_id", errors);
+      requireString(params, "path", errors);
+      break;
+    case "file.upload":
+      if (![params.paths, params.asset_ids].some(items => Array.isArray(items) && items.length)) {
+        errors.push("paths or asset_ids are required");
+      }
+      for (const items of [params.paths, params.asset_ids]) {
+        if (items != null && (!Array.isArray(items) || items.some(item => typeof item !== "string" || !item))) {
+          errors.push("upload paths and asset IDs must be arrays of non-empty strings");
+        }
+      }
+      validateSessionAndTab(params, errors, { tab: true });
+      requireString(params, "ref", errors);
+      break;
+    case "page.wait_for": {
+      validateSessionAndTab(params, errors, { tab: true });
+      const { ref, state, text, url_pattern, value } = params;
+      if ([ref, state, text, url_pattern, value].every(criterion => criterion == null)) {
+        errors.push("wait_for requires a wait criterion");
+      }
+      for (const key of ["text", "url_pattern"]) {
+        if (params[key] != null) {
+          requireString(params, key, errors);
+        }
+      }
+      optionalString(params, "value", errors);
+      if (state != null && !DOCUMENT_WAIT_STATES.includes(state) && !ELEMENT_WAIT_STATES.includes(state)) {
+        errors.push("unknown wait state");
+      }
+      if ((value != null || ELEMENT_WAIT_STATES.includes(state)) && !ref) {
+        errors.push("element waits require a ref");
+      }
+      optionalNumber(params, "timeout_ms", errors, { min: 1, integer: true });
+      break;
+    }
+    case "dialog.handle":
+      validateSessionAndTab(params, errors, { tab: true });
+      if (typeof params.accept !== "boolean") {
+        errors.push("accept must be a boolean");
+      }
+      break;
+    case "handoff.request":
+      validateSessionAndTab(params, errors, { tab: true });
+      requireString(params, "reason", errors);
+      optionalNumber(params, "timeout_ms", errors, { min: 1, integer: true });
+      break;
+    default:
+      if (!isRpcMethod(method)) {
+        errors.push(`unknown method: ${String(method)}`);
+      }
+  }
+  return { ok: errors.length === 0, errors };
+}
+
+export function assertRpcParams(method, params = {}) {
+  const validation = validateRpcParams(method, params);
+  if (!validation.ok) {
+    throw new RpcValidationError(validation.errors.join("; "));
+  }
+  return params;
+}
+
+export function makeRpcError(code, message, data = undefined) {
+  const error = { code, message: String(message ?? "RPC error") };
+  if (data !== undefined) {
+    error.data = data;
+  }
+  return error;
+}
+
+export function makeRpcResult(id, result) {
+  return { jsonrpc: "2.0", id, result };
+}
+
+export function makeRpcErrorResponse(id, code, message, data = undefined) {
+  return { jsonrpc: "2.0", id, error: makeRpcError(code, message, data) };
+}

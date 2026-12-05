@@ -1,0 +1,2045 @@
+diff --git a/docshell/base/BrowsingContext.cpp b/docshell/base/BrowsingContext.cpp
+index 3194d43..fd2c2f7 100644
+--- a/docshell/base/BrowsingContext.cpp
++++ b/docshell/base/BrowsingContext.cpp
+@@ -382,6 +382,8 @@ BrowsingContext::FieldValues BrowsingContext::ComputeInitialFields(
+     fields.Get<IDX_IPAddressSpace>() = inherit->GetIPAddressSpace();
+     fields.Get<IDX_ParentalControlsEnabled>() =
+         inherit->GetParentalControlsEnabled();
++    fields.Get<IDX_AgentJobOwnerId>() =
++        inherit->GetEffectiveAgentJobOwnerId();
+   }
+
+   if (aOpener) {
+@@ -3906,6 +3908,34 @@ auto BrowsingContext::CanSet(FieldIndex<IDX_UserAgentOverride>,
+   return LegacyRevertIfNotOwningOrParentProcess(aSource);
+ }
+
++auto BrowsingContext::CanSet(FieldIndex<IDX_AgentJobOwnerId>,
++                             const uint64_t& aValue, ContentParent* aSource)
++    -> CanSetResult {
++  // Parent-process chrome establishes or clears an agent lease.  Replicated
++  // descendants may carry the same value, but a content process must never
++  // mint or change a lease by itself.
++  if (XRE_IsParentProcess() && !aSource) {
++    return CanSetResult::Allow;
++  }
++  return aValue == GetAgentJobOwnerId() ? CanSetResult::Allow
++                                        : CanSetResult::Deny;
++}
++
++void BrowsingContext::DidSet(FieldIndex<IDX_AgentJobOwnerId>,
++                             uint64_t aOldValue) {
++  if (!XRE_IsContentProcess() || !IsTop() ||
++      aOldValue == GetAgentJobOwnerId()) {
++    return;
++  }
++
++  // The top-level lease also controls visibility in out-of-process subframes.
++  PreOrderWalk([](BrowsingContext* aContext) {
++    if (RefPtr<Document> doc = aContext->GetExtantDocument()) {
++      doc->UpdateVisibilityState();
++    }
++  });
++}
++
+ auto BrowsingContext::CanSet(FieldIndex<IDX_PlatformOverride>,
+                              const nsString& aPlatform, ContentParent* aSource)
+     -> CanSetResult {
+diff --git a/docshell/base/BrowsingContext.h b/docshell/base/BrowsingContext.h
+index 57d221e..22c1450 100644
+--- a/docshell/base/BrowsingContext.h
++++ b/docshell/base/BrowsingContext.h
+@@ -356,7 +356,8 @@ struct EmbedderColorSchemes {
+   /* True if this is a content browsing context whose page has an open         \
+      Document Picture-in-Picture window */                                     \
+   FIELD(ControlsDocumentPiP, bool,                                             \
+-        {.mTopOnly = true, .mCanSet = CanSet::Custom})
++        {.mTopOnly = true, .mCanSet = CanSet::Custom})                         \
++  FIELD(AgentJobOwnerId, uint64_t, {.mCanSet = CanSet::Custom})
+
+ #define NS_DOM_BROWSINGCONTEXT_IID \
+   {0x5059a6aa, 0xf09, 0x415c, {0x89, 0xbd, 0x63, 0xfd, 0xe5, 0xab, 0x1a, 0x66}};
+@@ -763,6 +764,8 @@ class BrowsingContext : public nsILoadContext,
+
+   uint64_t BrowserId() const { return GetBrowserId(); }
+
++  uint64_t AgentJobOwnerId() const { return GetAgentJobOwnerId(); }
++
+   bool IsLoading();
+
+   void GetEmbedderElementType(nsString& aElementType) {
+@@ -1216,6 +1219,10 @@ class BrowsingContext : public nsILoadContext,
+   void LocationCreated(dom::Location* aLocation);
+   void ClearCachedValuesOfLocations();
+
++  uint64_t GetEffectiveAgentJobOwnerId() const {
++    return Top()->GetAgentJobOwnerId();
++  }
++
+   void ConsumeHistoryActivation();
+   void SynchronizeNavigationAPIState(nsIStructuredCloneContainer* aState);
+
+@@ -1466,6 +1473,10 @@ class BrowsingContext : public nsILoadContext,
+   bool CanSet(FieldIndex<IDX_BrowserId>, const uint64_t& aValue,
+               ContentParent* aSource);
+
++  CanSetResult CanSet(FieldIndex<IDX_AgentJobOwnerId>,
++                      const uint64_t& aValue, ContentParent* aSource);
++  void DidSet(FieldIndex<IDX_AgentJobOwnerId>, uint64_t aOldValue);
++
+   bool CanSet(FieldIndex<IDX_PendingInitialization>, bool aNewValue,
+               ContentParent* aSource);
+
+diff --git a/docshell/base/BrowsingContextGroup.cpp b/docshell/base/BrowsingContextGroup.cpp
+index fc32e91..1784f8f 100644
+--- a/docshell/base/BrowsingContextGroup.cpp
++++ b/docshell/base/BrowsingContextGroup.cpp
+@@ -142,7 +142,8 @@ void BrowsingContextGroup::EnsureHostProcess(ContentParent* aProcess) {
+   // wrong that we ever might do AddBrowsingContextGroup if aProcess->IsDead().
+   if (aProcess->IsDead() ||
+       mHosts.WithEntryHandle(aProcess->GetRemoteType(), [&](auto&& entry) {
+-        if (entry) {
++        if (entry && entry.Data()->GetAgentJobOwnerId() ==
++                         aProcess->GetAgentJobOwnerId()) {
+           // We know from bug 1816025 that this happens quite often and we have
+           // bug 1815480 on file that should harden the entire flow. But in the
+           // meantime we can just live with NOT replacing the found host
+@@ -231,6 +232,9 @@ void BrowsingContextGroup::Subscribe(ContentParent* aProcess) {
+   // Send all of our contexts to the target content process.
+   (void)aProcess->SendRegisterBrowsingContextGroup(Id(), inits,
+                                                    useOriginAgentCluster);
++  if (aProcess->GetAgentJobOwnerId()) {
++    NotifyFocusedOrActiveBrowsingContextToProcess(aProcess);
++  }
+ }
+
+ void BrowsingContextGroup::Unsubscribe(ContentParent* aProcess) {
+@@ -665,15 +669,47 @@ bool BrowsingContextGroup::IsPotentiallyCrossOriginIsolated() {
+ void BrowsingContextGroup::NotifyFocusedOrActiveBrowsingContextToProcess(
+     ContentParent* aProcess) {
+   MOZ_DIAGNOSTIC_ASSERT(aProcess);
++
++  // Agent-owned processes use the parent process's per-job virtual focus
++  // coordinator.  Chrome's physical focus state describes the human user's
++  // window and must never be seeded into an agent document process.
++  if (const uint64_t agentJobOwnerId = aProcess->GetAgentJobOwnerId();
++      agentJobOwnerId && !aProcess->CanUseHumanFocus()) {
++    uint64_t focusedActionId = 0;
++    uint64_t activeActionId = 0;
++    RefPtr<BrowsingContext> focused =
++        ContentParent::GetAgentVirtualFocusedBrowsingContext(
++            agentJobOwnerId, &focusedActionId);
++    RefPtr<BrowsingContext> active =
++        ContentParent::GetAgentVirtualActiveBrowsingContext(
++            agentJobOwnerId, &activeActionId);
++    if (focused && focused->Group() != this) {
++      focused = nullptr;
++      focusedActionId = 0;
++    }
++    if (active && active->Group() != this) {
++      active = nullptr;
++      activeActionId = 0;
++    }
++
++    if (focused || active) {
++      (void)aProcess->SendSetupFocusedAndActive(
++          focused.get(), focusedActionId, active.get(), activeActionId);
++    }
++    return;
++  }
++
+   // If the focused or active BrowsingContexts belong in this group,
+   // tell the newly subscribed process.
+   if (nsFocusManager* fm = nsFocusManager::GetFocusManager()) {
+     BrowsingContext* focused = fm->GetFocusedBrowsingContextInChrome();
+-    if (focused && focused->Group() != this) {
++    if (focused && (focused->Group() != this ||
++                    !aProcess->CanUseHumanFocus(focused))) {
+       focused = nullptr;
+     }
+     BrowsingContext* active = fm->GetActiveBrowsingContextInChrome();
+-    if (active && active->Group() != this) {
++    if (active && (active->Group() != this ||
++                   !aProcess->CanUseHumanFocus(active))) {
+       active = nullptr;
+     }
+
+diff --git a/docshell/base/CanonicalBrowsingContext.cpp b/docshell/base/CanonicalBrowsingContext.cpp
+index 0b4c480..a72d0d4 100644
+--- a/docshell/base/CanonicalBrowsingContext.cpp
++++ b/docshell/base/CanonicalBrowsingContext.cpp
+@@ -305,6 +305,7 @@ void CanonicalBrowsingContext::ReplacedBy(
+   // SetWithoutSyncing can be used if context hasn't been attached.
+   Transaction txn;
+   txn.SetBrowserId(GetBrowserId());
++  txn.SetAgentJobOwnerId(GetAgentJobOwnerId());
+   txn.SetIsAppTab(GetIsAppTab());
+   txn.SetIsCaptivePortalTab(GetIsCaptivePortalTab());
+   txn.SetHasSiblings(GetHasSiblings());
+@@ -2815,7 +2816,9 @@ CanonicalBrowsingContext::ChangeRemoteness(
+
+   // Switching a subframe to be local within it's embedding process.
+   if (embedderBrowser &&
+-      aOptions.mRemoteType == embedderBrowser->Manager()->GetRemoteType()) {
++      aOptions.mRemoteType == embedderBrowser->Manager()->GetRemoteType() &&
++      embedderBrowser->Manager()->GetAgentJobOwnerId() ==
++          GetEffectiveAgentJobOwnerId()) {
+     MOZ_DIAGNOSTIC_ASSERT(
+         aPendingSwitchId,
+         "We always have a PendingSwitchId, except for print-preview loads, "
+@@ -2846,7 +2849,9 @@ CanonicalBrowsingContext::ChangeRemoteness(
+   RefPtr<ContentParent> existingProcess = GetContentParent();
+   if (existingProcess && !existingProcess->IsShuttingDown() &&
+       aOptions.mReplaceBrowsingContext &&
+-      aOptions.mRemoteType == existingProcess->GetRemoteType()) {
++      aOptions.mRemoteType == existingProcess->GetRemoteType() &&
++      existingProcess->GetAgentJobOwnerId() ==
++          GetEffectiveAgentJobOwnerId()) {
+     change->mContentParentKeepAlive =
+         existingProcess->AddKeepAlive(BrowserId());
+     change->ProcessLaunched();
+@@ -2873,7 +2878,8 @@ CanonicalBrowsingContext::ChangeRemoteness(
+           /* aGroup = */ finalGroup,
+           /* aPriority = */ hal::PROCESS_PRIORITY_FOREGROUND,
+           /* aPreferUsed = */ preferUsed,
+-          /* aBrowserId */ BrowserId());
++          /* aBrowserId */ BrowserId(),
++          GetEffectiveAgentJobOwnerId());
+   if (!change->mContentParentKeepAlive) {
+     change->Cancel(NS_ERROR_FAILURE);
+     return promise.forget();
+diff --git a/dom/base/Document.cpp b/dom/base/Document.cpp
+index 7e94d5c..d80e3d4 100644
+--- a/dom/base/Document.cpp
++++ b/dom/base/Document.cpp
+@@ -4750,6 +4750,11 @@ bool Document::HasFocus(ErrorResult& rv) const {
+     return false;
+   }
+
++  if (bc->GetEffectiveAgentJobOwnerId() != 0 && !XRE_IsParentProcess() &&
++      fm->IsSameOrAncestor(bc, fm->GetFocusedBrowsingContext())) {
++    return true;
++  }
++
+   if (!fm->IsInActiveWindow(bc)) {
+     return false;
+   }
+@@ -7591,6 +7596,11 @@ void Document::TakeVideoFrameRequestCallbacks(
+ }
+
+ bool Document::ShouldThrottleFrameRequests() const {
++  if (BrowsingContext* bc = GetBrowsingContext();
++      bc && bc->GetEffectiveAgentJobOwnerId() != 0) {
++    return false;
++  }
++
+   if (mStaticCloneCount > 0) {
+     // Even if we're not visible, a static clone may be, so run at full speed.
+     return false;
+@@ -17292,8 +17302,14 @@ VisibilityState Document::ComputeVisibilityState() const {
+   //     in some cases.
+   // 3)  Is our outer window background?  If so, we're hidden.
+   // Otherwise, we're visible.
+-  if (!IsVisible() || !mWindow || !mWindow->GetOuterWindow() ||
+-      mWindow->GetOuterWindow()->IsBackground()) {
++  if (!IsVisible() || !mWindow || !mWindow->GetOuterWindow()) {
++    return dom::VisibilityState::Hidden;
++  }
++  if (BrowsingContext* bc = GetBrowsingContext();
++      bc && bc->GetEffectiveAgentJobOwnerId() != 0) {
++    return dom::VisibilityState::Visible;
++  }
++  if (mWindow->GetOuterWindow()->IsBackground()) {
+     return dom::VisibilityState::Hidden;
+   }
+
+diff --git a/dom/base/nsFocusManager.cpp b/dom/base/nsFocusManager.cpp
+index 156c052..d753ce0 100644
+--- a/dom/base/nsFocusManager.cpp
++++ b/dom/base/nsFocusManager.cpp
+@@ -292,6 +292,12 @@ bool nsFocusManager::IsFocused(nsIContent* aContent) {
+ bool nsFocusManager::IsTestMode() { return sTestMode; }
+
+ bool nsFocusManager::IsInActiveWindow(BrowsingContext* aBC) const {
++  if (!aBC) {
++    return false;
++  }
++  if (!XRE_IsParentProcess() && aBC->GetEffectiveAgentJobOwnerId() != 0) {
++    return true;
++  }
+   RefPtr<BrowsingContext> top = aBC->Top();
+   if (XRE_IsParentProcess()) {
+     top = top->Canonical()->TopCrossChromeBoundary();
+@@ -1879,7 +1885,9 @@ Maybe<uint64_t> nsFocusManager::SetFocusInner(Element* aNewContent,
+     // to check if the new element is in the active window, compare the
+     // new root docshell for the new element with the active window's docshell.
+     isElementInActiveWindow =
+-        (GetActiveBrowsingContext() == newRootBrowsingContext);
++        GetActiveBrowsingContext() == newRootBrowsingContext ||
++        (newRootBrowsingContext &&
++         newRootBrowsingContext->GetEffectiveAgentJobOwnerId() != 0);
+   }
+
+   // Exit fullscreen if a website focuses another window
+@@ -2295,6 +2303,11 @@ bool nsFocusManager::IsWindowVisible(nsPIDOMWindowOuter* aWindow) {
+     return false;
+   }
+
++  if (!XRE_IsParentProcess() && aWindow->GetBrowsingContext() &&
++      aWindow->GetBrowsingContext()->GetEffectiveAgentJobOwnerId() != 0) {
++    return true;
++  }
++
+   nsCOMPtr<nsIDocShell> docShell = aWindow->GetDocShell();
+   nsCOMPtr<nsIBaseWindow> baseWin(do_QueryInterface(docShell));
+   if (!baseWin) {
+@@ -2508,8 +2521,10 @@ bool nsFocusManager::BlurImpl(BrowsingContext* aBrowsingContextToClear,
+     return true;
+   }
+
++  const bool hasActiveWindow =
++      GetActiveBrowsingContext() || IsInActiveWindow(focusedBrowsingContext);
+   const RefPtr<nsPresContext> focusedPresContext =
+-      GetActiveBrowsingContext() ? presShell->GetPresContext() : nullptr;
++      hasActiveWindow ? presShell->GetPresContext() : nullptr;
+   IMEStateManager::OnChangeFocus(focusedPresContext, nullptr,
+                                  GetFocusMoveActionCause(0));
+
+@@ -2577,7 +2592,7 @@ bool nsFocusManager::BlurImpl(BrowsingContext* aBrowsingContextToClear,
+     // if there is an active window, update commands. If there isn't an active
+     // window, then this was a blur caused by the active window being lowered,
+     // so there is no need to update the commands
+-    if (GetActiveBrowsingContext()) {
++    if (hasActiveWindow) {
+       window->UpdateCommands(u"focus"_ns);
+     }
+
+@@ -2588,14 +2603,14 @@ bool nsFocusManager::BlurImpl(BrowsingContext* aBrowsingContextToClear,
+
+   // if we are leaving the document or the window was lowered, make the caret
+   // invisible.
+-  if (aIsLeavingDocument || !GetActiveBrowsingContext()) {
++  if (aIsLeavingDocument || !hasActiveWindow) {
+     SetCaretVisible(presShell, false, nullptr);
+   }
+
+   RefPtr<AccessibleCaretEventHub> eventHub =
+       presShell->GetAccessibleCaretEventHub();
+   if (eventHub) {
+-    eventHub->NotifyBlur(aIsLeavingDocument || !GetActiveBrowsingContext());
++    eventHub->NotifyBlur(aIsLeavingDocument || !hasActiveWindow);
+   }
+
+   // at this point, it is expected that this window will be still be
+@@ -2651,8 +2666,8 @@ bool nsFocusManager::BlurImpl(BrowsingContext* aBrowsingContextToClear,
+     }
+
+     // check if a different window was focused
+-    result = (!GetFocusedBrowsingContext() && GetActiveBrowsingContext());
+-  } else if (GetActiveBrowsingContext()) {
++    result = (!GetFocusedBrowsingContext() && hasActiveWindow);
++  } else if (hasActiveWindow) {
+     // Otherwise, the blur of the element without blurring the document
+     // occurred normally. Call UpdateCaret to redisplay the caret at the right
+     // location within the document. This is needed to ensure that the caret
+@@ -5714,8 +5729,7 @@ bool nsFocusManager::CanSkipFocus(nsIContent* aContent) {
+     }
+   } else {
+     BrowsingContext* bc = aContent->OwnerDoc()->GetBrowsingContext();
+-    BrowsingContext* top = bc ? bc->Top() : nullptr;
+-    if (GetActiveBrowsingContext() != top) {
++    if (!IsInActiveWindow(bc)) {
+       nsPIDOMWindowOuter* outerWindow = aContent->OwnerDoc()->GetWindow();
+       if (outerWindow && outerWindow->GetFocusedElement() == aContent) {
+         return true;
+diff --git a/dom/chrome-webidl/BrowsingContext.webidl b/dom/chrome-webidl/BrowsingContext.webidl
+index d0508a8..25e085f 100644
+--- a/dom/chrome-webidl/BrowsingContext.webidl
++++ b/dom/chrome-webidl/BrowsingContext.webidl
+@@ -268,6 +268,9 @@ interface BrowsingContext {
+    */
+   [SetterThrows] attribute unsigned long long browserId;
+
++  // Non-zero when this browsing context is leased to an automated agent job.
++  [SetterThrows] attribute unsigned long long agentJobOwnerId;
++
+   [SetterThrows] attribute DisplayMode displayMode;
+
+   /**
+diff --git a/dom/clients/manager/ClientSource.cpp b/dom/clients/manager/ClientSource.cpp
+index cd99a97..64b2287 100644
+--- a/dom/clients/manager/ClientSource.cpp
++++ b/dom/clients/manager/ClientSource.cpp
+@@ -15,6 +15,7 @@
+ #include "mozilla/StorageAccess.h"
+ #include "mozilla/Try.h"
+ #include "mozilla/dom/BlobURLProtocolHandler.h"
++#include "mozilla/dom/BrowsingContext.h"
+ #include "mozilla/dom/ClientIPCTypes.h"
+ #include "mozilla/dom/ContentChild.h"
+ #include "mozilla/dom/DOMMozPromiseRequestHolder.h"
+@@ -552,7 +553,10 @@ RefPtr<ClientOpPromise> ClientSource::Focus(const ClientFocusArgs& aArgs) {
+     inner = GetInnerWindow();
+   }
+
+-  nsFocusManager::FocusWindow(outer, aArgs.callerType());
++  if (!outer->GetBrowsingContext() ||
++      outer->GetBrowsingContext()->GetEffectiveAgentJobOwnerId() == 0) {
++    nsFocusManager::FocusWindow(outer, aArgs.callerType());
++  }
+
+   Result<ClientState, ErrorResult> state =
+       [&]() -> Result<ClientState, ErrorResult> {
+diff --git a/dom/ipc/BrowserBridgeParent.cpp b/dom/ipc/BrowserBridgeParent.cpp
+index 2af6d4e..878216c 100644
+--- a/dom/ipc/BrowserBridgeParent.cpp
++++ b/dom/ipc/BrowserBridgeParent.cpp
+@@ -74,8 +74,12 @@ nsresult BrowserBridgeParent::InitWithProcess(
+   browsingContext->Group()->EnsureHostProcess(aContentParent);
+   browsingContext->SetOwnerProcessId(aContentParent->ChildID());
+
+-  browsingContext->Group()->NotifyFocusedOrActiveBrowsingContextToProcess(
+-      aContentParent);
++  // A pinned process can host human frames after takeover. Seed their
++  // focus once the frame's current process association is established.
++  if (aContentParent->CanUseHumanFocus(browsingContext)) {
++    browsingContext->Group()->NotifyFocusedOrActiveBrowsingContextToProcess(
++        aContentParent);
++  }
+
+   // Construct the BrowserParent object for our subframe.
+   auto browserParent = MakeRefPtr<BrowserParent>(
+@@ -258,12 +262,18 @@ IPCResult BrowserBridgeParent::RecvWillChangeProcess() {
+ }
+
+ IPCResult BrowserBridgeParent::RecvActivate(uint64_t aActionId) {
++  if (mBrowserParent->IsAgentIsolated()) {
++    return IPC_OK();
++  }
+   mBrowserParent->Activate(aActionId);
+   return IPC_OK();
+ }
+
+ IPCResult BrowserBridgeParent::RecvDeactivate(const bool& aWindowLowering,
+                                               uint64_t aActionId) {
++  if (mBrowserParent->IsAgentIsolated()) {
++    return IPC_OK();
++  }
+   mBrowserParent->Deactivate(aWindowLowering, aActionId);
+   return IPC_OK();
+ }
+diff --git a/dom/ipc/BrowserParent.cpp b/dom/ipc/BrowserParent.cpp
+index c2f91d3..7e88e71 100644
+--- a/dom/ipc/BrowserParent.cpp
++++ b/dom/ipc/BrowserParent.cpp
+@@ -933,6 +933,10 @@ mozilla::ipc::IPCResult BrowserParent::RecvMoveFocus(
+     return IPC_OK();
+   }
+
++  if (IsAgentIsolated()) {
++    return IPC_OK();
++  }
++
+   RefPtr<nsFocusManager> fm = nsFocusManager::GetFocusManager();
+   if (fm) {
+     RefPtr<Element> dummy;
+@@ -1266,17 +1270,24 @@ void BrowserParent::HandleAccessKey(const WidgetKeyboardEvent& aEvent,
+   }
+ }
+
++bool BrowserParent::IsAgentIsolated() const {
++  return mBrowsingContext &&
++         mBrowsingContext->GetEffectiveAgentJobOwnerId() != 0;
++}
++
+ void BrowserParent::Activate(uint64_t aActionId) {
+   LOGBROWSERFOCUS(("Activate %p actionid: %" PRIu64, this, aActionId));
+   if (!mIsDestroyed) {
+-    SetTopLevelWebFocus(this);  // Intentionally inside "if"
++    if (!IsAgentIsolated()) {
++      SetTopLevelWebFocus(this);  // Intentionally inside "if"
++    }
+     (void)SendActivate(aActionId);
+   }
+ }
+
+ void BrowserParent::Deactivate(bool aWindowLowering, uint64_t aActionId) {
+   LOGBROWSERFOCUS(("Deactivate %p actionid: %" PRIu64, this, aActionId));
+-  if (!aWindowLowering) {
++  if (!aWindowLowering && !IsAgentIsolated()) {
+     UnsetTopLevelWebFocus(this);  // Intentionally outside the next "if"
+   }
+   if (!mIsDestroyed) {
+@@ -2194,6 +2205,9 @@ mozilla::ipc::IPCResult BrowserParent::RecvSynthesizeNativeTouchpadPan(
+
+ mozilla::ipc::IPCResult BrowserParent::RecvLockNativePointer(
+     const nsIWidget::NativePointerLockMode& aNativePointerLockMode) {
++  if (IsAgentIsolated()) {
++    return IPC_OK();
++  }
+   if (nsCOMPtr<nsIWidget> widget = GetWidget()) {
+     mLockedNativePointer = true;
+     widget->LockNativePointer(aNativePointerLockMode);
+@@ -2219,6 +2233,9 @@ mozilla::ipc::IPCResult BrowserParent::RecvUnlockNativePointer() {
+
+ mozilla::ipc::IPCResult BrowserParent::RecvSetNativePointerLockMode(
+     const nsIWidget::NativePointerLockMode& aNativePointerLockMode) {
++  if (IsAgentIsolated()) {
++    return IPC_OK();
++  }
+   if (nsCOMPtr<nsIWidget> widget = GetWidget()) {
+     widget->SetNativePointerLockMode(aNativePointerLockMode);
+   }
+@@ -2491,6 +2508,9 @@ mozilla::ipc::IPCResult BrowserParent::RecvSetCursor(
+     const nsCursor& aCursor, Maybe<IPCImage>&& aCustomCursor,
+     const float& aResolutionX, const float& aResolutionY,
+     const uint32_t& aHotspotX, const uint32_t& aHotspotY, const bool& aForce) {
++  if (IsAgentIsolated()) {
++    return IPC_OK();
++  }
+   const nsCOMPtr<nsIWidget> widget = GetWidget();
+   if (!widget) {
+     return IPC_OK();
+@@ -2541,6 +2561,9 @@ mozilla::ipc::IPCResult BrowserParent::RecvSetCursor(
+
+ mozilla::ipc::IPCResult BrowserParent::RecvSetLinkStatus(
+     const nsString& aStatus) {
++  if (IsAgentIsolated()) {
++    return IPC_OK();
++  }
+   nsCOMPtr<nsIXULBrowserWindow> xulBrowserWindow = GetXULBrowserWindow();
+   if (!xulBrowserWindow) {
+     return IPC_OK();
+@@ -2554,6 +2577,9 @@ mozilla::ipc::IPCResult BrowserParent::RecvSetLinkStatus(
+ mozilla::ipc::IPCResult BrowserParent::RecvShowTooltip(
+     const uint32_t& aX, const uint32_t& aY, const nsString& aTooltip,
+     const nsString& aDirection) {
++  if (IsAgentIsolated()) {
++    return IPC_OK();
++  }
+   nsCOMPtr<nsIXULBrowserWindow> xulBrowserWindow = GetXULBrowserWindow();
+   if (!xulBrowserWindow) {
+     return IPC_OK();
+@@ -2577,6 +2603,9 @@ mozilla::ipc::IPCResult BrowserParent::RecvShowTooltip(
+ }
+
+ mozilla::ipc::IPCResult BrowserParent::RecvHideTooltip() {
++  if (IsAgentIsolated()) {
++    return IPC_OK();
++  }
+   mShowingTooltip = false;
+
+   nsCOMPtr<nsIXULBrowserWindow> xulBrowserWindow = GetXULBrowserWindow();
+@@ -2591,6 +2620,10 @@ mozilla::ipc::IPCResult BrowserParent::RecvHideTooltip() {
+ mozilla::ipc::IPCResult BrowserParent::RecvNotifyIMEFocus(
+     const ContentCache& aContentCache, const IMENotification& aIMENotification,
+     NotifyIMEFocusResolver&& aResolve) {
++  if (IsAgentIsolated()) {
++    aResolve(IMENotificationRequests());
++    return IPC_OK();
++  }
+   if (mIsDestroyed) {
+     return IPC_OK();
+   }
+@@ -2618,6 +2651,9 @@ mozilla::ipc::IPCResult BrowserParent::RecvNotifyIMEFocus(
+ mozilla::ipc::IPCResult BrowserParent::RecvNotifyIMETextChange(
+     const ContentCache& aContentCache,
+     const IMENotification& aIMENotification) {
++  if (IsAgentIsolated()) {
++    return IPC_OK();
++  }
+   nsCOMPtr<nsIWidget> widget = GetTextInputHandlingWidget();
+   if (!widget || !IMEStateManager::DoesBrowserParentHaveIMEFocus(this)) {
+     return IPC_OK();
+@@ -2633,6 +2669,9 @@ mozilla::ipc::IPCResult BrowserParent::RecvNotifyIMETextChange(
+ mozilla::ipc::IPCResult BrowserParent::RecvNotifyIMECompositionUpdate(
+     const ContentCache& aContentCache,
+     const IMENotification& aIMENotification) {
++  if (IsAgentIsolated()) {
++    return IPC_OK();
++  }
+   nsCOMPtr<nsIWidget> widget = GetTextInputHandlingWidget();
+   if (!widget || !IMEStateManager::DoesBrowserParentHaveIMEFocus(this)) {
+     return IPC_OK();
+@@ -2648,6 +2687,9 @@ mozilla::ipc::IPCResult BrowserParent::RecvNotifyIMECompositionUpdate(
+ mozilla::ipc::IPCResult BrowserParent::RecvNotifyIMESelection(
+     const ContentCache& aContentCache,
+     const IMENotification& aIMENotification) {
++  if (IsAgentIsolated()) {
++    return IPC_OK();
++  }
+   nsCOMPtr<nsIWidget> widget = GetTextInputHandlingWidget();
+   if (!widget || !IMEStateManager::DoesBrowserParentHaveIMEFocus(this)) {
+     return IPC_OK();
+@@ -2662,6 +2704,9 @@ mozilla::ipc::IPCResult BrowserParent::RecvNotifyIMESelection(
+
+ mozilla::ipc::IPCResult BrowserParent::RecvUpdateContentCache(
+     const ContentCache& aContentCache) {
++  if (IsAgentIsolated()) {
++    return IPC_OK();
++  }
+   nsCOMPtr<nsIWidget> widget = GetTextInputHandlingWidget();
+   if (!widget || !IMEStateManager::DoesBrowserParentHaveIMEFocus(this)) {
+     return IPC_OK();
+@@ -2675,6 +2720,10 @@ mozilla::ipc::IPCResult BrowserParent::RecvUpdateContentCache(
+
+ mozilla::ipc::IPCResult BrowserParent::RecvNotifyIMEMouseButtonEvent(
+     const IMENotification& aIMENotification, bool* aConsumedByIME) {
++  if (IsAgentIsolated()) {
++    *aConsumedByIME = false;
++    return IPC_OK();
++  }
+   nsCOMPtr<nsIWidget> widget = GetTextInputHandlingWidget();
+   if (!widget || !IMEStateManager::DoesBrowserParentHaveIMEFocus(this)) {
+     *aConsumedByIME = false;
+@@ -2688,6 +2737,9 @@ mozilla::ipc::IPCResult BrowserParent::RecvNotifyIMEMouseButtonEvent(
+ mozilla::ipc::IPCResult BrowserParent::RecvNotifyIMEPositionChange(
+     const ContentCache& aContentCache,
+     const IMENotification& aIMENotification) {
++  if (IsAgentIsolated()) {
++    return IPC_OK();
++  }
+   nsCOMPtr<nsIWidget> widget = GetTextInputHandlingWidget();
+   if (!widget || !IMEStateManager::DoesBrowserParentHaveIMEFocus(this)) {
+     return IPC_OK();
+@@ -2717,6 +2769,9 @@ mozilla::ipc::IPCResult BrowserParent::RecvOnEventNeedingAckHandled(
+
+ mozilla::ipc::IPCResult BrowserParent::RecvRequestFocus(
+     const bool& aCanRaise, const CallerType aCallerType) {
++  if (IsAgentIsolated()) {
++    return IPC_OK();
++  }
+   LOGBROWSERFOCUS(("RecvRequestFocus %p, aCanRaise: %d", this, aCanRaise));
+   if (BrowserBridgeParent* bridgeParent = GetBrowserBridgeParent()) {
+     (void)bridgeParent->SendRequestFocus(aCanRaise, aCallerType);
+@@ -3588,6 +3643,11 @@ void BrowserParent::UnsetLastMouseRemoteTarget(BrowserParent* aBrowserParent) {
+ mozilla::ipc::IPCResult BrowserParent::RecvRequestIMEToCommitComposition(
+     const bool& aCancel, const uint32_t& aCompositionId, bool* aIsCommitted,
+     nsString* aCommittedString) {
++  if (IsAgentIsolated()) {
++    *aIsCommitted = true;
++    aCommittedString->Truncate();
++    return IPC_OK();
++  }
+   nsCOMPtr<nsIWidget> widget = GetTextInputHandlingWidget();
+   if (!widget) {
+     *aIsCommitted = false;
+@@ -3601,6 +3661,11 @@ mozilla::ipc::IPCResult BrowserParent::RecvRequestIMEToCommitComposition(
+
+ mozilla::ipc::IPCResult BrowserParent::RecvGetInputContext(
+     widget::IMEState* aState) {
++  if (IsAgentIsolated()) {
++    *aState = widget::IMEState(IMEEnabled::Disabled,
++                               IMEState::OPEN_STATE_NOT_SUPPORTED);
++    return IPC_OK();
++  }
+   nsCOMPtr<nsIWidget> widget = GetWidget();
+   if (!widget) {
+     *aState = widget::IMEState(IMEEnabled::Disabled,
+@@ -3614,6 +3679,9 @@ mozilla::ipc::IPCResult BrowserParent::RecvGetInputContext(
+
+ mozilla::ipc::IPCResult BrowserParent::RecvSetInputContext(
+     const InputContext& aContext, const InputContextAction& aAction) {
++  if (IsAgentIsolated()) {
++    return IPC_OK();
++  }
+   IMEStateManager::SetInputContextForChildProcess(this, aContext, aAction);
+   return IPC_OK();
+ }
+@@ -4421,6 +4489,10 @@ BrowserParent* BrowserParent::TopLevelBrowserParent() {
+
+ mozilla::ipc::IPCResult BrowserParent::RecvRequestPointerLock(
+     RequestPointerLockResolver&& aResolve) {
++  if (IsAgentIsolated()) {
++    aResolve("PointerLockDeniedNotFocused"_ns);
++    return IPC_OK();
++  }
+   if (sTopLevelWebFocus != TopLevelBrowserParent()) {
+     aResolve("PointerLockDeniedNotFocused"_ns);
+     return IPC_OK();
+diff --git a/dom/ipc/BrowserParent.h b/dom/ipc/BrowserParent.h
+index 64b8ba0..c920df2 100644
+--- a/dom/ipc/BrowserParent.h
++++ b/dom/ipc/BrowserParent.h
+@@ -133,6 +133,8 @@ class BrowserParent final : public PBrowserParent,
+
+   ContentParent* Manager() const;
+
++  bool IsAgentIsolated() const;
++
+   CanonicalBrowsingContext* GetBrowsingContext() { return mBrowsingContext; }
+
+   void RecomputeProcessPriority();
+diff --git a/dom/ipc/ColorPickerParent.cpp b/dom/ipc/ColorPickerParent.cpp
+index 36e3658..7772b58 100644
+--- a/dom/ipc/ColorPickerParent.cpp
++++ b/dom/ipc/ColorPickerParent.cpp
+@@ -7,7 +7,11 @@
+ #include "mozilla/dom/BrowserParent.h"
++#include "mozilla/dom/BrowsingContext.h"
+ #include "mozilla/dom/Document.h"
+ #include "mozilla/dom/Element.h"
++#include "mozilla/Services.h"
+ #include "nsComponentManagerUtils.h"
++#include "nsIObserverService.h"
++#include "nsIWritablePropertyBag2.h"
+
+ using namespace mozilla::dom;
+
+@@ -49,6 +53,27 @@ bool ColorPickerParent::CreateColorPicker() {
+ }
+
+ mozilla::ipc::IPCResult ColorPickerParent::RecvOpen() {
++  if (mBrowsingContext &&
++      mBrowsingContext->GetEffectiveAgentJobOwnerId() != 0) {
++    RefPtr<ColorPickerParent> self(this);
++    if (nsCOMPtr<nsIObserverService> observerService =
++            mozilla::services::GetObserverService()) {
++      nsCOMPtr<nsIWritablePropertyBag2> props =
++          do_CreateInstance("@mozilla.org/hash-property-bag;1");
++      if (props) {
++        props->SetPropertyAsACString(u"kind"_ns, "colorpicker"_ns);
++        props->SetPropertyAsInterface(u"browsingContext"_ns,
++                                      mBrowsingContext.get());
++        observerService->NotifyObservers(
++            props, "brandbrowser-agent-blocked-action", nullptr);
++      }
++    }
++    if (self->CanSend()) {
++      (void)Send__delete__(self, mInitialColor);
++    }
++    return IPC_OK();
++  }
++
+   if (!CreateColorPicker()) {
+     (void)Send__delete__(this, mInitialColor);
+     return IPC_OK();
+diff --git a/dom/ipc/ContentParent.cpp b/dom/ipc/ContentParent.cpp
+index e46f849..f1bf483 100644
+--- a/dom/ipc/ContentParent.cpp
++++ b/dom/ipc/ContentParent.cpp
+@@ -425,6 +425,129 @@ extern FileDescriptor CreateAudioIPCConnection(uint32_t aRemotePid);
+
+ namespace dom {
+
++namespace {
++
++struct AgentVirtualFocusState {
++  // Store ids rather than strong BrowsingContext references.  Detached or
++  // replaced contexts can therefore never be kept alive by virtual focus.
++  uint64_t mFocusedBrowsingContextId = 0;
++  uint64_t mActiveBrowsingContextId = 0;
++  uint64_t mFocusedActionId = 0;
++  uint64_t mActiveActionId = 0;
++  uint64_t mLastActionId = 0;
++};
++
++using AgentVirtualFocusMap =
++    nsTHashMap<nsUint64HashKey, AgentVirtualFocusState>;
++
++// The virtual focus coordinator keeps focus state for each automated agent job
++// outside the chrome focus manager.  Human focus state is never derived from
++// these entries.
++static StaticAutoPtr<AgentVirtualFocusMap> sAgentVirtualFocusByJob;
++
++AgentVirtualFocusMap& GetAgentVirtualFocusMap() {
++  if (!sAgentVirtualFocusByJob) {
++    sAgentVirtualFocusByJob = new AgentVirtualFocusMap();
++    ClearOnShutdown(&sAgentVirtualFocusByJob);
++  }
++  return *sAgentVirtualFocusByJob;
++}
++
++uint64_t AgentJobOwnerIdForFocus(BrowsingContext* aContext) {
++  return aContext ? aContext->GetEffectiveAgentJobOwnerId() : 0;
++}
++
++bool AgentFocusSenderMayAccess(ContentParent* aSender,
++                               BrowsingContext* aContext) {
++  const uint64_t senderOwner = aSender->GetAgentJobOwnerId();
++  const uint64_t targetOwner = AgentJobOwnerIdForFocus(aContext);
++  return senderOwner == targetOwner ||
++         (aContext && !targetOwner && aSender->CanUseHumanFocus(aContext));
++}
++
++bool CanReceiveFocusFor(ContentParent* aParent, BrowsingContext* aContext) {
++  const uint64_t owner = aContext->GetEffectiveAgentJobOwnerId();
++  return owner ? aParent->GetAgentJobOwnerId() == owner
++               : aParent->CanUseHumanFocus(aContext);
++}
++
++bool MayForwardRelatedFocus(ContentParent* aSender, BrowsingContext* aPrimary,
++                            const MaybeDiscarded<BrowsingContext>& aRelated) {
++  if (aRelated.IsNullOrDiscarded()) {
++    return true;
++  }
++  BrowsingContext* related = aRelated.get_canonical();
++  return related->GetEffectiveAgentJobOwnerId() ==
++             aPrimary->GetEffectiveAgentJobOwnerId() &&
++         AgentFocusSenderMayAccess(aSender, related);
++}
++
++already_AddRefed<BrowsingContext> GetAgentVirtualBrowsingContext(
++    uint64_t aAgentJobOwnerId, bool aFocused, uint64_t* aActionId) {
++  if (aActionId) {
++    *aActionId = 0;
++  }
++  if (!aAgentJobOwnerId || !sAgentVirtualFocusByJob) {
++    return nullptr;
++  }
++
++  auto entry = sAgentVirtualFocusByJob->Lookup(aAgentJobOwnerId);
++  if (!entry) {
++    return nullptr;
++  }
++
++  const AgentVirtualFocusState& state = entry.Data();
++  const uint64_t browsingContextId =
++      aFocused ? state.mFocusedBrowsingContextId
++               : state.mActiveBrowsingContextId;
++  if (!browsingContextId) {
++    return nullptr;
++  }
++
++  RefPtr<BrowsingContext> context = BrowsingContext::Get(browsingContextId);
++  if (!context || context->IsDiscarded() ||
++      context->GetEffectiveAgentJobOwnerId() != aAgentJobOwnerId) {
++    return nullptr;
++  }
++
++  if (aActionId) {
++    *aActionId =
++        aFocused ? state.mFocusedActionId : state.mActiveActionId;
++  }
++  return context.forget();
++}
++
++// Same process-aware ordering rule as nsFocusManager's
++// ActionIdComparableAndLower: sequence numbers are comparable only within the
++// process which generated them.
++bool AgentFocusActionIdLower(uint64_t aActionId, uint64_t aReference) {
++  if (!aActionId || !aReference) {
++    return false;
++  }
++  auto [actionProcess, actionId] =
++      nsContentUtils::SplitProcessSpecificId(aActionId);
++  auto [referenceProcess, referenceId] =
++      nsContentUtils::SplitProcessSpecificId(aReference);
++  return actionProcess == referenceProcess && actionId < referenceId;
++}
++
++template <typename Func>
++void BroadcastAgentFocusMessage(CanonicalBrowsingContext* aContext,
++                                ContentParent* aSource,
++                                uint64_t aAgentJobOwnerId, Func&& aSend) {
++  if (!aContext || !aContext->Group()) {
++    return;
++  }
++  aContext->Group()->EachOtherParent(aSource, [&](ContentParent* aParent) {
++    if (aParent->GetAgentJobOwnerId() == aAgentJobOwnerId &&
++        !aParent->CanUseHumanFocus()) {
++      aSend(aParent);
++    }
++  });
++}
++
++}  // namespace
++
+ LazyLogModule gProcessLog("Process");
+
+ MOZ_RUNINIT static std::map<RemoteMediaIn, media::MediaCodecsSupported>
+@@ -902,13 +1025,20 @@ ContentParent::CreateRemoteTypeIsolationPrincipal(
+ UniqueContentParentKeepAlive ContentParent::GetUsedBrowserProcess(
+     const nsACString& aRemoteType, nsTArray<ContentParent*>& aContentParents,
+     uint32_t aMaxContentParents, bool aPreferUsed, ProcessPriority aPriority,
+-    uint64_t aBrowserId) {
++    uint64_t aBrowserId, uint64_t aAgentJobOwnerId) {
+ #ifdef MOZ_DIAGNOSTIC_ASSERT_ENABLED
+   AutoRestore ar(sInProcessSelector);
+   sInProcessSelector = true;
+ #endif
+
+-  uint32_t numberOfParents = aContentParents.Length();
++  nsTArray<ContentParent*> matchingContentParents;
++  for (ContentParent* candidate : aContentParents) {
++    if (candidate && candidate->GetAgentJobOwnerId() == aAgentJobOwnerId) {
++      matchingContentParents.AppendElement(candidate);
++    }
++  }
++
++  uint32_t numberOfParents = matchingContentParents.Length();
+   if (aPreferUsed && numberOfParents) {
+     // If we prefer re-using existing content processes, we don't want to create
+     // a new process, and instead re-use an existing one, so pretend the process
+@@ -921,7 +1051,8 @@ UniqueContentParentKeepAlive ContentParent::GetUsedBrowserProcess(
+   RefPtr<ContentParent> selected;
+   if (!StaticPrefs::dom_ipc_disableContentProcessReuse() &&
+       (selected =
+-           MinTabSelect(aContentParents, aMaxContentParents, aBrowserId))) {
++           MinTabSelect(matchingContentParents, aMaxContentParents,
++                        aBrowserId))) {
+     if (profiler_thread_is_being_profiled_for_markers()) {
+       nsPrintfCString marker("Reused process %u",
+                              (unsigned int)selected->ChildID());
+@@ -963,6 +1094,7 @@ UniqueContentParentKeepAlive ContentParent::GetUsedBrowserProcess(
+
+     // This ensures that the preallocator won't shut down the process once
+     // it finishes starting
++    preallocated->SetAgentJobOwnerId(aAgentJobOwnerId);
+     preallocated->mRemoteType.Assign(aRemoteType);
+     preallocated->LoadedOrigins()->SetRemoteType(preallocated->mRemoteType);
+     preallocated->mRemoteTypeIsolationPrincipal =
+@@ -1001,7 +1133,8 @@ UniqueContentParentKeepAlive ContentParent::GetUsedBrowserProcess(
+ /*static*/
+ UniqueContentParentKeepAlive ContentParent::GetNewOrUsedLaunchingBrowserProcess(
+     const nsACString& aRemoteType, BrowsingContextGroup* aGroup,
+-    ProcessPriority aPriority, bool aPreferUsed, uint64_t aBrowserId) {
++    ProcessPriority aPriority, bool aPreferUsed, uint64_t aBrowserId,
++    uint64_t aAgentJobOwnerId) {
+   MOZ_LOG(ContentParent::GetLog(), LogLevel::Debug,
+           ("GetNewOrUsedProcess for type %s",
+            PromiseFlatCString(aRemoteType).get()));
+@@ -1015,7 +1148,9 @@ UniqueContentParentKeepAlive ContentParent::GetNewOrUsedLaunchingBrowserProcess(
+   // single BrowsingContextGroup.
+   UniqueContentParentKeepAlive contentParent;
+   if (aGroup) {
+-    if (RefPtr<ContentParent> candidate = aGroup->GetHostProcess(aRemoteType)) {
++    if (RefPtr<ContentParent> candidate = aGroup->GetHostProcess(aRemoteType);
++        candidate &&
++        candidate->GetAgentJobOwnerId() == aAgentJobOwnerId) {
+       MOZ_DIAGNOSTIC_ASSERT(!candidate->IsShuttingDown());
+       MOZ_LOG(
+           ContentParent::GetLog(), LogLevel::Debug,
+@@ -1035,7 +1170,8 @@ UniqueContentParentKeepAlive ContentParent::GetNewOrUsedLaunchingBrowserProcess(
+
+     contentParent =
+         GetUsedBrowserProcess(aRemoteType, contentParents, maxContentParents,
+-                              aPreferUsed, aPriority, aBrowserId);
++                              aPreferUsed, aPriority, aBrowserId,
++                              aAgentJobOwnerId);
+     MOZ_DIAGNOSTIC_ASSERT_IF(contentParent, !contentParent->IsShuttingDown());
+   }
+
+@@ -1047,6 +1183,7 @@ UniqueContentParentKeepAlive ContentParent::GetNewOrUsedLaunchingBrowserProcess(
+              PromiseFlatCString(aRemoteType).get()));
+
+     RefPtr<ContentParent> newCp = new ContentParent(aRemoteType);
++    newCp->SetAgentJobOwnerId(aAgentJobOwnerId);
+     if (NS_WARN_IF(!newCp->BeginSubprocessLaunch(aPriority))) {
+       // Launch aborted because of shutdown. Bailout.
+       newCp->LaunchSubprocessReject();
+@@ -1072,6 +1209,8 @@ UniqueContentParentKeepAlive ContentParent::GetNewOrUsedLaunchingBrowserProcess(
+   // still launching)
+
+   contentParent->AssertAlive();
++  MOZ_DIAGNOSTIC_ASSERT(contentParent->GetAgentJobOwnerId() ==
++                        aAgentJobOwnerId);
+   if (aGroup) {
+     aGroup->EnsureHostProcess(contentParent.get());
+   }
+@@ -1084,11 +1223,13 @@ ContentParent::GetNewOrUsedBrowserProcessAsync(const nsACString& aRemoteType,
+                                                BrowsingContextGroup* aGroup,
+                                                ProcessPriority aPriority,
+                                                bool aPreferUsed,
+-                                               uint64_t aBrowserId) {
++                                               uint64_t aBrowserId,
++                                               uint64_t aAgentJobOwnerId) {
+   // Obtain a `ContentParent` launched asynchronously.
+   UniqueContentParentKeepAlive contentParent =
+       GetNewOrUsedLaunchingBrowserProcess(aRemoteType, aGroup, aPriority,
+-                                          aPreferUsed, aBrowserId);
++                                          aPreferUsed, aBrowserId,
++                                          aAgentJobOwnerId);
+   if (!contentParent) {
+     // In case of launch error, stop here.
+     return LaunchPromise::CreateAndReject(NS_ERROR_ILLEGAL_DURING_SHUTDOWN,
+@@ -1100,10 +1241,12 @@ ContentParent::GetNewOrUsedBrowserProcessAsync(const nsACString& aRemoteType,
+ /*static*/
+ UniqueContentParentKeepAlive ContentParent::GetNewOrUsedBrowserProcess(
+     const nsACString& aRemoteType, BrowsingContextGroup* aGroup,
+-    ProcessPriority aPriority, bool aPreferUsed, uint64_t aBrowserId) {
++    ProcessPriority aPriority, bool aPreferUsed, uint64_t aBrowserId,
++    uint64_t aAgentJobOwnerId) {
+   UniqueContentParentKeepAlive contentParent =
+       GetNewOrUsedLaunchingBrowserProcess(aRemoteType, aGroup, aPriority,
+-                                          aPreferUsed, aBrowserId);
++                                          aPreferUsed, aBrowserId,
++                                          aAgentJobOwnerId);
+   if (!contentParent || !contentParent->WaitForLaunchSync(aPriority)) {
+     // In case of launch error, stop here.
+     return nullptr;
+@@ -1418,14 +1561,18 @@ already_AddRefed<RemoteBrowser> ContentParent::CreateBrowser(
+   UniqueContentParentKeepAlive constructorSender;
+   MOZ_RELEASE_ASSERT(XRE_IsParentProcess(),
+                      "Cannot allocate BrowserParent in content process");
+-  if (aOpenerContentParent && !aOpenerContentParent->IsShuttingDown()) {
++  const uint64_t agentJobOwnerId =
++      aBrowsingContext->GetEffectiveAgentJobOwnerId();
++  if (aOpenerContentParent && !aOpenerContentParent->IsShuttingDown() &&
++      aOpenerContentParent->GetAgentJobOwnerId() == agentJobOwnerId) {
+     constructorSender =
+         aOpenerContentParent->AddKeepAlive(aBrowsingContext->BrowserId());
+   } else {
+     constructorSender = GetNewOrUsedBrowserProcess(
+         remoteType, aBrowsingContext->Group(), PROCESS_PRIORITY_FOREGROUND,
+         /* aPreferUsed */ false,
+-        /* aBrowserId */ aBrowsingContext->BrowserId());
++        /* aBrowserId */ aBrowsingContext->BrowserId(),
++        agentJobOwnerId);
+     if (!constructorSender) {
+       return nullptr;
+     }
+@@ -1464,6 +1611,9 @@ already_AddRefed<RemoteBrowser> ContentParent::CreateBrowser(
+   if (tabId == 0) {
+     return nullptr;
+   }
++
++  MOZ_DIAGNOSTIC_ASSERT(constructorSender->GetAgentJobOwnerId() ==
++                        agentJobOwnerId);
+
+   aBrowsingContext->Canonical()->SetOwnerProcessId(
+       constructorSender->ChildID());
+@@ -1609,6 +1759,63 @@ void ContentParent::BroadcastMediaCodecsSupportedUpdate(
+   if (nsCOMPtr<nsIGfxInfo> gfxInfo = components::GfxInfo::Service()) {
+     gfxInfo->SetCodecSupportInfo(supportString);
+   }
++}
++
++bool ContentParent::CanUseHumanFocus(BrowsingContext* aContext) const {
++  if (aContext && aContext->GetEffectiveAgentJobOwnerId()) {
++    return false;
++  }
++  if (!GetAgentJobOwnerId()) {
++    return true;
++  }
++  // After takeover the PID stays pinned until navigation. It may participate
++  // in physical focus only for a live tab tree in which it owns a document.
++  // Focus state in a child process is shared by all of its documents.
++  auto ownsLiveDocument = [&](BrowsingContext* aTop) {
++    return !aTop->IsDiscarded() && !aTop->IsInBFCache() &&
++           aTop->Canonical()->IsKnownInSubTree(ChildID());
++  };
++  if (aContext && !aContext->AncestorsAreCurrent()) {
++    return false;
++  }
++  BrowsingContext* targetTop = aContext ? aContext->Top() : nullptr;
++  bool hasUnleasedDocument = false;
++  for (const auto& group : mGroups) {
++    for (const auto& top : group->Toplevels()) {
++      if (!ownsLiveDocument(top)) {
++        continue;
++      }
++      const uint64_t owner = top->GetAgentJobOwnerId();
++      if (owner != 0) {
++        return false;
++      }
++      if (!targetTop || top == targetTop) {
++        hasUnleasedDocument = true;
++      }
++    }
++  }
++  return hasUnleasedDocument;
++}
++
++void ContentParent::SetAgentJobOwnerId(uint64_t aAgentJobOwnerId) {
++  mAgentJobOwnerId = aAgentJobOwnerId;
++  mThreadsafeHandle->SetAgentJobOwnerId(aAgentJobOwnerId);
++}
++
++/*static*/
++already_AddRefed<BrowsingContext>
++ContentParent::GetAgentVirtualFocusedBrowsingContext(
++    uint64_t aAgentJobOwnerId, uint64_t* aActionId) {
++  return GetAgentVirtualBrowsingContext(aAgentJobOwnerId,
++                                        /* aFocused */ true, aActionId);
++}
++
++/*static*/
++already_AddRefed<BrowsingContext>
++ContentParent::GetAgentVirtualActiveBrowsingContext(
++    uint64_t aAgentJobOwnerId, uint64_t* aActionId) {
++  return GetAgentVirtualBrowsingContext(aAgentJobOwnerId,
++                                        /* aFocused */ false, aActionId);
+ }
+
+ const nsACString& ContentParent::GetRemoteType() const { return mRemoteType; }
+@@ -4317,6 +4524,14 @@ mozilla::ipc::IPCResult ContentParent::RecvConstructPopupBrowser(
+     auto* opener = BrowserParent::GetFrom(popupContext.opener().AsParent());
+     openerTabId = opener->GetTabId();
+     openerCpId = opener->Manager()->ChildID();
++    if (opener->GetBrowsingContext()) {
++      const uint64_t openerAgentJobOwnerId =
++          opener->GetBrowsingContext()->GetEffectiveAgentJobOwnerId();
++      if (openerAgentJobOwnerId != 0 &&
++          browsingContext->GetAgentJobOwnerId() == 0) {
++        (void)browsingContext->SetAgentJobOwnerId(openerAgentJobOwnerId);
++      }
++    }
+
+     // We must ensure that the private browsing and remoteness flags
+     // match those of the opener.
+@@ -5375,6 +5590,17 @@ mozilla::ipc::IPCResult ContentParent::CommonCreateWindow(
+       topParent ? topParent->GetBrowsingContext() : nullptr;
+   MOZ_ASSERT_IF(topParent, topBC);
+
++  uint64_t agentJobOwnerId = aParent.GetEffectiveAgentJobOwnerId();
++  if (!agentJobOwnerId && topBC) {
++    agentJobOwnerId = topBC->GetEffectiveAgentJobOwnerId();
++  }
++  if (agentJobOwnerId && aNextRemoteBrowser &&
++      aNextRemoteBrowser->GetBrowsingContext() &&
++      aNextRemoteBrowser->GetBrowsingContext()->GetAgentJobOwnerId() == 0) {
++    (void)aNextRemoteBrowser->GetBrowsingContext()->SetAgentJobOwnerId(
++        agentJobOwnerId);
++  }
++
+   // The content process should have set its remote and fission flags correctly.
+   if (topBC) {
+     if ((!!(aChromeFlags & nsIWebBrowserChrome::CHROME_REMOTE_WINDOW) !=
+@@ -5441,6 +5667,13 @@ mozilla::ipc::IPCResult ContentParent::CommonCreateWindow(
+              aOpenLocation == nsIBrowserDOMWindow::OPEN_NEWWINDOW ||
+              aOpenLocation == nsIBrowserDOMWindow::OPEN_PRINT_BROWSER);
+
++  if (agentJobOwnerId &&
++      (aForPrinting ||
++       aOpenLocation == nsIBrowserDOMWindow::OPEN_PRINT_BROWSER)) {
++    aResult = NS_ERROR_ABORT;
++    return IPC_OK();
++  }
++
+   if (NS_WARN_IF(!browserDOMWin)) {
+ #ifdef MOZ_GECKOVIEW
+     // This might be print preview, but GeckoView doesn't support yet.
+@@ -5452,6 +5685,13 @@ mozilla::ipc::IPCResult ContentParent::CommonCreateWindow(
+ #endif
+   }
+
++  if (agentJobOwnerId && browserDOMWin &&
++      (aOpenLocation == nsIBrowserDOMWindow::OPEN_NEWWINDOW ||
++       aOpenLocation == nsIBrowserDOMWindow::OPEN_NEWTAB ||
++       aOpenLocation == nsIBrowserDOMWindow::OPEN_NEWTAB_FOREGROUND)) {
++    aOpenLocation = nsIBrowserDOMWindow::OPEN_NEWTAB_BACKGROUND;
++  }
++
+   if (aOpenLocation == nsIBrowserDOMWindow::OPEN_NEWTAB ||
+       aOpenLocation == nsIBrowserDOMWindow::OPEN_NEWTAB_BACKGROUND ||
+       aOpenLocation == nsIBrowserDOMWindow::OPEN_NEWTAB_FOREGROUND ||
+@@ -5497,6 +5737,15 @@ mozilla::ipc::IPCResult ContentParent::CommonCreateWindow(
+     }
+   }
+
++  // A leased agent popup may be retargeted into the owning browser UI, but it
++  // must never fall through to the desktop window watcher.  This covers both
++  // managed-destination failure and noopener popups.
++  if (agentJobOwnerId &&
++      aOpenLocation == nsIBrowserDOMWindow::OPEN_NEWWINDOW) {
++    aResult = NS_ERROR_ABORT;
++    return IPC_OK();
++  }
++
+   nsCOMPtr<nsPIWindowWatcher> pwwatch =
+       do_GetService(NS_WINDOWWATCHER_CONTRACTID, &aResult);
+   if (NS_WARN_IF(NS_FAILED(aResult))) {
+@@ -6995,9 +7244,14 @@ mozilla::ipc::IPCResult ContentParent::RecvWindowFocus(
+   }
+   LOGFOCUS(("ContentParent::RecvWindowFocus actionid: %" PRIu64, aActionId));
+   CanonicalBrowsingContext* context = aContext.get_canonical();
++  if (!AgentFocusSenderMayAccess(this, context)) {
++    return IPC_OK();
++  }
+
+   if (ContentParent* cp = context->GetContentParent()) {
+-    (void)cp->SendWindowFocus(context, aCallerType, aActionId);
++    if (CanReceiveFocusFor(cp, context)) {
++      (void)cp->SendWindowFocus(context, aCallerType, aActionId);
++    }
+   }
+   return IPC_OK();
+ }
+@@ -7011,9 +7265,14 @@ mozilla::ipc::IPCResult ContentParent::RecvWindowBlur(
+     return IPC_OK();
+   }
+   CanonicalBrowsingContext* context = aContext.get_canonical();
++  if (!AgentFocusSenderMayAccess(this, context)) {
++    return IPC_OK();
++  }
+
+   if (ContentParent* cp = context->GetContentParent()) {
+-    (void)cp->SendWindowBlur(context, aCallerType);
++    if (CanReceiveFocusFor(cp, context)) {
++      (void)cp->SendWindowBlur(context, aCallerType);
++    }
+   }
+   return IPC_OK();
+ }
+@@ -7030,9 +7289,14 @@ mozilla::ipc::IPCResult ContentParent::RecvRaiseWindow(
+   LOGFOCUS(("ContentParent::RecvRaiseWindow actionid: %" PRIu64, aActionId));
+
+   CanonicalBrowsingContext* context = aContext.get_canonical();
++  if (!AgentFocusSenderMayAccess(this, context)) {
++    return IPC_OK();
++  }
+
+   if (ContentParent* cp = context->GetContentParent()) {
+-    (void)cp->SendRaiseWindow(context, aCallerType, aActionId);
++    if (CanReceiveFocusFor(cp, context)) {
++      (void)cp->SendRaiseWindow(context, aCallerType, aActionId);
++    }
+   }
+   return IPC_OK();
+ }
+@@ -7051,12 +7315,17 @@ mozilla::ipc::IPCResult ContentParent::RecvAdjustWindowFocus(
+       ("ContentParent::RecvAdjustWindowFocus isVisible %d actionid: %" PRIu64,
+        aIsVisible, aActionId));
+
++  CanonicalBrowsingContext* context = aContext.get_canonical();
++  if (!AgentFocusSenderMayAccess(this, context) ||
++      !MayForwardRelatedFocus(this, context, aAncestorBrowsingContextToFocus)) {
++    return IPC_OK();
++  }
++
+   nsTHashMap<nsPtrHashKey<ContentParent>, bool> processes(2);
+   processes.InsertOrUpdate(this, true);
+
+   ContentProcessManager* cpm = ContentProcessManager::GetSingleton();
+   if (cpm) {
+-    CanonicalBrowsingContext* context = aContext.get_canonical();
+     while (context) {
+       BrowsingContext* parent = context->GetParent();
+       if (!parent) {
+@@ -7066,7 +7335,8 @@ mozilla::ipc::IPCResult ContentParent::RecvAdjustWindowFocus(
+       CanonicalBrowsingContext* canonicalParent = parent->Canonical();
+       ContentParent* cp = cpm->GetContentProcessById(
+           ContentParentId(canonicalParent->OwnerProcessId()));
+-      if (cp && !processes.Get(cp)) {
++      if (cp && !processes.Get(cp) &&
++          CanReceiveFocusFor(cp, context)) {
+         (void)cp->SendAdjustWindowFocus(context, aIsVisible, aActionId,
+                                         aShouldClearFocus,
+                                         aAncestorBrowsingContextToFocus);
+@@ -7087,9 +7357,27 @@ mozilla::ipc::IPCResult ContentParent::RecvClearFocus(
+     return IPC_OK();
+   }
+   CanonicalBrowsingContext* context = aContext.get_canonical();
++  if (!AgentFocusSenderMayAccess(this, context)) {
++    return IPC_OK();
++  }
++
++  if (uint64_t agentJobOwnerId = AgentJobOwnerIdForFocus(context)) {
++    AgentVirtualFocusState& state =
++        GetAgentVirtualFocusMap().LookupOrInsert(agentJobOwnerId);
++    if (state.mFocusedBrowsingContextId == context->Id()) {
++      state.mFocusedBrowsingContextId = 0;
++    }
++    BroadcastAgentFocusMessage(
++        context, this, agentJobOwnerId, [&](ContentParent* aParent) {
++          (void)aParent->SendClearFocus(context);
++        });
++    return IPC_OK();
++  }
+
+   if (ContentParent* cp = context->GetContentParent()) {
+-    (void)cp->SendClearFocus(context);
++    if (CanReceiveFocusFor(cp, context)) {
++      (void)cp->SendClearFocus(context);
++    }
+   }
+   return IPC_OK();
+ }
+@@ -7105,6 +7393,25 @@ mozilla::ipc::IPCResult ContentParent::RecvSetFocusedBrowsingContext(
+   LOGFOCUS(("ContentParent::RecvSetFocusedBrowsingContext actionid: %" PRIu64,
+             aActionId));
+   CanonicalBrowsingContext* context = aContext.get_canonical();
++  if (!AgentFocusSenderMayAccess(this, context)) {
++    return IPC_OK();
++  }
++
++  if (uint64_t agentJobOwnerId = AgentJobOwnerIdForFocus(context)) {
++    AgentVirtualFocusState& state =
++        GetAgentVirtualFocusMap().LookupOrInsert(agentJobOwnerId);
++    if (AgentFocusActionIdLower(aActionId, state.mLastActionId)) {
++      return IPC_OK();
++    }
++    state.mFocusedBrowsingContextId = context->Id();
++    state.mFocusedActionId = aActionId;
++    state.mLastActionId = aActionId;
++    BroadcastAgentFocusMessage(
++        context, this, agentJobOwnerId, [&](ContentParent* aParent) {
++          (void)aParent->SendSetFocusedBrowsingContext(context, aActionId);
++        });
++    return IPC_OK();
++  }
+
+   nsFocusManager* fm = nsFocusManager::GetFocusManager();
+   if (!fm) {
+@@ -7125,7 +7432,9 @@ mozilla::ipc::IPCResult ContentParent::RecvSetFocusedBrowsingContext(
+   BrowserParent::UpdateFocusFromBrowsingContext();
+
+   context->Group()->EachOtherParent(this, [&](ContentParent* aParent) {
+-    (void)aParent->SendSetFocusedBrowsingContext(context, aActionId);
++    if (aParent->CanUseHumanFocus(context)) {
++      (void)aParent->SendSetFocusedBrowsingContext(context, aActionId);
++    }
+   });
+
+   return IPC_OK();
+@@ -7142,6 +7451,25 @@ mozilla::ipc::IPCResult ContentParent::RecvSetActiveBrowsingContext(
+   LOGFOCUS(("ContentParent::RecvSetActiveBrowsingContext actionid: %" PRIu64,
+             aActionId));
+   CanonicalBrowsingContext* context = aContext.get_canonical();
++  if (!AgentFocusSenderMayAccess(this, context)) {
++    return IPC_OK();
++  }
++
++  if (uint64_t agentJobOwnerId = AgentJobOwnerIdForFocus(context)) {
++    AgentVirtualFocusState& state =
++        GetAgentVirtualFocusMap().LookupOrInsert(agentJobOwnerId);
++    if (AgentFocusActionIdLower(aActionId, state.mLastActionId)) {
++      return IPC_OK();
++    }
++    state.mActiveBrowsingContextId = context->Id();
++    state.mActiveActionId = aActionId;
++    state.mLastActionId = aActionId;
++    BroadcastAgentFocusMessage(
++        context, this, agentJobOwnerId, [&](ContentParent* aParent) {
++          (void)aParent->SendSetActiveBrowsingContext(context, aActionId);
++        });
++    return IPC_OK();
++  }
+
+   nsFocusManager* fm = nsFocusManager::GetFocusManager();
+   if (!fm) {
+@@ -7160,7 +7488,9 @@ mozilla::ipc::IPCResult ContentParent::RecvSetActiveBrowsingContext(
+   }
+
+   context->Group()->EachOtherParent(this, [&](ContentParent* aParent) {
+-    (void)aParent->SendSetActiveBrowsingContext(context, aActionId);
++    if (aParent->CanUseHumanFocus(context)) {
++      (void)aParent->SendSetActiveBrowsingContext(context, aActionId);
++    }
+   });
+
+   return IPC_OK();
+@@ -7177,6 +7507,27 @@ mozilla::ipc::IPCResult ContentParent::RecvUnsetActiveBrowsingContext(
+   LOGFOCUS(("ContentParent::RecvUnsetActiveBrowsingContext actionid: %" PRIu64,
+             aActionId));
+   CanonicalBrowsingContext* context = aContext.get_canonical();
++  if (!AgentFocusSenderMayAccess(this, context)) {
++    return IPC_OK();
++  }
++
++  if (uint64_t agentJobOwnerId = AgentJobOwnerIdForFocus(context)) {
++    AgentVirtualFocusState& state =
++        GetAgentVirtualFocusMap().LookupOrInsert(agentJobOwnerId);
++    if (AgentFocusActionIdLower(aActionId, state.mLastActionId)) {
++      return IPC_OK();
++    }
++    if (state.mActiveBrowsingContextId == context->Id()) {
++      state.mActiveBrowsingContextId = 0;
++    }
++    state.mActiveActionId = aActionId;
++    state.mLastActionId = aActionId;
++    BroadcastAgentFocusMessage(
++        context, this, agentJobOwnerId, [&](ContentParent* aParent) {
++          (void)aParent->SendUnsetActiveBrowsingContext(context, aActionId);
++        });
++    return IPC_OK();
++  }
+
+   nsFocusManager* fm = nsFocusManager::GetFocusManager();
+   if (!fm) {
+@@ -7195,7 +7546,9 @@ mozilla::ipc::IPCResult ContentParent::RecvUnsetActiveBrowsingContext(
+   }
+
+   context->Group()->EachOtherParent(this, [&](ContentParent* aParent) {
+-    (void)aParent->SendUnsetActiveBrowsingContext(context, aActionId);
++    if (aParent->CanUseHumanFocus(context)) {
++      (void)aParent->SendUnsetActiveBrowsingContext(context, aActionId);
++    }
+   });
+
+   return IPC_OK();
+@@ -7211,9 +7564,14 @@ mozilla::ipc::IPCResult ContentParent::RecvSetFocusedElement(
+   }
+   LOGFOCUS(("ContentParent::RecvSetFocusedElement"));
+   CanonicalBrowsingContext* context = aContext.get_canonical();
++  if (!AgentFocusSenderMayAccess(this, context)) {
++    return IPC_OK();
++  }
+
+   if (ContentParent* cp = context->GetContentParent()) {
+-    (void)cp->SendSetFocusedElement(context, aNeedsFocus);
++    if (CanReceiveFocusFor(cp, context)) {
++      (void)cp->SendSetFocusedElement(context, aNeedsFocus);
++    }
+   }
+   return IPC_OK();
+ }
+@@ -7229,11 +7587,14 @@ mozilla::ipc::IPCResult ContentParent::RecvFinalizeFocusOuter(
+   }
+   LOGFOCUS(("ContentParent::RecvFinalizeFocusOuter"));
+   CanonicalBrowsingContext* context = aContext.get_canonical();
++  if (!AgentFocusSenderMayAccess(this, context)) {
++    return IPC_OK();
++  }
+   ContentProcessManager* cpm = ContentProcessManager::GetSingleton();
+   if (cpm) {
+     ContentParent* cp = cpm->GetContentProcessById(
+         ContentParentId(context->EmbedderProcessId()));
+-    if (cp) {
++    if (cp && CanReceiveFocusFor(cp, context)) {
+       (void)cp->SendFinalizeFocusOuter(context, aCanFocus, aCallerType);
+     }
+   }
+@@ -7244,6 +7605,9 @@ mozilla::ipc::IPCResult ContentParent::RecvInsertNewFocusActionId(
+     uint64_t aActionId) {
+   LOGFOCUS(("ContentParent::RecvInsertNewFocusActionId actionid: %" PRIu64,
+             aActionId));
++  if (!CanUseHumanFocus()) {
++    return IPC_OK();
++  }
+   nsFocusManager* fm = nsFocusManager::GetFocusManager();
+   if (fm) {
+     fm->InsertNewFocusActionId(aActionId);
+@@ -7274,6 +7638,13 @@ mozilla::ipc::IPCResult ContentParent::RecvBlurToParent(
+
+   CanonicalBrowsingContext* focusedBrowsingContext =
+       aFocusedBrowsingContext.get_canonical();
++  if (!AgentFocusSenderMayAccess(this, focusedBrowsingContext) ||
++      !MayForwardRelatedFocus(this, focusedBrowsingContext,
++                              aBrowsingContextToClear) ||
++      !MayForwardRelatedFocus(this, focusedBrowsingContext,
++                              aAncestorBrowsingContextToFocus)) {
++    return IPC_OK();
++  }
+
+   // If aBrowsingContextToClear and aAncestorBrowsingContextToFocusHandled
+   // didn't get handled in the process that sent this IPC message and they
+@@ -7297,17 +7668,20 @@ mozilla::ipc::IPCResult ContentParent::RecvBlurToParent(
+                       "different process than focusedBrowsingContext.");
+     }
+     if (ContentParent* cp =
+-            aBrowsingContextToClear.get_canonical()->GetContentParent()) {
++            aBrowsingContextToClear.get_canonical()->GetContentParent();
++        cp && CanReceiveFocusFor(cp, aBrowsingContextToClear.get_canonical())) {
+       (void)cp->SendSetFocusedElement(aBrowsingContextToClear, false);
+     }
+   } else if (ancestorDifferent) {
+     if (ContentParent* cp = aAncestorBrowsingContextToFocus.get_canonical()
+-                                ->GetContentParent()) {
++                                ->GetContentParent();
++        cp && CanReceiveFocusFor(cp, aAncestorBrowsingContextToFocus.get_canonical())) {
+       (void)cp->SendSetFocusedElement(aAncestorBrowsingContextToFocus, true);
+     }
+   }
+
+-  if (ContentParent* cp = focusedBrowsingContext->GetContentParent()) {
++  if (ContentParent* cp = focusedBrowsingContext->GetContentParent();
++      cp && CanReceiveFocusFor(cp, focusedBrowsingContext)) {
+     (void)cp->SendBlurToChild(aFocusedBrowsingContext, aBrowsingContextToClear,
+                               aAncestorBrowsingContextToFocus,
+                               aIsLeavingDocument, aAdjustWidget, aActionId);
+@@ -7326,7 +7700,11 @@ mozilla::ipc::IPCResult ContentParent::RecvMaybeExitFullscreen(
+   }
+   CanonicalBrowsingContext* context = aContext.get_canonical();
+
+-  if (ContentParent* cp = context->GetContentParent()) {
++  if (!AgentFocusSenderMayAccess(this, context)) {
++    return IPC_OK();
++  }
++  if (ContentParent* cp = context->GetContentParent();
++      cp && CanReceiveFocusFor(cp, context)) {
+     (void)cp->SendMaybeExitFullscreen(context);
+   }
+
+diff --git a/dom/ipc/ContentParent.h b/dom/ipc/ContentParent.h
+index b26c732..feaae5d 100644
+--- a/dom/ipc/ContentParent.h
++++ b/dom/ipc/ContentParent.h
+@@ -10,6 +10,7 @@
+ #include "PermissionMessageUtils.h"
+ #include "ProfileAdditionalInformation.h"
+ #include "mozilla/Attributes.h"
++#include "mozilla/Atomics.h"
+ #include "mozilla/DataMutex.h"
+ #include "mozilla/HalTypes.h"
+ #include "mozilla/IdleTaskRunner.h"
+@@ -99,6 +100,7 @@ struct TextureFactoryIdentifier;
+
+ namespace dom {
+
++class BrowsingContext;
+ class BrowsingContextGroup;
+ class Element;
+ class BrowserParent;
+@@ -219,7 +221,8 @@ class ContentParent final : public PContentParent,
+       const nsACString& aRemoteType, BrowsingContextGroup* aGroup = nullptr,
+       hal::ProcessPriority aPriority =
+           hal::ProcessPriority::PROCESS_PRIORITY_FOREGROUND,
+-      bool aPreferUsed = false, uint64_t aBrowserId = 0);
++      bool aPreferUsed = false, uint64_t aBrowserId = 0,
++      uint64_t aAgentJobOwnerId = 0);
+
+   /**
+    * Like |GetNewOrUsedLaunchingBrowserProcess|, but returns a promise which
+@@ -229,7 +232,8 @@ class ContentParent final : public PContentParent,
+       const nsACString& aRemoteType, BrowsingContextGroup* aGroup = nullptr,
+       hal::ProcessPriority aPriority =
+           hal::ProcessPriority::PROCESS_PRIORITY_FOREGROUND,
+-      bool aPreferUsed = false, uint64_t aBrowserId = 0);
++      bool aPreferUsed = false, uint64_t aBrowserId = 0,
++      uint64_t aAgentJobOwnerId = 0);
+
+   /**
+    * Like |GetNewOrUsedLaunchingBrowserProcess|, but blocks the main thread
+@@ -239,7 +243,8 @@ class ContentParent final : public PContentParent,
+       const nsACString& aRemoteType, BrowsingContextGroup* aGroup = nullptr,
+       hal::ProcessPriority aPriority =
+           hal::ProcessPriority::PROCESS_PRIORITY_FOREGROUND,
+-      bool aPreferUsed = false, uint64_t aBrowserId = 0);
++      bool aPreferUsed = false, uint64_t aBrowserId = 0,
++      uint64_t aAgentJobOwnerId = 0);
+
+   /**
+    * Create an nsITransferable with the specified data flavor types.
+@@ -306,6 +311,19 @@ class ContentParent final : public PContentParent,
+                                ErrorResult& aError) const override {
+     aRemoteType = GetRemoteType();
+   }
++
++  uint64_t GetAgentJobOwnerId() const { return mAgentJobOwnerId; }
++  void SetAgentJobOwnerId(uint64_t aAgentJobOwnerId);
++  bool CanUseHumanFocus(BrowsingContext* aContext = nullptr) const;
++
++  // Parent-process virtual focus state for an automated agent job.  The
++  // optional out parameter receives the process-specific focus action id.
++  static already_AddRefed<BrowsingContext>
++  GetAgentVirtualFocusedBrowsingContext(uint64_t aAgentJobOwnerId,
++                                        uint64_t* aActionId = nullptr);
++  static already_AddRefed<BrowsingContext>
++  GetAgentVirtualActiveBrowsingContext(uint64_t aAgentJobOwnerId,
++                                       uint64_t* aActionId = nullptr);
+
+   enum CPIteratorPolicy { eLive, eAll };
+
+@@ -1459,7 +1477,7 @@ class ContentParent final : public PContentParent,
+   static UniqueContentParentKeepAlive GetUsedBrowserProcess(
+       const nsACString& aRemoteType, nsTArray<ContentParent*>& aContentParents,
+       uint32_t aMaxContentParents, bool aPreferUsed, ProcessPriority aPriority,
+-      uint64_t aBrowserId);
++      uint64_t aBrowserId, uint64_t aAgentJobOwnerId = 0);
+
+   void AddToPool(nsTArray<ContentParent*>&);
+   void RemoveFromPool(nsTArray<ContentParent*>&);
+@@ -1490,6 +1508,9 @@ class ContentParent final : public PContentParent,
+
+   nsCString mRemoteType;
+   nsCString mProfile;
++  // Zero for ordinary human content processes.  A non-zero value identifies
++  // the single automated agent job whose documents may use this process.
++  uint64_t mAgentJobOwnerId = 0;
+   nsCOMPtr<nsIPrincipal> mRemoteTypeIsolationPrincipal;
+
+   ContentParentId mChildID;
+@@ -1660,6 +1681,18 @@ class ThreadsafeContentParentHandle final {
+   // again in the future.
+   nsCString GetRemoteType() MOZ_EXCLUDES(mMutex);
+
++  // Zero for ordinary human content processes.  Non-zero values are stable
++  // once the process has been claimed by an automated agent job.  Safe to call
++  // from any thread.
++  uint64_t GetAgentJobOwnerId() const { return mAgentJobOwnerId; }
++
++ private:
++  void SetAgentJobOwnerId(uint64_t aAgentJobOwnerId) {
++    mAgentJobOwnerId = aAgentJobOwnerId;
++  }
++
++ public:
++
+   // Try to get a reference to the real `ContentParent` object from this weak
+   // reference. This may only be called on the main thread.
+   already_AddRefed<ContentParent> GetContentParent()
+@@ -1689,6 +1722,7 @@ class ThreadsafeContentParentHandle final {
+   ThreadsafeContentParentHandle(ContentParent* aActor, ContentParentId aChildID,
+                                 const nsACString& aRemoteType)
+       : mChildID(aChildID),
++        mAgentJobOwnerId(0),
+         mLoadedOrigins(MakeRefPtr<LoadedOriginSet>(aRemoteType)),
+         mWeakActor(aActor) {}
+   ~ThreadsafeContentParentHandle() { MOZ_ASSERT(!mWeakActor); }
+@@ -1696,6 +1730,8 @@ class ThreadsafeContentParentHandle final {
+   mozilla::RecursiveMutex mMutex{"ContentParentIdentity"};
+
+   const ContentParentId mChildID;
++
++  mozilla::Atomic<uint64_t> mAgentJobOwnerId;
+
+   const RefPtr<LoadedOriginSet> mLoadedOrigins;
+
+diff --git a/dom/webauthn/WebAuthnTransactionParent.cpp b/dom/webauthn/WebAuthnTransactionParent.cpp
+index db84bb3..cc11cc6 100644
+--- a/dom/webauthn/WebAuthnTransactionParent.cpp
++++ b/dom/webauthn/WebAuthnTransactionParent.cpp
+@@ -10,10 +10,14 @@
+ #include "mozilla/JSONStringWriteFuncs.h"
+ #include "mozilla/JSONWriter.h"
+ #include "mozilla/StaticPrefs_security.h"
++#include "mozilla/Services.h"
++#include "mozilla/dom/BrowsingContext.h"
+ #include "mozilla/dom/PWindowGlobalParent.h"
+ #include "mozilla/dom/WindowGlobalParent.h"
+ #include "nsComponentManagerUtils.h"
+ #include "nsIWebAuthnRelatedOriginFetcher.h"
++#include "nsIObserverService.h"
++#include "nsIWritablePropertyBag2.h"
+ #include "nsThreadUtils.h"
+
+ #ifdef MOZ_WIDGET_ANDROID
+@@ -213,6 +217,20 @@ void WebAuthnTransactionParent::DisconnectTransaction() {
+   }
+ }
+
++
++static void NotifyAgentWebAuthnBlocked(BrowsingContext* aBrowsingContext) {
++  nsCOMPtr<nsIObserverService> observerService =
++      mozilla::services::GetObserverService();
++  nsCOMPtr<nsIWritablePropertyBag2> props =
++      do_CreateInstance("@mozilla.org/hash-property-bag;1");
++  if (!observerService || !props) {
++    return;
++  }
++  props->SetPropertyAsInterface(u"browsingContext"_ns, aBrowsingContext);
++  observerService->NotifyObservers(props, "brandbrowser-agent-webauthn",
++                                   nullptr);
++}
++
+ mozilla::ipc::IPCResult WebAuthnTransactionParent::RecvRequestRegister(
+     const WebAuthnMakeCredentialInfo& aTransactionInfo,
+     RequestRegisterResolver&& aResolver) {
+@@ -234,6 +252,14 @@ mozilla::ipc::IPCResult WebAuthnTransactionParent::RecvRequestRegister(
+   mTransactionId = Some(aTransactionId);
+
+   WindowGlobalParent* manager = static_cast<WindowGlobalParent*>(Manager());
++
++  if (manager->GetBrowsingContext() &&
++      manager->GetBrowsingContext()->GetEffectiveAgentJobOwnerId() != 0) {
++    mTransactionId.reset();
++    NotifyAgentWebAuthnBlocked(manager->GetBrowsingContext());
++    aResolver(NS_ERROR_DOM_NOT_ALLOWED_ERR);
++    return IPC_OK();
++  }
+
+   if (!IsWebAuthnAllowedInContext(manager)) {
+     aResolver(NS_ERROR_DOM_SECURITY_ERR);
+@@ -491,6 +517,14 @@ mozilla::ipc::IPCResult WebAuthnTransactionParent::RecvRequestSign(
+   mTransactionId = Some(transactionId);
+
+   WindowGlobalParent* manager = static_cast<WindowGlobalParent*>(Manager());
++
++  if (manager->GetBrowsingContext() &&
++      manager->GetBrowsingContext()->GetEffectiveAgentJobOwnerId() != 0) {
++    mTransactionId.reset();
++    NotifyAgentWebAuthnBlocked(manager->GetBrowsingContext());
++    aResolver(NS_ERROR_DOM_NOT_ALLOWED_ERR);
++    return IPC_OK();
++  }
+
+   if (!IsWebAuthnAllowedInContext(manager)) {
+     aResolver(NS_ERROR_DOM_SECURITY_ERR);
+diff --git a/dom/workers/remoteworkers/RemoteWorkerManager.cpp b/dom/workers/remoteworkers/RemoteWorkerManager.cpp
+index ee42389..b6273ad 100644
+--- a/dom/workers/remoteworkers/RemoteWorkerManager.cpp
++++ b/dom/workers/remoteworkers/RemoteWorkerManager.cpp
+@@ -404,7 +404,8 @@ RemoteWorkerManager::SelectTargetActorInternal(
+         // process with a pid equal to aProcessId if any, otherwise it would
+         // start from a random actor in the mChildActors array, this guarantees
+         // that we will choose that actor if it does also match the remote type.
+-        if ((keepAlive = aContentHandle->TryAddKeepAlive())) {
++        if (aContentHandle->GetAgentJobOwnerId() == 0 &&
++            (keepAlive = aContentHandle->TryAddKeepAlive())) {
+           actor = aActor;
+           return false;
+         }
+@@ -482,7 +483,9 @@ RemoteWorkerManager::LaunchNewContentProcess(const RemoteWorkerData& aData) {
+                            /* aRemoteType = */ remoteType,
+                            /* aGroup */ nullptr,
+                            hal::ProcessPriority::PROCESS_PRIORITY_FOREGROUND,
+-                           /* aPreferUsed */ true);
++                           /* aPreferUsed */ true,
++                           /* aBrowserId */ 0,
++                           /* aAgentJobOwnerId */ 0);
+                      })
+       ->Then(
+           GetMainThreadSerialEventTarget(), __func__,
+diff --git a/layout/generic/nsFrameSelection.cpp b/layout/generic/nsFrameSelection.cpp
+index 54a8068..b734286 100644
+--- a/layout/generic/nsFrameSelection.cpp
++++ b/layout/generic/nsFrameSelection.cpp
+@@ -14,6 +14,7 @@
+ #include "mozilla/Attributes.h"
+ #include "mozilla/AutoRestore.h"
+ #include "mozilla/BasePrincipal.h"
++#include "mozilla/dom/BrowsingContext.h"
+ #include "mozilla/HTMLEditor.h"
+ #include "mozilla/IntegerRange.h"
+ #include "mozilla/Logging.h"
+@@ -3397,6 +3398,11 @@ void AutoCopyListener::OnSelectionChange(Document* aDocument,
+     return;  // Don't care if we are still dragging.
+   }
+
++  if (aDocument && aDocument->GetBrowsingContext() &&
++      aDocument->GetBrowsingContext()->GetEffectiveAgentJobOwnerId() != 0) {
++    return;
++  }
++
+   if (!aDocument ||
+       aSelection.AreNormalAndCrossShadowBoundaryRangesCollapsed()) {
+ #ifdef DEBUG_CLIPBOARD
+diff --git a/netwerk/ipc/DocumentLoadListener.cpp b/netwerk/ipc/DocumentLoadListener.cpp
+index be47f59..14ac25b 100644
+--- a/netwerk/ipc/DocumentLoadListener.cpp
++++ b/netwerk/ipc/DocumentLoadListener.cpp
+@@ -1980,6 +1980,10 @@ bool DocumentLoadListener::MaybeTriggerProcessSwitch(
+   // Instead, check whether or not `parentWindow` is null.
+   RefPtr<CanonicalBrowsingContext> browsingContext =
+       GetLoadingBrowsingContext();
++  if (browsingContext && browsingContext->GetEffectiveAgentJobOwnerId() != 0) {
++    where = nsIBrowserDOMWindow::OPEN_CURRENTWINDOW;
++    switchToNewTab = false;
++  }
+   // If switching to a new tab, the final BC isn't a frame.
+   RefPtr<WindowGlobalParent> parentWindow =
+       switchToNewTab ? nullptr : GetParentWindowContext();
+@@ -2052,8 +2056,17 @@ bool DocumentLoadListener::MaybeTriggerProcessSwitch(
+        options.mTryUseBFCache, options.mActiveSessionHistoryEntry.get(),
+        switchToNewTab));
+
+-  // Check if a process switch is needed.
++  const uint64_t currentAgentJobOwnerId =
++      mContentParent ? mContentParent->GetAgentJobOwnerId() : 0;
++  const uint64_t targetAgentJobOwnerId =
++      browsingContext->GetEffectiveAgentJobOwnerId();
++
++  // Check if a process switch is needed.  A matching remoteType is not
++  // sufficient when the lease changed underneath an existing document: human
++  // and agent documents must never continue in the same content process.
+   if (currentRemoteType == options.mRemoteType &&
++      (options.mRemoteType == NOT_REMOTE_TYPE ||
++       currentAgentJobOwnerId == targetAgentJobOwnerId) &&
+       !options.mReplaceBrowsingContext && !switchToNewTab) {
+     MOZ_LOG(gProcessIsolationLog, LogLevel::Info,
+             ("Process Switch Abort: type (%s) is compatible",
+diff --git a/netwerk/protocol/http/nsHttpChannelAuthProvider.cpp b/netwerk/protocol/http/nsHttpChannelAuthProvider.cpp
+index b115882..9a317d4 100644
+--- a/netwerk/protocol/http/nsHttpChannelAuthProvider.cpp
++++ b/netwerk/protocol/http/nsHttpChannelAuthProvider.cpp
+@@ -16,6 +16,8 @@
+ #include "nsHttpHandler.h"
+ #include "nsIHttpAuthenticator.h"
+ #include "nsIHttpChannelInternal.h"
++#include "mozilla/dom/BrowsingContext.h"
++#include "mozilla/Services.h"
+ #include "nsIAuthPrompt2.h"
+ #include "nsIAuthPromptProvider.h"
+ #include "nsIInterfaceRequestor.h"
+@@ -24,6 +26,10 @@
+ #include "nsAuthInformationHolder.h"
+ #include "nsIStringBundle.h"
+ #include "nsIPromptService.h"
++#include "nsIObserverService.h"
++#include "nsIWritablePropertyBag2.h"
++#include "nsILoadInfo.h"
++#include "nsComponentManagerUtils.h"
+ #include "netCore.h"
+ #include "nsIHttpAuthenticableChannel.h"
+ #include "nsIURI.h"
+@@ -543,9 +549,36 @@ ChallengeRank Rank(const nsACString& aChallenge) {
+   return ChallengeRank::Unknown;
+ }
+ 
++static already_AddRefed<dom::BrowsingContext> GetAuthBrowsingContext(
++    nsILoadInfo* aLoadInfo) {
++  if (!aLoadInfo) {
++    return nullptr;
++  }
++  RefPtr<dom::BrowsingContext> browsingContext;
++  (void)aLoadInfo->GetTargetBrowsingContext(getter_AddRefs(browsingContext));
++  if (!browsingContext) {
++    (void)aLoadInfo->GetBrowsingContext(getter_AddRefs(browsingContext));
++  }
++  if (!browsingContext) {
++    (void)aLoadInfo->GetFrameBrowsingContext(getter_AddRefs(browsingContext));
++  }
++  if (!browsingContext) {
++    (void)aLoadInfo->GetAssociatedBrowsingContext(
++        getter_AddRefs(browsingContext));
++  }
++  return browsingContext.forget();
++}
++
+ nsresult nsHttpChannelAuthProvider::GetCredentials(
+     const nsACString& aChallenges, bool proxyAuth, nsCString& creds) {
+   LOG(("nsHttpChannelAuthProvider::GetCredentials"));
++  RefPtr<nsHttpChannelAuthProvider> self(this);
++  nsCOMPtr<nsIChannel> chan = do_QueryInterface(mAuthChannel);
++  nsCOMPtr<nsILoadInfo> loadInfo = chan ? chan->LoadInfo() : nullptr;
++  RefPtr<dom::BrowsingContext> browsingContext = GetAuthBrowsingContext(loadInfo);
++  // A synchronous prompt observer can change ownership during the challenge.
++  const bool agentOwned =
++      browsingContext && browsingContext->GetEffectiveAgentJobOwnerId() != 0;
+   nsAutoCString challenges(aChallenges);
+
+   using AuthChallenge = struct AuthChallenge {
+@@ -671,6 +704,9 @@ nsresult nsHttpChannelAuthProvider::GetCredentials(
+       //
+       rv = GetCredentialsForChallenge(cc[i].challenge, authType, proxyAuth,
+                                       auth, creds);
++      if (!mAuthChannel || (rv == NS_ERROR_ABORT && agentOwned)) {
++        return NS_ERROR_ABORT;
++      }
+       if (NS_SUCCEEDED(rv)) {
+         gotCreds = true;
+         *currentAuthType = authType;
+@@ -973,9 +1009,24 @@ nsresult nsHttpChannelAuthProvider::GetCredentialsForChallenge(
+   return rv;
+ }
+
+ bool nsHttpChannelAuthProvider::BlockPrompt(bool proxyAuth) {
+   // Verify that it's ok to prompt for credentials here, per spec
+   // http://xhr.spec.whatwg.org/#the-send%28%29-method
++
++  nsCOMPtr<nsIChannel> chan = do_QueryInterface(mAuthChannel);
++  nsCOMPtr<nsILoadInfo> loadInfo = chan ? chan->LoadInfo() : nullptr;
++  RefPtr<dom::BrowsingContext> browsingContext = GetAuthBrowsingContext(loadInfo);
++  if (browsingContext && browsingContext->GetEffectiveAgentJobOwnerId()) {
++    nsCOMPtr<nsIObserverService> observers = services::GetObserverService();
++    nsCOMPtr<nsIWritablePropertyBag2> props =
++        do_CreateInstance("@mozilla.org/hash-property-bag;1");
++    if (observers && props) {
++      props->SetPropertyAsInterface(u"browsingContext"_ns, browsingContext);
++      props->SetPropertyAsBool(u"proxy"_ns, proxyAuth);
++      observers->NotifyObservers(props, "brandbrowser-agent-auth", nullptr);
++    }
++    return true;
++  }
+
+   nsCOMPtr<nsIHttpChannelInternal> chanInternal =
+       do_QueryInterface(mAuthChannel);
+@@ -993,9 +1044,6 @@ bool nsHttpChannelAuthProvider::BlockPrompt(bool proxyAuth) {
+     // Do not block auth-dialog if this is a proxy authentication.
+     return false;
+   }
+-
+-  nsCOMPtr<nsIChannel> chan = do_QueryInterface(mAuthChannel);
+-  nsCOMPtr<nsILoadInfo> loadInfo = chan->LoadInfo();
+
+   // We will treat loads w/o loadInfo as a top level document.
+   bool topDoc = true;
+@@ -1475,6 +1523,9 @@ NS_IMETHODIMP nsHttpChannelAuthProvider::OnAuthCancelled(nsISupports* aContext,
+       }
+       nsAutoCString creds;
+       rv = GetCredentials(mRemainingChallenges, mProxyAuth, creds);
++      if (!mAuthChannel) {
++        return NS_OK;
++      }
+       if (NS_SUCCEEDED(rv)) {
+         // GetCredentials loaded the credentials from the cache or
+         // some other way in a synchronous manner, process those
+diff --git a/widget/PuppetWidget.cpp b/widget/PuppetWidget.cpp
+index e5721df..dd36e20 100644
+--- a/widget/PuppetWidget.cpp
++++ b/widget/PuppetWidget.cpp
+@@ -5,6 +5,7 @@
+ #include "gfxPlatform.h"
+ #include "nsRefreshDriver.h"
+ #include "mozilla/dom/BrowserChild.h"
++#include "mozilla/dom/BrowsingContext.h"
+ #include "mozilla/EventForwards.h"
+ #include "mozilla/IMEStateManager.h"
+ #include "mozilla/layers/CompositorBridgeChild.h"
+@@ -103,7 +104,9 @@ void PuppetWidget::InitIMEState() {
+   MOZ_ASSERT(mBrowserChild);
+   if (mNeedIMEStateInit) {
+     mContentCache.Clear();
+-    mBrowserChild->SendUpdateContentCache(mContentCache);
++    if (!IsAgentIsolatedWidget()) {
++      mBrowserChild->SendUpdateContentCache(mContentCache);
++    }
+     mIMENotificationRequestsOfParent = IMENotificationRequests();
+     mNeedIMEStateInit = false;
+   }
+@@ -174,7 +177,16 @@ void PuppetWidget::Resize(const DesktopSize& aSize, bool aRepaint) {
+   }
+ }
+
++bool PuppetWidget::IsAgentIsolatedWidget() const {
++  return mBrowserChild && mBrowserChild->GetBrowsingContext() &&
++         mBrowserChild->GetBrowsingContext()->GetEffectiveAgentJobOwnerId() !=
++             0;
++}
++
+ void PuppetWidget::SetFocus(Raise aRaise, CallerType aCallerType) {
++  if (IsAgentIsolatedWidget()) {
++    return;
++  }
+   if (aRaise == Raise::Yes && mBrowserChild) {
+     mBrowserChild->SendRequestFocus(true, aCallerType);
+   }
+@@ -270,8 +282,8 @@ nsEventStatus PuppetWidget::DispatchEvent(WidgetGUIEvent* aEvent) {
+     // the TextEventDispatcher.  In these cases, we shouldn't notify
+     // TextEventDispatcher of dispatching the event.
+     if (!dispatcher->IsDispatchingEvent() &&
+-        !(mNativeTextEventDispatcherListener &&
+-          !aEvent->mFlags.mIsSynthesizedForTests)) {
++        (aEvent->mFlags.mIsSynthesizedForTests ||
++         GetNativeTextEventDispatcherListener() == this)) {
+       DebugOnly<nsresult> rv =
+           dispatcher->BeginInputTransactionFor(aEvent, this);
+       NS_WARNING_ASSERTION(
+@@ -451,7 +463,7 @@ nsresult PuppetWidget::SynthesizeNativeTouchpadPan(
+
+ void PuppetWidget::LockNativePointer(
+     NativePointerLockMode aNativePointerLockMode) {
+-  if (!mBrowserChild) {
++  if (!mBrowserChild || IsAgentIsolatedWidget()) {
+     return;
+   }
+   mBrowserChild->SendLockNativePointer(aNativePointerLockMode);
+@@ -466,7 +478,7 @@ void PuppetWidget::UnlockNativePointer() {
+
+ void PuppetWidget::SetNativePointerLockMode(
+     NativePointerLockMode aNativePointerLockMode) {
+-  if (!mBrowserChild) {
++  if (!mBrowserChild || IsAgentIsolatedWidget()) {
+     return;
+   }
+   mBrowserChild->SendSetNativePointerLockMode(aNativePointerLockMode);
+@@ -552,12 +564,40 @@ bool PuppetWidget::CreateRemoteLayerManager(
+   return true;
+ }
+
++nsresult PuppetWidget::CommitLocalComposition(bool aCancel) {
++  if (!IMEStateManager::GetTextCompositionFor(this)) {
++    return NS_OK;
++  }
++
++  TextEventDispatcher* dispatcher = GetTextEventDispatcher();
++  if (void* pseudoIMEContext = dispatcher->GetPseudoIMEContext()) {
++    NativeIMEContext localContext;
++    localContext.InitWithRawNativeIMEContext(pseudoIMEContext);
++    if (localContext == mNativeIMEContext && dispatcher->IsComposing()) {
++      nsEventStatus status = nsEventStatus_eIgnore;
++      return dispatcher->CommitComposition(status, aCancel ? &EmptyString()
++                                                           : nullptr);
++    }
++  }
++
++  WidgetCompositionEvent event(
++      true, aCancel ? eCompositionCommit : eCompositionCommitAsIs, this);
++  InitEvent(event, nullptr);
++  event.mNativeIMEContext = mNativeIMEContext;
++  DispatchEvent(&event);
++  return NS_OK;
++}
++
+ nsresult PuppetWidget::RequestIMEToCommitComposition(bool aCancel) {
+   if (!mBrowserChild) {
+     return NS_ERROR_FAILURE;
+   }
+
+   MOZ_ASSERT(!Destroyed());
++
++  if (IsAgentIsolatedWidget()) {
++    return CommitLocalComposition(aCancel);
++  }
+
+   // There must not be composition which is caused by the PuppetWidget instance.
+   if (NS_WARN_IF(!mNativeIMEContext.IsValid())) {
+@@ -648,13 +688,16 @@ void PuppetWidget::SetInputContext(const InputContext& aContext,
+   // can be changed by user but native IME may not notify us of changing the
+   // open state on some platforms.
+   mInputContext.mIMEState.mOpen = IMEState::OPEN_STATE_NOT_SUPPORTED;
+-  if (!mBrowserChild) {
++  if (!mBrowserChild || IsAgentIsolatedWidget()) {
+     return;
+   }
+   mBrowserChild->SendSetInputContext(aContext, aAction);
+ }
+
+ InputContext PuppetWidget::GetInputContext() {
++  if (IsAgentIsolatedWidget()) {
++    return mInputContext;
++  }
+   // XXX Currently, we don't support retrieving IME open state from child
+   //     process.
+
+@@ -878,6 +921,12 @@ void PuppetWidget::SetCursor(const Cursor& aCursor) {
+     }
+   }
+
++  if (IsAgentIsolatedWidget()) {
++    mCursor = aCursor;
++    mUpdateCursor = false;
++    return;
++  }
++
+   if (!mBrowserChild->SendSetCursor(
+           aCursor.mDefaultCursor, std::move(customCursor), resolution.mX,
+           resolution.mY, aCursor.mHotspotX, aCursor.mHotspotY, force)) {
+@@ -1025,6 +1074,21 @@ NS_IMETHODIMP
+ PuppetWidget::NotifyIME(TextEventDispatcher* aTextEventDispatcher,
+                         const IMENotification& aIMENotification) {
+   MOZ_ASSERT(aTextEventDispatcher == mTextEventDispatcher);
++
++  // Lease-owned widgets always use local IME handling, even if a native
++  // listener was installed before the lease was established.  Commit and
++  // cancel requests must synchronously finish the local composition so editor
++  // contents are finalized without any parent-process IME IPC.
++  if (IsAgentIsolatedWidget()) {
++    switch (aIMENotification.mMessage) {
++      case REQUEST_TO_COMMIT_COMPOSITION:
++        return CommitLocalComposition(false);
++      case REQUEST_TO_CANCEL_COMPOSITION:
++        return CommitLocalComposition(true);
++      default:
++        return NS_OK;
++    }
++  }
+
+   // If there is different text event dispatcher listener for handling
+   // text event dispatcher, that means that native keyboard events and
+diff --git a/widget/PuppetWidget.h b/widget/PuppetWidget.h
+index 911c31e..135e2df 100644
+--- a/widget/PuppetWidget.h
++++ b/widget/PuppetWidget.h
+@@ -177,6 +177,9 @@ class PuppetWidget final : public nsIWidget,
+   InputContext GetInputContext() override;
+   NativeIMEContext GetNativeIMEContext() override;
+   TextEventDispatcherListener* GetNativeTextEventDispatcherListener() override {
++    if (IsAgentIsolatedWidget()) {
++      return this;
++    }
+     return mNativeTextEventDispatcherListener
+                ? mNativeTextEventDispatcherListener.get()
+                : this;
+@@ -188,6 +191,10 @@ class PuppetWidget final : public nsIWidget,
+
+   void SetCursor(const Cursor&) override;
+
++  // Agent-leased widgets live in a dedicated content process and must keep
++  // focus, cursor, pointer-lock, and IME state completely local.
++  bool IsAgentIsolatedWidget() const;
++
+   float GetDPI() override { return mDPI; }
+   double GetDefaultScaleInternal() override { return mDefaultScale; }
+
+@@ -316,6 +323,7 @@ class PuppetWidget final : public nsIWidget,
+   void Paint();
+
+   nsresult RequestIMEToCommitComposition(bool aCancel);
++  nsresult CommitLocalComposition(bool aCancel);
+   nsresult NotifyIMEOfFocusChange(const IMENotification& aIMENotification);
+   nsresult NotifyIMEOfSelectionChange(const IMENotification& aIMENotification);
+   nsresult NotifyIMEOfCompositionUpdate(

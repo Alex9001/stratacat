@@ -76,6 +76,16 @@ function pickerMode(mode) {
     : "upload";
 }
 
+export function resolveBrandUploadRoot(brandUuid) {
+  const brand = typeof brandUuid == "object" && brandUuid
+    ? brandUuid
+    : BrandCatalog.getCachedBrand(String(brandUuid ?? ""));
+  if (!brand || BrandCatalog.isDeletionPendingCached(brand.uuid)) {
+    return null;
+  }
+  return uploadRootForBrand(brand);
+}
+
 function coreBrand(brand) {
   return {
     uuid: brand.uuid,

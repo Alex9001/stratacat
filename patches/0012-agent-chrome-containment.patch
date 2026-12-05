@@ -1,0 +1,848 @@
+diff --git a/browser/actors/PromptParent.sys.mjs b/browser/actors/PromptParent.sys.mjs
+--- a/browser/actors/PromptParent.sys.mjs
++++ b/browser/actors/PromptParent.sys.mjs
+@@ -5,6 +5,8 @@
+ const lazy = {};
+ 
+ ChromeUtils.defineESModuleGetters(lazy, {
++  BrandAgentManager:
++    "resource:///modules/brandbrowser/BrandAgentManager.sys.mjs",
+   PromptUtils: "resource://gre/modules/PromptUtils.sys.mjs",
+   BrowserUtils: "resource://gre/modules/BrowserUtils.sys.mjs",
+ });
+@@ -12,6 +14,14 @@
+ ChromeUtils.defineLazyGetter(lazy, "gTabBrowserLocalization", function () {
+   return new Localization(["browser/tabbrowser.ftl"], true);
+ });
++
++function isAgentOwnedBC(bc) {
++  try {
++    return Boolean(bc?.top?.agentJobOwnerId);
++  } catch {
++    return false;
++  }
++}
+ 
+ /**
+  * @typedef {object} Dialog
+@@ -151,6 +161,44 @@
+    *         Resolves with the arguments returned from the modal prompt.
+    */
+   async openPromptWithTabDialogBox(args) {
++    const requestingContext = this.browsingContext;
++    if (isAgentOwnedBC(requestingContext)) {
++      const isBeforeUnload = Boolean(args.inPermitUnload);
++      const declined = {
++        ...args,
++        ok: isBeforeUnload,
++        buttonNumClicked: isBeforeUnload ? 0 : 1,
++        promptAborted: false,
++      };
++      if (
++        args.channel ||
++        args.promptType === "promptUserAndPass" ||
++        args.promptType === "promptPassword"
++      ) {
++        Services.obs.notifyObservers(
++          requestingContext,
++          "brandbrowser-agent-auth",
++          args.promptType
++        );
++        return declined;
++      }
++
++      Services.obs.notifyObservers(
++        requestingContext,
++        "brandbrowser-agent-prompt",
++        isBeforeUnload ? "beforeunload" : args.promptType
++      );
++      try {
++        const result = await lazy.BrandAgentManager.handleIncomingPrompt(
++          requestingContext,
++          args
++        );
++        return result ?? declined;
++      } catch {
++        return declined;
++      }
++    }
++
+     const COMMON_DIALOG = "chrome://global/content/commonDialog.xhtml";
+     const SELECT_DIALOG = "chrome://global/content/selectDialog.xhtml";
+     let uri = args.promptType == "select" ? SELECT_DIALOG : COMMON_DIALOG;
+diff --git a/browser/components/downloads/DownloadsCommon.sys.mjs b/browser/components/downloads/DownloadsCommon.sys.mjs
+--- a/browser/components/downloads/DownloadsCommon.sys.mjs
++++ b/browser/components/downloads/DownloadsCommon.sys.mjs
+@@ -29,6 +29,8 @@
+ const lazy = {};
+ 
+ ChromeUtils.defineESModuleGetters(lazy, {
++  BrandAgentManager:
++    "resource:///modules/brandbrowser/BrandAgentManager.sys.mjs",
+   BrowserWindowTracker: "resource:///modules/BrowserWindowTracker.sys.mjs",
+   DownloadHistory: "resource://gre/modules/DownloadHistory.sys.mjs",
+   DownloadUtils: "resource://gre/modules/DownloadUtils.sys.mjs",
+@@ -63,6 +65,42 @@
+   "browser.download.alwaysOpenPanel",
+   true
+ );
++
++function isAgentOwnedBC(bc) {
++  try {
++    return Boolean(bc?.top?.agentJobOwnerId);
++  } catch {
++    return false;
++  }
++}
++
++// Keep the attribution for later events if the leased tab has closed.
++const agentDownloads = new WeakSet();
++
++function isAgentDownload(download) {
++  if (agentDownloads.has(download)) {
++    return true;
++  }
++
++  const id = download.source?.browsingContextId;
++  let fromAgent = false;
++  if (id) {
++    try {
++      fromAgent = isAgentOwnedBC(BrowsingContext.get(id));
++    } catch {}
++  }
++
++  if (!fromAgent) {
++    try {
++      fromAgent = lazy.BrandAgentManager?.isAgentDownload?.(download);
++    } catch {}
++  }
++
++  if (fromAgent) {
++    agentDownloads.add(download);
++  }
++  return Boolean(fromAgent);
++}
+ 
+ const kDownloadsStringBundleUrl =
+   "chrome://browser/locale/downloads/downloads.properties";
+@@ -891,7 +929,10 @@
+       download.error?.becauseBlockedByReputationCheck ||
+       download.error?.becauseBlockedByContentAnalysis
+     ) {
+-      this._notifyDownloadEvent("error");
++      this._notifyDownloadEvent("error", download);
++    } else {
++      // Remember the source even if there is no notification at this point.
++      isAgentDownload(download);
+     }
+   },
+ 
+@@ -918,13 +959,13 @@
+         download.succeeded ||
+         (download.error && download.error.becauseBlocked)
+       ) {
+-        this._notifyDownloadEvent("finish");
++        this._notifyDownloadEvent("finish", download);
+       }
+     }
+ 
+     if (!download.newDownloadNotified) {
+       download.newDownloadNotified = true;
+-      this._notifyDownloadEvent("start", {
++      this._notifyDownloadEvent("start", download, {
+         openDownloadsListOnStart: download.openDownloadsListOnStart,
+       });
+     }
+@@ -982,12 +1023,22 @@
+    * @param {string} aType
+    *        Set to "start" for new downloads, "finish" for completed downloads,
+    *        "error" for downloads that failed and need attention
+-   * @param {boolean} [openDownloadsListOnStart]
++   * @param {Download} download
++   *        The download that produced the event.
++   * @param {boolean} [options.openDownloadsListOnStart]
+    *        (Only relevant when aType = "start")
+    *        true (default) - open the downloads panel.
+    *        false - only show an indicator notification.
+    */
+-  _notifyDownloadEvent(aType, { openDownloadsListOnStart = true } = {}) {
++  _notifyDownloadEvent(
++    aType,
++    download,
++    { openDownloadsListOnStart = true } = {}
++  ) {
++    if (isAgentDownload(download)) {
++      return;
++    }
++
+     DownloadsCommon.log(
+       "Attempting to notify that a new download has started or finished."
+     );
+@@ -1003,7 +1054,8 @@
+ 
+     let shouldOpenDownloadsPanel =
+       aType == "start" &&
+-      DownloadsCommon.summarizeDownloads(this._downloads).numDownloading <= 1 &&
++      this._downloads.filter(item => !item.stopped && !isAgentDownload(item))
++        .length <= 1 &&
+       lazy.gAlwaysOpenPanel;
+ 
+     // For new downloads after the first one, don't show the panel
+@@ -1324,7 +1376,10 @@
+   },
+ 
+   onDownloadStateChanged(download) {
+-    if (this._attentionSuppressed !== DownloadsCommon.SUPPRESS_NONE) {
++    if (
++      this._attentionSuppressed !== DownloadsCommon.SUPPRESS_NONE ||
++      isAgentDownload(download)
++    ) {
+       return;
+     }
+     let attention;
+diff --git a/browser/components/preferences/config/tabs-browsing.mjs b/browser/components/preferences/config/tabs-browsing.mjs
+--- a/browser/components/preferences/config/tabs-browsing.mjs
++++ b/browser/components/preferences/config/tabs-browsing.mjs
+@@ -104,6 +104,7 @@
+   { id: "sidebar.revamp", type: "bool" },
+   { id: "brandbrowser.tabsOnBottom", type: "bool" },
+   { id: "browser.tabs.inTitlebar", type: "int" },
++  { id: "brandbrowser.agent.enabled", type: "bool" },
+ ]);
+ 
+ if (lazy.AppConstants.platform === "win") {
+@@ -583,6 +584,11 @@
+   set: checked => (checked ? 0 : 1),
+ });
+ 
++Preferences.addSetting({
++  id: "brandBrowserAgentEnabled",
++  pref: "brandbrowser.agent.enabled",
++});
++
+ SettingGroupManager.registerGroups({
+   browserLayout: {
+     subcategory: "layout",
+@@ -628,6 +634,10 @@
+         id: "browserLayoutShowTitleBar",
+         l10nId: "browser-layout-show-titlebar",
+       },
++      {
++        id: "brandBrowserAgentEnabled",
++        l10nId: "brand-agent",
++      },
+     ],
+   },
+   tabs: {
+diff --git a/browser/components/prompts/PromptCollection.sys.mjs b/browser/components/prompts/PromptCollection.sys.mjs
+--- a/browser/components/prompts/PromptCollection.sys.mjs
++++ b/browser/components/prompts/PromptCollection.sys.mjs
+@@ -4,9 +4,19 @@
+ 
+ const lazy = {};
+ ChromeUtils.defineESModuleGetters(lazy, {
++  BrandAgentManager:
++    "resource:///modules/brandbrowser/BrandAgentManager.sys.mjs",
+   SelectableProfileService:
+     "resource:///modules/profiles/SelectableProfileService.sys.mjs",
+ });
++
++function isAgentOwnedBC(bc) {
++  try {
++    return Boolean(bc?.top?.agentJobOwnerId);
++  } catch {
++    return false;
++  }
++}
+ 
+ /**
+  * Implements nsIPromptCollection
+@@ -69,6 +79,21 @@
+   }
+ 
+   async asyncBeforeUnloadCheck(browsingContext) {
++    if (isAgentOwnedBC(browsingContext)) {
++      Services.obs.notifyObservers(
++        browsingContext,
++        "brandbrowser-agent-prompt",
++        "beforeunload"
++      );
++      try {
++        const result =
++          await lazy.BrandAgentManager.handleBeforeUnload(browsingContext);
++        return result ?? true;
++      } catch {
++        return true;
++      }
++    }
++
+     const docViewer = browsingContext?.docShell?.docViewer;
+     if (
+       (docViewer && !docViewer.isTabModalPromptAllowed) ||
+diff --git a/browser/components/tabbrowser/AsyncTabSwitcher.sys.mjs b/browser/components/tabbrowser/AsyncTabSwitcher.sys.mjs
+--- a/browser/components/tabbrowser/AsyncTabSwitcher.sys.mjs
++++ b/browser/components/tabbrowser/AsyncTabSwitcher.sys.mjs
+@@ -270,11 +270,11 @@
+     let browser = tab.linkedBrowser;
+     let remoteTab = browser.frameLoader?.remoteTab;
+     if (state == this.STATE_LOADING) {
+-      this.assert(!this.windowHidden);
++      this.assert(browser?._brandAgentKeepAlive || !this.windowHidden);
+ 
+       // If we're not in the process of warming this tab, we
+       // don't need to delay activating its DocShell.
+-      if (!this.warmingTabs.has(tab)) {
++      if (browser._brandAgentKeepAlive || !this.warmingTabs.has(tab)) {
+         browser.docShellIsActive = true;
+       }
+ 
+@@ -720,7 +720,10 @@
+ 
+   deactivateCachedBackgroundTabs() {
+     for (let tab of this.tabLayerCache) {
+-      if (tab !== this.requestedTab) {
++      if (
++        tab !== this.requestedTab &&
++        !tab.linkedBrowser?._brandAgentKeepAlive
++      ) {
+         let browser = tab.linkedBrowser;
+         browser.preserveLayers(true);
+         browser.docShellIsActive = false;
+@@ -927,14 +930,14 @@
+   }
+ 
+   /**
+-   * Check if the browser should be deactivated. If the browser is a print preview or
+-   * split view or PiP browser then we won't deactivate it.
++   * Check whether a background browser still needs its docshell to be active.
+    *
+    * @param browser The browser to check if it should be deactivated
+-   * @returns false if a print preview or PiP browser else true
++   * @returns {boolean} Whether the browser's docshell may be deactivated
+    */
+   shouldDeactivateDocShell(browser) {
+     return !(
++      browser?._brandAgentKeepAlive ||
+       this.tabbrowser._printPreviewBrowsers.has(browser) ||
+       this.tabbrowser.splitViewBrowsers.includes(browser) ||
+       lazy.PictureInPicture.isOriginatingBrowser(browser)
+@@ -942,6 +945,9 @@
+   }
+ 
+   shouldActivateDocShell(browser) {
++    if (browser?._brandAgentKeepAlive) {
++      return true;
++    }
+     let tab = this.tabbrowser.getTabForBrowser(browser);
+     let state = this.getTabState(tab);
+     return state == this.STATE_LOADING || state == this.STATE_LOADED;
+@@ -1022,12 +1028,18 @@
+   }
+ 
+   evictOldestTabFromCache() {
+-    let tab = this.tabLayerCache.shift();
+-    this.cleanUpTabAfterEviction(tab);
++    let index = this.tabLayerCache.findIndex(
++      tab => tab !== this.requestedTab && !tab.linkedBrowser?._brandAgentKeepAlive
++    );
++    if (index !== -1) {
++      let [tab] = this.tabLayerCache.splice(index, 1);
++      this.cleanUpTabAfterEviction(tab);
++    }
+   }
+ 
+   maybePromoteTabInLayerCache(tab) {
+     if (
++      !tab.linkedBrowser?._brandAgentKeepAlive &&
+       lazy.gTabCacheSize > 1 &&
+       tab.linkedBrowser.isRemoteBrowser &&
+       tab.linkedBrowser.currentURI.spec != "about:blank"
+diff --git a/browser/components/tabbrowser/content/tabbrowser.js b/browser/components/tabbrowser/content/tabbrowser.js
+--- a/browser/components/tabbrowser/content/tabbrowser.js
++++ b/browser/components/tabbrowser/content/tabbrowser.js
+@@ -32,6 +32,14 @@
+   const DIRECTION_FORWARD = 1;
+   const DIRECTION_BACKWARD = -1;
+   const TAB_LABEL_MAX_LENGTH = 256;
++
++  function isAgentOwnedBC(bc) {
++    try {
++      return Boolean(bc?.top?.agentJobOwnerId);
++    } catch {
++      return false;
++    }
++  }
+ 
+   function getBrandRouter() {
+     try {
+@@ -1787,9 +1795,10 @@
+ 
+       if (!gMultiProcessBrowser) {
+         oldBrowser.removeAttribute("primary");
+-        oldBrowser.docShellIsActive = false;
++        oldBrowser.docShellIsActive = Boolean(oldBrowser._brandAgentKeepAlive);
+         newBrowser.setAttribute("primary", "true");
+-        newBrowser.docShellIsActive = !document.hidden;
++        newBrowser.docShellIsActive =
++          Boolean(newBrowser._brandAgentKeepAlive) || !document.hidden;
+       }
+ 
+       this._selectedBrowser = newBrowser;
+@@ -3049,6 +3058,10 @@
+         this.tabpanels.appendChild(panel);
+       }
+ 
++      if (browser._brandAgentJobOwnerId) {
++        browser.browsingContext.agentJobOwnerId = browser._brandAgentJobOwnerId;
++      }
++
+       // wire up a progress listener for the new browser object.
+       let tabListener = new TabProgressListener(
+         aTab,
+@@ -3086,9 +3099,10 @@
+       // the layers for the preloaded tab to be dropped, and we'd see a flash
+       // of empty content instead.
+       //
+-      // So for all browsers except for the preloaded case, we set the browser
+-      // docShell to inactive.
+-      if (!usingPreloadedContent) {
++      // Leased browsers stay active from insertion onward.
++      if (browser._brandAgentKeepAlive) {
++        browser.docShellIsActive = true;
++      } else if (!usingPreloadedContent) {
+         browser.docShellIsActive = false;
+       }
+ 
+@@ -3125,11 +3139,12 @@
+     }
+ 
+     _mayDiscardBrowser(aTab, aForceDiscard) {
+-      let browser = aTab.linkedBrowser;
++      let browser = aTab?.linkedBrowser;
+       let action = aForceDiscard ? "unload" : "dontUnload";
+ 
+       if (
+         !aTab ||
++        browser?._brandAgentKeepAlive ||
+         aTab.selected ||
+         aTab.closing ||
+         this.#windowIsClosing ||
+@@ -3332,6 +3347,8 @@
+     /**
+      * @param {string} uriString
+      * @param {object} options
++     * @param {number} [options.agentJobOwnerId]
++     *   Owner to assign before a leased tab starts loading.
+      * @param {object} [options.eventDetail]
+      *   Additional information to include in the `CustomEvent.detail`
+      *   of the resulting TabOpen event.
+@@ -3350,6 +3367,7 @@
+     addTab(
+       uriString,
+       {
++        agentJobOwnerId,
+         allowInheritPrincipal,
+         allowThirdPartyFixup,
+         bulkOrderedOpen,
+@@ -3485,6 +3503,7 @@
+         }
+ 
+         ({ browser: b, usingPreloadedContent } = this._createBrowserForTab(t, {
++          agentJobOwnerId,
+           uriString,
+           uri,
+           preferredRemoteType,
+@@ -4306,6 +4325,7 @@
+     _createBrowserForTab(
+       tab,
+       {
++        agentJobOwnerId,
+         uriString,
+         uri,
+         name,
+@@ -4361,7 +4381,7 @@
+         usingPreloadedContent = false;
+       // If we open a new tab with the newtab URL in the default
+       // userContext, check if there is a preloaded browser ready.
+-      if (uriString == BROWSER_NEW_TAB_URL && !userContextId) {
++      if (uriString == BROWSER_NEW_TAB_URL && !userContextId && !agentJobOwnerId) {
+         b = NewTabPagePreloading.getPreloadedBrowser(window);
+         if (b) {
+           usingPreloadedContent = true;
+@@ -4381,6 +4401,10 @@
+         });
+       }
+ 
++      if (agentJobOwnerId) {
++        b._brandAgentKeepAlive = true;
++        b._brandAgentJobOwnerId = agentJobOwnerId;
++      }
+       tab.linkedBrowser = b;
+ 
+       this.#tabForBrowser.set(b, tab);
+@@ -8190,6 +8214,9 @@
+      * Returns true if a given browser's docshell should be active.
+      */
+     shouldActivateDocShell(aBrowser) {
++      if (aBrowser?._brandAgentKeepAlive) {
++        return true;
++      }
+       if (this._switcher) {
+         return this._switcher.shouldActivateDocShell(aBrowser);
+       }
+@@ -8402,6 +8429,14 @@
+     }
+ 
+     on_framefocusrequested(aEvent) {
++      if (
++        aEvent.target?._brandAgentKeepAlive ||
++        isAgentOwnedBC(aEvent.target?.browsingContext)
++      ) {
++        aEvent.preventDefault();
++        return;
++      }
++
+       let tab = this.getTabForBrowser(aEvent.target);
+       if (!tab || tab == this.selectedTab) {
+         // Let the focus manager try to do its thing by not calling
+@@ -8417,6 +8452,10 @@
+       if (!this._switcher) {
+         const inactive = document.hidden;
+         for (const browser of this.selectedBrowsers) {
++          if (browser._brandAgentKeepAlive) {
++            browser.docShellIsActive = true;
++            continue;
++          }
+           browser.preserveLayers(inactive);
+           browser.docShellIsActive = !inactive;
+         }
+diff --git a/browser/locales/en-US/browser/preferences/preferences.ftl b/browser/locales/en-US/browser/preferences/preferences.ftl
+--- a/browser/locales/en-US/browser/preferences/preferences.ftl
++++ b/browser/locales/en-US/browser/preferences/preferences.ftl
+@@ -373,6 +373,10 @@
+ browser-layout-show-titlebar =
+     .label = Show title bar
+     .description = Display the system window title bar above the toolbar.
++
++brand-agent =
++    .label = Enable local AI agent runtime
++    .description = Allow authorized local AI agents (MCP/CLI) to interact with opted-in Brands in the background over a local Unix socket.
+ 
+ page-navigation-group =
+     .label = Page navigation
+diff --git a/browser/modules/BrowserDOMWindow.sys.mjs b/browser/modules/BrowserDOMWindow.sys.mjs
+--- a/browser/modules/BrowserDOMWindow.sys.mjs
++++ b/browser/modules/BrowserDOMWindow.sys.mjs
+@@ -10,6 +10,8 @@
+ let lazy = {};
+ 
+ ChromeUtils.defineESModuleGetters(lazy, {
++  BrandAgentManager:
++    "resource:///modules/brandbrowser/BrandAgentManager.sys.mjs",
+   NimbusFeatures: "resource://nimbus/ExperimentAPI.sys.mjs",
+   TaskbarTabsUtils: "resource:///modules/taskbartabs/TaskbarTabsUtils.sys.mjs",
+   URILoadingHelper: "resource:///modules/URILoadingHelper.sys.mjs",
+@@ -28,6 +30,23 @@
+     "init"
+   )
+ );
++
++function isAgentOwnedBC(bc) {
++  try {
++    return Boolean(bc?.top?.agentJobOwnerId);
++  } catch {
++    return false;
++  }
++}
++
++function getAgentOpener(openWindowInfo, openerBrowser) {
++  const parent = openWindowInfo?.parent;
++  if (isAgentOwnedBC(parent)) {
++    return parent.top;
++  }
++  const opener = openerBrowser?.browsingContext;
++  return isAgentOwnedBC(opener) ? opener.top : null;
++}
+ 
+ /**
+  * This class is instantiated once for each browser window, and the instance
+@@ -98,6 +117,20 @@
+     aSkipLoad = false,
+     aWhere = undefined
+   ) {
++    const agentOpener = getAgentOpener(aOpenWindowInfo, aOpenerBrowser);
++    let agentManager;
++    if (agentOpener) {
++      try {
++        agentManager = lazy.BrandAgentManager;
++        if (typeof agentManager?.registerOpenedPopupTab !== "function") {
++          return null;
++        }
++      } catch {
++        return null;
++      }
++      aUserContextId = agentOpener.originAttributes.userContextId;
++    }
++
+     let win, needToFocusWin;
+ 
+     // try the current window. if we're in a popup or a taskbar tab, fall
+@@ -117,7 +150,7 @@
+       return null;
+     }
+ 
+-    if (aIsExternal && (!aURI || aURI.spec == "about:blank")) {
++    if (!agentOpener && aIsExternal && (!aURI || aURI.spec == "about:blank")) {
+       win.BrowserCommands.openTab(); // this also focuses the location bar
+       win.focus();
+       return win.gBrowser.selectedBrowser;
+@@ -129,7 +162,10 @@
+     //   * a link with `target="_blank"`, without modifiers
+     //   * `window.open` without features, without modifiers
+     let loadInBackground;
+-    if (aWhere === Ci.nsIBrowserDOMWindow.OPEN_NEWTAB_BACKGROUND) {
++    if (
++      agentOpener ||
++      aWhere === Ci.nsIBrowserDOMWindow.OPEN_NEWTAB_BACKGROUND
++    ) {
+       loadInBackground = true;
+     } else if (aWhere === Ci.nsIBrowserDOMWindow.OPEN_NEWTAB_FOREGROUND) {
+       loadInBackground = false;
+@@ -153,7 +189,23 @@
+     };
+ 
+     let tab;
+-    if (aWhere == Ci.nsIBrowserDOMWindow.OPEN_NEWTAB_AFTER_CURRENT) {
++    if (agentOpener) {
++      tab = win.gBrowser.addTab(uriString, {
++        ...tabOptions,
++        agentJobOwnerId: agentOpener.agentJobOwnerId,
++        skipAnimation: true,
++        skipBackgroundNotify: true,
++      });
++      if (!tab) {
++        return null;
++      }
++      try {
++        agentManager.registerOpenedPopupTab(tab, aOpenWindowInfo);
++      } catch {
++        win.gBrowser.removeTab(tab, { animate: false, skipPermitUnload: true });
++        return null;
++      }
++    } else if (aWhere == Ci.nsIBrowserDOMWindow.OPEN_NEWTAB_AFTER_CURRENT) {
+       tab = win.gBrowser.addAdjacentTab(
+         win.gBrowser.selectedTab,
+         uriString,
+@@ -165,7 +217,7 @@
+ 
+     let browser = win.gBrowser.getBrowserForTab(tab);
+ 
+-    if (needToFocusWin || (!loadInBackground && aIsExternal)) {
++    if (!agentOpener && (needToFocusWin || (!loadInBackground && aIsExternal))) {
+       win.focus();
+     }
+ 
+@@ -269,6 +321,13 @@
+       lazy.NimbusFeatures.externalLinkHandling.recordExposureEvent({
+         once: true,
+       });
++    }
++
++    if (
++      aWhere != Ci.nsIBrowserDOMWindow.OPEN_PRINT_BROWSER &&
++      isAgentOwnedBC(aOpenWindowInfo?.parent)
++    ) {
++      aWhere = Ci.nsIBrowserDOMWindow.OPEN_NEWTAB_BACKGROUND;
+     }
+ 
+     if (aWhere == Ci.nsIBrowserDOMWindow.OPEN_DEFAULTWINDOW) {
+@@ -483,6 +542,10 @@
+       );
+     }
+ 
++    if (getAgentOpener(aParams?.openWindowInfo, aParams?.openerBrowser)) {
++      aWhere = Ci.nsIBrowserDOMWindow.OPEN_NEWTAB_BACKGROUND;
++    }
++
+     if (
+       aWhere != Ci.nsIBrowserDOMWindow.OPEN_NEWTAB &&
+       aWhere != Ci.nsIBrowserDOMWindow.OPEN_NEWTAB_BACKGROUND &&
+diff --git a/toolkit/actors/AutoCompleteParent.sys.mjs b/toolkit/actors/AutoCompleteParent.sys.mjs
+--- a/toolkit/actors/AutoCompleteParent.sys.mjs
++++ b/toolkit/actors/AutoCompleteParent.sys.mjs
+@@ -11,6 +11,14 @@
+   clearTimeout: "resource://gre/modules/Timer.sys.mjs",
+   setTimeout: "resource://gre/modules/Timer.sys.mjs",
+ });
++
++function isAgentOwnedBC(bc) {
++  try {
++    return Boolean(bc?.top?.agentJobOwnerId);
++  } catch {
++    return false;
++  }
++}
+ 
+ const PREF_SECURITY_DELAY = "security.notification_enable_delay";
+ 
+@@ -364,6 +372,19 @@
+   }
+ 
+   async receiveMessage(message) {
++    if (isAgentOwnedBC(this.browsingContext)) {
++      this.closePopup();
++      const isSearch = message.name === "AutoComplete:StartSearch";
++      if (isSearch || message.name === "AutoComplete:MaybeOpenPopup") {
++        Services.obs.notifyObservers(
++          this.browsingContext,
++          "brandbrowser-agent-blocked-action",
++          "autocomplete"
++        );
++      }
++      return isSearch ? [] : false;
++    }
++
+     let browser = this.browsingContext.top.embedderElement;
+ 
+     if (
+diff --git a/toolkit/actors/InputPickerParentCommon.sys.mjs b/toolkit/actors/InputPickerParentCommon.sys.mjs
+--- a/toolkit/actors/InputPickerParentCommon.sys.mjs
++++ b/toolkit/actors/InputPickerParentCommon.sys.mjs
+@@ -1,6 +1,14 @@
+ /* This Source Code Form is subject to the terms of the Mozilla Public
+  * License, v. 2.0. If a copy of the MPL was not distributed with this
+  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
++
++function isAgentOwnedBC(bc) {
++  try {
++    return Boolean(bc?.top?.agentJobOwnerId);
++  } catch {
++    return false;
++  }
++}
+ 
+ const DEBUG = false;
+ function debug(aStr) {
+@@ -84,6 +92,16 @@
+ 
+   // Get picker from browser and show it anchored to the input box.
+   showPicker(aData) {
++    if (isAgentOwnedBC(this.browsingContext)) {
++      Services.obs.notifyObservers(
++        this.browsingContext,
++        "brandbrowser-agent-blocked-action",
++        "date-time-picker"
++      );
++      this.sendAsyncMessage("InputPicker:Closed", {});
++      return;
++    }
++
+     let rect = aData.rect;
+     let type = aData.type;
+     let detail = aData.detail;
+diff --git a/toolkit/actors/SelectParent.sys.mjs b/toolkit/actors/SelectParent.sys.mjs
+--- a/toolkit/actors/SelectParent.sys.mjs
++++ b/toolkit/actors/SelectParent.sys.mjs
+@@ -6,6 +6,14 @@
+ import { XPCOMUtils } from "resource://gre/modules/XPCOMUtils.sys.mjs";
+ 
+ const lazy = {};
++
++function isAgentOwnedBC(bc) {
++  try {
++    return Boolean(bc?.top?.agentJobOwnerId);
++  } catch {
++    return false;
++  }
++}
+ 
+ let prefsChanged = false;
+ 
+@@ -838,6 +846,19 @@
+   }
+ 
+   receiveMessage(message) {
++    if (
++      message.name === "Forms:ShowDropDown" &&
++      isAgentOwnedBC(this.browsingContext)
++    ) {
++      Services.obs.notifyObservers(
++        this.browsingContext,
++        "brandbrowser-agent-blocked-action",
++        "select"
++      );
++      this.sendAsyncMessage("Forms:DismissedDropDown", {});
++      return;
++    }
++
+     switch (message.name) {
+       case "Forms:ShowDropDown": {
+         let menulist = this._menulist || this._createMenulist();
+diff --git a/toolkit/components/printing/content/printUtils.js b/toolkit/components/printing/content/printUtils.js
+--- a/toolkit/components/printing/content/printUtils.js
++++ b/toolkit/components/printing/content/printUtils.js
+@@ -228,6 +228,15 @@
+    *        {printFrameOnly}      Whether to print the selected frame.
+    */
+   startPrintWindow(aBrowsingContext, aOptions) {
++    if (this._isAgentOwnedBC(aBrowsingContext)) {
++      Services.obs.notifyObservers(
++        aBrowsingContext,
++        "brandbrowser-agent-blocked-action",
++        "print"
++      );
++      return null;
++    }
++
+     // At most, one of these is set.
+     let { printSelectionOnly, printFrameOnly, windowDotPrintOpenWindowInfo } =
+       aOptions || {};
+@@ -410,6 +419,14 @@
+   },
+ 
+   // "private" methods and members. Don't use them.
++
++  _isAgentOwnedBC(bc) {
++    try {
++      return Boolean(bc?.top?.agentJobOwnerId);
++    } catch {
++      return false;
++    }
++  },
+ 
+   _getErrorCodeForNSResult(nsresult) {
+     const MSG_CODES = [
+diff --git a/toolkit/mozapps/handling/ContentDispatchChooser.sys.mjs b/toolkit/mozapps/handling/ContentDispatchChooser.sys.mjs
+--- a/toolkit/mozapps/handling/ContentDispatchChooser.sys.mjs
++++ b/toolkit/mozapps/handling/ContentDispatchChooser.sys.mjs
+@@ -24,6 +24,14 @@
+ const PROTOCOL_HANDLER_OPEN_PERM_KEY = "open-protocol-handler";
+ const PERMISSION_KEY_DELIMITER = "^";
+ 
++function isAgentOwnedBC(bc) {
++  try {
++    return Boolean(bc?.top?.agentJobOwnerId);
++  } catch {
++    return false;
++  }
++}
++
+ export class nsContentDispatchChooser {
+   /**
+    * Prompt the user to open an external application.
+@@ -46,6 +54,15 @@
+     aBrowsingContext,
+     aTriggeredExternally = false
+   ) {
++    if (isAgentOwnedBC(aBrowsingContext)) {
++      Services.obs.notifyObservers(
++        aBrowsingContext,
++        "brandbrowser-agent-blocked-action",
++        "external-protocol"
++      );
++      return;
++    }
++
+     const isStandardProtocol = E10SUtils.STANDARD_SAFE_PROTOCOLS.includes(
+       aURI.scheme
+     );

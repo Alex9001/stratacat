@@ -1,8 +1,14 @@
 [DEFAULT]
-support-files = ["head.js"]
+support-files = [
+  "head.js",
+  "agent_fixture.html",
+  "agent_oop_frame.html",
+  "agent_popup.html",
+]
 
 ["browser_brand_isolation.js"]
 ["browser_brand_switching_and_popups.js"]
 ["browser_filepicker_and_downloads.js"]
 ["browser_urlbar_and_history_scoping.js"]
 ["browser_brand_deletion_recovery.js"]
+["browser_brand_agent_background.js"]

@@ -18,6 +18,10 @@ ChromeUtils.defineESModuleGetters(lazy, {
     "resource:///modules/brandbrowser/BrandUrlbarProvider.sys.mjs",
   BrandWindowController:
     "resource:///modules/brandbrowser/BrandWindowController.sys.mjs",
+  BrandAgentManager:
+    "resource:///modules/brandbrowser/BrandAgentManager.sys.mjs",
+  BrandAgentServer:
+    "resource:///modules/brandbrowser/BrandAgentServer.sys.mjs",
 });
 const windowTopic = "browser-delayed-startup-finished";
 const locks = {
@@ -112,6 +116,7 @@ export const BrandBrowserGlue = {
   },
   async _init() {
     const branch = Services.prefs.getDefaultBranch("");
+    branch.setBoolPref("brandbrowser.agent.enabled", false);
     for (const [name, value] of Object.entries(locks)) {
       if (Services.prefs.prefIsLocked(name)) {
         Services.prefs.unlockPref(name);
@@ -146,6 +151,8 @@ export const BrandBrowserGlue = {
     await attempt("BrandActivityStore", () => BrandActivityStore.init());
     await attempt("BrandTunnelManager", () => BrandTunnelManager.init());
     await attempt("BrandTabUnloader", () => BrandTabUnloader.init());
+    await attempt("BrandAgentManager", () => lazy.BrandAgentManager.init());
+    await attempt("BrandAgentServer", () => lazy.BrandAgentServer.init());
     await attempt("BrandUrlbarProvider", () => {
       this._provider = lazy.BrandUrlbarProvider;
       this._provider.register();
@@ -223,6 +230,16 @@ export const BrandBrowserGlue = {
   async _shutdown() {
     Services.obs.removeObserver(this, windowTopic);
     await this._ready?.catch(console.error);
+    try {
+      await lazy.BrandAgentServer?.shutdown?.();
+    } catch (ex) {
+      console.error("BrandBrowserGlue: BrandAgentServer shutdown failed", ex);
+    }
+    try {
+      await lazy.BrandAgentManager?.shutdown?.();
+    } catch (ex) {
+      console.error("BrandBrowserGlue: BrandAgentManager shutdown failed", ex);
+    }
     BrandFileGuard.shutdown();
     BrandRouter.shutdown();
     BrandTabUnloader.shutdown();

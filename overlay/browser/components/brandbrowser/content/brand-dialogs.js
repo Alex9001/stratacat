@@ -252,7 +252,25 @@ var BrandDialogs = class {
     paths.append(upload.field, download.field);
     const route = this.routeEditor(brand?.route);
 
-    fields.append(identity, social.field, paths, route.field);
+    const agent = this.section("agent-section");
+    const agentEnabled = this.input("checkbox");
+    agentEnabled.name = "agentAllowed";
+    agentEnabled.checked = brand?.agentAllowed === true;
+    const agentEnabledField = this.field("agent-allowed", agentEnabled);
+    agentEnabledField.classList.add("brandbrowser-checkbox");
+    const allowedOrigins = controller.element("textarea");
+    allowedOrigins.name = "allowedOrigins";
+    allowedOrigins.value = (brand?.allowedOrigins ?? []).join("\n");
+    allowedOrigins.rows = 4;
+    allowedOrigins.spellcheck = false;
+    const updateAllowedOrigins = () => {
+      allowedOrigins.disabled = !agentEnabled.checked;
+    };
+    agentEnabled.addEventListener("change", updateAllowedOrigins);
+    updateAllowedOrigins();
+    agent.append(agentEnabledField, this.field("agent-allowed-origins", allowedOrigins));
+
+    fields.append(identity, social.field, paths, route.field, agent);
     const cancel = controller.button("cancel", () => dialog.close());
     const save = controller.label(controller.element("button", "brandbrowser-primary"), "save");
     save.type = "submit";
@@ -281,6 +299,9 @@ var BrandDialogs = class {
         downloadDir: download.value,
         socialTemplates: social.getValue(),
         route: routeValue,
+        agentAllowed: agentEnabled.checked,
+        allowedOrigins: allowedOrigins.value.split(/\r?\n/)
+          .map(origin => origin.trim()).filter(Boolean),
       };
       // Let the catalog choose the default at save time across all windows.
       if (brand || colorEdited) {

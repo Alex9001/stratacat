@@ -1,0 +1,13 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>OAuth Popup</title></head>
+<body>
+  <p id="popup-status">Authorizing...</p>
+  <script>
+    if (window.opener) {
+      window.opener.postMessage({ type: "oauth_done", token: "ok-123" }, "*");
+      document.getElementById("popup-status").textContent = "Sent";
+    }
+  </script>
+</body>
+</html>

@@ -1,0 +1,548 @@
+import { setTimeout, clearTimeout } from "resource://gre/modules/Timer.sys.mjs";
+import { FileUtils } from "resource://gre/modules/FileUtils.sys.mjs";
+import { Subprocess } from "resource://gre/modules/Subprocess.sys.mjs";
+
+const INTERCEPT_TOPIC = "brandbrowser-intercept-filepicker";
+const LEGACY_PICKER_TOPIC = "file-input-picker-opening";
+const GRANT_TTL_MS = 15000;
+const RETURN_OK = 0;
+const RETURN_CANCEL = 1;
+
+
+function numberOrZero(value) {
+  const numeric = Number(value ?? 0);
+  return Number.isFinite(numeric) ? numeric : 0;
+}
+
+function safeString(value) {
+  return String(value ?? "");
+}
+
+function normalizeOrigin(value) {
+  return safeString(value);
+}
+
+function principalOriginMatches(inputOrigin, inputUserContextId, grantOrigin) {
+  const actual = normalizeOrigin(inputOrigin);
+  const expected = normalizeOrigin(grantOrigin);
+  if (!actual || !expected) {
+    return false;
+  }
+  if (actual === expected) {
+    return true;
+  }
+  // FilePickerParent::RecvOpen supplies principal->GetOriginNoSuffix() plus
+  // userContextId separately, whereas WindowGlobal/Document principals use
+  // full .origin (including ^userContextId=N and optional partitionKey).
+  if (actual.includes("^")) {
+    return false;
+  }
+  const [expectedNoSuffix, expectedSuffix = ""] = expected.split("^");
+  if (actual !== expectedNoSuffix) {
+    return false;
+  }
+  const ucidMatch = /(?:^|&)userContextId=(\d+)(?:&|$)/u.exec(expectedSuffix);
+  if (ucidMatch) {
+    return numberOrZero(inputUserContextId) === Number(ucidMatch[1]);
+  }
+  return numberOrZero(inputUserContextId) === 0;
+}
+
+function cloneFile(file) {
+  try {
+    return file.clone();
+  } catch (ex) {
+    return file;
+  }
+}
+
+export function makeChooserGrantKey({
+  jobOwnerId = 0,
+  leaseEpoch = 0,
+  browsingContextId = 0,
+  innerWindowId = 0,
+  principalOrigin = "",
+  actionId = "",
+} = {}) {
+  return [
+    numberOrZero(jobOwnerId),
+    numberOrZero(leaseEpoch),
+    numberOrZero(browsingContextId),
+    numberOrZero(innerWindowId),
+    normalizeOrigin(principalOrigin),
+    safeString(actionId),
+  ].join("\u0000");
+}
+
+function bagGet(subject, name, fallback = undefined) {
+  if (!subject) {
+    return fallback;
+  }
+  try {
+    switch (name) {
+      case "userContextId":
+        return subject.getPropertyAsUint32(name);
+      case "agentJobOwnerId":
+      case "innerWindowId":
+      case "browsingContextId":
+      case "leaseEpoch":
+        if (typeof subject.getPropertyAsUint64 == "function") {
+          return subject.getPropertyAsUint64(name);
+        }
+        break;
+      case "mode":
+        return subject.getPropertyAsInt32(name);
+      case "title":
+      case "paths":
+        return subject.getPropertyAsAString(name);
+      case "principalOrigin":
+        return subject.getPropertyAsACString(name);
+    }
+  } catch (ex) {}
+  try {
+    if (typeof subject.getProperty == "function") {
+      const value = subject.getProperty(name);
+      if (value !== undefined) {
+        return value;
+      }
+    }
+  } catch (ex) {}
+  try {
+    return subject[name] ?? fallback;
+  } catch (ex) {
+    return fallback;
+  }
+}
+
+function bagSet(subject, name, value) {
+  if (!subject) {
+    return;
+  }
+  try {
+    if (typeof value == "boolean" && typeof subject.setPropertyAsBool == "function") {
+      subject.setPropertyAsBool(name, value);
+      return;
+    }
+    if (typeof value == "number" && typeof subject.setPropertyAsInt32 == "function") {
+      subject.setPropertyAsInt32(name, value);
+      return;
+    }
+    if (typeof value == "string" && typeof subject.setPropertyAsAString == "function") {
+      subject.setPropertyAsAString(name, value);
+      return;
+    }
+  } catch (ex) {}
+  try {
+    if (typeof subject.setProperty == "function") {
+      subject.setProperty(name, value);
+      return;
+    }
+  } catch (ex) {}
+  try {
+    subject[name] = value;
+  } catch (ex) {}
+}
+
+function extractBrowsingContext(subject) {
+  try {
+    const supports = bagGet(subject, "browsingContext", null);
+    return supports?.browsingContext ?? supports ?? null;
+  } catch (ex) {
+    return null;
+  }
+}
+
+function inputBrowsingContext(input) {
+  try {
+    return input?.ownerDocument?.browsingContext ?? input?.ownerGlobal?.browsingContext ?? null;
+  } catch (ex) {
+    return null;
+  }
+}
+
+function topAgentJobOwnerId(browsingContext) {
+  try {
+    return numberOrZero(browsingContext?.top?.agentJobOwnerId ?? browsingContext?.agentJobOwnerId);
+  } catch (ex) {
+    return 0;
+  }
+}
+
+async function readStreamFully(stream) {
+  let output = "";
+  if (!stream) {
+    return output;
+  }
+  while (true) {
+    const chunk = await stream.readString();
+    if (!chunk) {
+      break;
+    }
+    output += chunk;
+    if (output.length > 1024 * 1024) {
+      throw new Error("brandbrowser-agent produced too much output");
+    }
+  }
+  return output;
+}
+
+function parseStageOutput(output, fallbackPath) {
+  const text = output.trim();
+  if (!text) {
+    throw new Error("brandbrowser-agent stage-file produced no result");
+  }
+  const lastLine = text.split(/\r?\n/u).filter(Boolean).at(-1);
+  try {
+    const parsed = JSON.parse(lastLine);
+    if (parsed && typeof parsed == "object") {
+      return parsed;
+    }
+  } catch (ex) {}
+  return { path: lastLine || fallbackPath };
+}
+
+export const BrandAgentFileBroker = {
+  _initialized: false,
+  _grants: new Map(),
+  _stagingDirs: new Map(),
+  _leaseValidator: null,
+  grantTtlMs: GRANT_TTL_MS,
+
+  init() {
+    if (this._initialized) {
+      return;
+    }
+    this._initialized = true;
+    Services.obs.addObserver(this, INTERCEPT_TOPIC);
+    Services.obs.addObserver(this, LEGACY_PICKER_TOPIC);
+  },
+
+  async shutdown() {
+    if (!this._initialized) {
+      return;
+    }
+    this._initialized = false;
+    Services.obs.removeObserver(this, INTERCEPT_TOPIC);
+    Services.obs.removeObserver(this, LEGACY_PICKER_TOPIC);
+    this.cancelChooserGrants();
+    await Promise.all([...this._stagingDirs.keys()].map(id => this.cleanupSession(id)));
+  },
+
+  QueryInterface: ChromeUtils.generateQI(["nsIObserver"]),
+
+  setLeaseValidator(validator) {
+    this._leaseValidator = typeof validator == "function" ? validator : null;
+  },
+
+  agentBinaryFile() {
+    const override = Services.env.get("BRANDBROWSER_AGENT_BIN");
+    if (override) {
+      return new FileUtils.File(override);
+    }
+    const binary = cloneFile(Services.dirsvc.get("GreBinD", Ci.nsIFile));
+    binary.append(
+      Services.appinfo.OS === "WINNT" ? "brandbrowser-agent.exe" : "brandbrowser-agent",
+    );
+    return binary;
+  },
+
+  async ensureSessionStaging(session) {
+    if (!session?.uploadRoot || !session?.id) {
+      throw new Error("Cannot stage files without a session upload root");
+    }
+    const key = session.id;
+    const existing = this._stagingDirs.get(key);
+    if (existing) {
+      return existing.path;
+    }
+    // Keep validated copies outside the candidate tree. A user-writable
+    // upload root must never control the destination or recursive cleanup.
+    const path = await IOUtils.createUniqueDirectory(PathUtils.profileDir, "agent-stage-", 0o700);
+    const entry = { path, uploadRoot: session.uploadRoot };
+    this._stagingDirs.set(key, entry);
+    return path;
+  },
+
+  async stageFile(session, candidatePath) {
+    const binary = this.agentBinaryFile();
+    if (!binary.exists() || !binary.isFile()) {
+      throw new Error(`Missing brandbrowser-agent binary: ${binary.path}`);
+    }
+    if (typeof candidatePath != "string" || !candidatePath) {
+      throw new Error("file.stage requires a path");
+    }
+    const sessionDir = await this.ensureSessionStaging(session);
+    const directory = new FileUtils.File(await IOUtils.createUniqueDirectory(sessionDir, "asset-", 0o700));
+    directory.normalize();
+    const stagingDir = directory.path;
+    const proc = await Subprocess.call({
+      command: binary.path,
+      arguments: [
+        "stage-file",
+        "--root",
+        session.uploadRoot,
+        "--path",
+        candidatePath,
+        "--dest",
+        stagingDir,
+      ],
+      environmentAppend: true,
+    });
+    let timeout = null;
+    const timeoutPromise = new Promise((_, reject) => {
+      timeout = setTimeout(() => reject(new Error("Timed out staging file")), 15000);
+    });
+    try {
+      const [output, waitResult] = await Promise.race([
+        Promise.all([readStreamFully(proc.stdout), proc.wait()]),
+        timeoutPromise,
+      ]);
+      const exitCode = typeof waitResult == "object" ? waitResult.exitCode : waitResult;
+      if (exitCode !== 0 && exitCode !== undefined) {
+        throw new Error(`brandbrowser-agent stage-file exited with ${exitCode}`);
+      }
+      const staged = parseStageOutput(output, candidatePath);
+      const stagedPath = staged.staged_path ?? staged.stagedPath ?? staged.path;
+      if (!this._validateStagedPaths([stagedPath], stagingDir)) {
+        throw new Error("Staged file escaped its private staging directory");
+      }
+      const file = new FileUtils.File(stagedPath);
+      const canonical = file.clone();
+      canonical.normalize();
+      if (!file.isFile() || file.isSymlink() || canonical.path !== stagedPath ||
+          (file.permissions & 0o777) !== 0o600) {
+        throw new Error("Invalid staged file");
+      }
+      return {
+        asset_id: safeString(staged.asset_id ?? staged.assetId ?? Services.uuid.generateUUID().toString().replace(/[{}]/g, "")),
+        name: PathUtils.filename(stagedPath),
+        size: file.fileSize,
+        sha256: staged.sha256 || await IOUtils.computeHexDigest(stagedPath, "sha256"),
+        path: stagedPath,
+        staged_path: stagedPath,
+      };
+    } catch (ex) {
+      try {
+        await proc.kill();
+      } catch (killError) {}
+      throw ex;
+    } finally {
+      if (timeout) {
+        clearTimeout(timeout);
+      }
+    }
+  },
+
+  makeActionId() {
+    return Services.uuid.generateUUID().toString().replace(/[{}]/g, "").toLowerCase();
+  },
+
+  armChooserGrant({
+    jobOwnerId,
+    leaseEpoch,
+    browsingContextId,
+    innerWindowId,
+    principalOrigin,
+    userContextId,
+    paths,
+    actionId = this.makeActionId(),
+    ttlMs = this.grantTtlMs,
+  }) {
+    const key = makeChooserGrantKey({
+      jobOwnerId,
+      leaseEpoch,
+      browsingContextId,
+      innerWindowId,
+      principalOrigin,
+      actionId,
+    });
+    const grant = {
+      key,
+      jobOwnerId: numberOrZero(jobOwnerId),
+      leaseEpoch: numberOrZero(leaseEpoch),
+      browsingContextId: numberOrZero(browsingContextId),
+      innerWindowId: numberOrZero(innerWindowId),
+      principalOrigin: normalizeOrigin(principalOrigin),
+      actionId,
+      userContextId,
+      paths: Array.from(paths ?? [], safeString).filter(Boolean),
+      expiresAt: Date.now() + Math.min(GRANT_TTL_MS, Math.max(1, Number(ttlMs) || GRANT_TTL_MS)),
+    };
+    if (![jobOwnerId, leaseEpoch, browsingContextId, innerWindowId].every(
+      id => Number.isSafeInteger(id) && id > 0
+    ) || !principalOrigin || !actionId || !this._validateStagedPaths(paths)) {
+      throw new Error("Incomplete agent chooser grant");
+    }
+    this.cancelChooserGrants(jobOwnerId, leaseEpoch);
+    const consumed = new Promise(resolve => {
+      const timeout = setTimeout(() => this._finishGrant(grant, false), grant.expiresAt - Date.now());
+      grant.finish = accepted => {
+        clearTimeout(timeout);
+        resolve(accepted);
+      };
+    });
+    this._grants.set(key, grant);
+    return { actionId, key, expiresAt: grant.expiresAt, consumed };
+  },
+
+  _finishGrant(grant, accepted) {
+    this._grants.delete(grant.key);
+    grant.finish(accepted);
+  },
+
+  cancelChooserGrants(jobOwnerId = 0, leaseEpoch = null) {
+    for (const grant of this._grants.values()) {
+      if ((!jobOwnerId || grant.jobOwnerId === jobOwnerId) &&
+          (leaseEpoch === null || grant.leaseEpoch === leaseEpoch)) {
+        this._finishGrant(grant, false);
+      }
+    }
+  },
+
+  _consumeGrant(input) {
+    // The native bag carries the window identity. The serialized upload
+    // action supplies the remaining fields when native callers omit them.
+    for (const grant of this._grants.values()) {
+      if (grant.jobOwnerId !== input.jobOwnerId) {
+        continue;
+      }
+      const accepted = grant.pickerOpened === true && grant.expiresAt > Date.now() &&
+        this._leaseValidator?.(grant.jobOwnerId, grant.leaseEpoch) === true &&
+        input.browsingContextId === grant.browsingContextId &&
+        input.innerWindowId === grant.innerWindowId &&
+        (grant.userContextId === undefined || input.userContextId === grant.userContextId) &&
+        principalOriginMatches(input.principalOrigin, input.userContextId, grant.principalOrigin) &&
+        (input.actionId == null || input.actionId === grant.actionId) &&
+        (input.leaseEpoch == null || input.leaseEpoch === grant.leaseEpoch) &&
+        (input.mode === Ci.nsIFilePicker.modeOpenMultiple || grant.paths.length === 1);
+      this._finishGrant(grant, accepted);
+      return accepted ? grant : null;
+    }
+    return null;
+  },
+
+  _complete(subject, accepted, paths = []) {
+    bagSet(subject, "intercepted", true);
+    bagSet(subject, "result", accepted ? RETURN_OK : RETURN_CANCEL);
+    bagSet(subject, "paths", accepted ? paths.join("\n") : "");
+    return !accepted;
+  },
+
+  _validateMode(mode) {
+    const numeric = numberOrZero(mode);
+    return numeric === Ci.nsIFilePicker.modeOpen || numeric === Ci.nsIFilePicker.modeOpenMultiple;
+  },
+
+  _validateStagedPaths(paths, sessionRoot = "") {
+    if (!Array.isArray(paths) || !paths.length) {
+      return false;
+    }
+    return paths.every((path) => {
+      if (typeof path != "string" || !path.startsWith("/")) {
+        return false;
+      }
+      if (sessionRoot && !path.startsWith(sessionRoot + "/")) {
+        return false;
+      }
+      return !/[\r\n\0]/u.test(path);
+    });
+  },
+
+  handleFilePickerInterception(subject) {
+    const browsingContext = extractBrowsingContext(subject);
+    const jobOwnerId = numberOrZero(
+      bagGet(subject, "agentJobOwnerId", topAgentJobOwnerId(browsingContext)),
+    );
+    const liveOwner = topAgentJobOwnerId(browsingContext);
+    if (browsingContext && liveOwner !== jobOwnerId) {
+      this.cancelChooserGrants(liveOwner || jobOwnerId);
+      return this._complete(subject, false);
+    }
+    if (!jobOwnerId) {
+      return false;
+    }
+    const mode = numberOrZero(bagGet(subject, "mode", -1));
+    if (!this._validateMode(mode)) {
+      this.cancelChooserGrants(jobOwnerId);
+      return this._complete(subject, false);
+    }
+    const input = {
+      jobOwnerId,
+      mode,
+      userContextId: bagGet(subject, "userContextId", null),
+      leaseEpoch: bagGet(subject, "leaseEpoch", null),
+      browsingContextId: numberOrZero(
+        bagGet(subject, "browsingContextId", browsingContext?.id),
+      ),
+      innerWindowId: numberOrZero(bagGet(subject, "innerWindowId", 0)),
+      principalOrigin: normalizeOrigin(bagGet(subject, "principalOrigin", "")),
+      actionId: bagGet(subject, "actionId", null),
+    };
+    const grant = this._consumeGrant(input);
+    if (!grant) {
+      return this._complete(subject, false);
+    }
+    if (!this._validateStagedPaths(grant.paths)) {
+      return this._complete(subject, false);
+    }
+    return this._complete(subject, true, grant.paths);
+  },
+
+  notePickerOpening(identity) {
+    const grant = this._grants.get(makeChooserGrantKey(identity));
+    if (grant && grant.expiresAt > Date.now() && this._leaseValidator?.(grant.jobOwnerId, grant.leaseEpoch)) {
+      grant.pickerOpened = true;
+    }
+  },
+
+  handleLegacyPickerOpening(inputElement) {
+    const browsingContext = inputBrowsingContext(inputElement);
+    const jobOwnerId = topAgentJobOwnerId(browsingContext);
+    if (!jobOwnerId) {
+      return false;
+    }
+    const document = inputElement.ownerDocument;
+    for (const grant of this._grants.values()) {
+      if (grant.jobOwnerId === jobOwnerId &&
+          (browsingContext.id !== grant.browsingContextId ||
+           document?.defaultView?.windowGlobalChild?.innerWindowId !== grant.innerWindowId ||
+           document?.nodePrincipal?.origin !== grant.principalOrigin)) {
+        this._finishGrant(grant, false);
+      }
+    }
+    return true;
+  },
+
+  observe(subject, topic) {
+    try {
+      if (topic == INTERCEPT_TOPIC) {
+        this.handleFilePickerInterception(subject.QueryInterface(Ci.nsIWritablePropertyBag2));
+      } else if (topic == LEGACY_PICKER_TOPIC) {
+        this.handleLegacyPickerOpening(subject);
+      }
+    } catch (ex) {
+      console.error(`BrandAgentFileBroker: ${topic} failed closed`, ex);
+      if (topic == INTERCEPT_TOPIC) {
+        this._complete(subject, false);
+      }
+    }
+  },
+
+  async cleanupSession(sessionId) {
+    const entry = this._stagingDirs.get(sessionId);
+    this._stagingDirs.delete(sessionId);
+    if (entry) {
+      await this._removeStagingDirectory(sessionId, entry);
+    }
+  },
+
+  async _removeStagingDirectory(sessionId, entry) {
+    try {
+      if (entry?.path && (await IOUtils.exists(entry.path))) {
+        await IOUtils.remove(entry.path, { recursive: true });
+      }
+    } catch (ex) {
+      console.error(`BrandAgentFileBroker: unable to remove staging for ${sessionId}`, ex);
+    }
+  },
+};

@@ -514,6 +514,23 @@ function createBrowserWindow() {
   window.cancelAnimationFrame = id => {
     window.__raf.delete(id);
   };
+  window.__timeoutId = 0;
+  window.__timeouts = new Map();
+  window.setTimeout = (callback, delay = 0) => {
+    const id = ++window.__timeoutId;
+    window.__timeouts.set(id, { callback, delay });
+    return id;
+  };
+  window.clearTimeout = id => {
+    window.__timeouts.delete(id);
+  };
+  window.runTimeout = id => {
+    const timer = window.__timeouts.get(id);
+    if (timer) {
+      window.__timeouts.delete(id);
+      timer.callback();
+    }
+  };
   window.runAnimationFrame = (step = 100) => {
     window.__now += step;
     const callbacks = [...window.__raf.values()];
@@ -613,6 +630,9 @@ function loadCatalog() {
     CATALOG_DDL: "",
     allocateNextUserContextId() {
       return 6;
+    },
+    normalizeAllowedOrigins(origins) {
+      return Array.isArray(origins) ? origins.filter(Boolean) : [];
     },
     console,
   });
@@ -837,6 +857,10 @@ function descendants(node) {
 
 function findElement(node, predicate) {
   return descendants(node).find(predicate) ?? null;
+}
+
+function findL10n(node, id) {
+  return findElement(node, element => element.getAttribute("data-l10n-id") === "brandbrowser-" + id);
 }
 
 function contextId(tab) {
@@ -1718,4 +1742,384 @@ test("refreshing the open drawer without an active brand closes it without fetch
   assert.equal(requests, 0);
   assert.equal(controller.drawer.isOpen, false);
   assert.equal(controller.drawer.root.inert, true);
+});
+
+test("brand editor defaults agent access off and submits agent policy", async t => {
+  const { controller, backend } = await setupController();
+  t.after(() => controller.destroy());
+
+  controller.dialogs.openEditor(controller.brands[0]);
+  let dialog = controller.dialogs.dialog;
+  assert.ok(dialog?.open);
+  let agentAllowed = findElement(dialog, element =>
+    element.localName === "input" && element.name === "agentAllowed"
+  );
+  let allowedOrigins = findElement(dialog, element => element.localName === "textarea");
+  assert.ok(agentAllowed);
+  assert.ok(allowedOrigins);
+  assert.equal(agentAllowed.checked, false, "existing brands default agent access off");
+  assert.equal(allowedOrigins.disabled, true);
+  dialog.close();
+
+  controller.dialogs.openEditor();
+  dialog = controller.dialogs.dialog;
+  assert.ok(dialog?.open);
+  agentAllowed = findElement(dialog, element =>
+    element.localName === "input" && element.name === "agentAllowed"
+  );
+  allowedOrigins = findElement(dialog, element => element.localName === "textarea");
+  assert.ok(agentAllowed);
+  assert.ok(allowedOrigins);
+  assert.equal(agentAllowed.checked, false, "new brands default agent access off");
+  assert.equal(allowedOrigins.disabled, true);
+
+  agentAllowed.checked = true;
+  agentAllowed.dispatchEvent(new TestEvent("change"));
+  assert.equal(allowedOrigins.disabled, false);
+  allowedOrigins.value = " https://agent.example\n\nhttps://workspace.example/  \n";
+  const name = findElement(dialog, element => element.autofocus);
+  assert.ok(name);
+  name.value = "Agent Brand";
+  findElement(dialog, element => element.localName === "form")
+    .dispatchEvent(new TestEvent("submit", { cancelable: true }));
+  await flushMicrotasks();
+
+  const saved = backend.state.brands.at(-1);
+  assert.equal(saved.name, "Agent Brand");
+  assert.equal(saved.agentAllowed, true);
+  assert.deepEqual([...saved.allowedOrigins], ["https://agent.example", "https://workspace.example/"]);
+});
+
+test("rail renders agent badges and context menu controls without switching brands", async t => {
+  const { controller, backend } = await setupController();
+  t.after(() => controller.destroy());
+  const agentStates = {
+    "brand-a": { agent: "active" },
+    "brand-b": { agent: "handoff", agentReason: "Confirm login" },
+  };
+  backend.getBrandStatus = uuid => agentStates[uuid] ?? {};
+  controller.rail.updateStatus();
+
+  const activeBadges = controller.rail.statusNodes.get("brand-a").children;
+  assert.equal(activeBadges.length, 1);
+  assert.equal(activeBadges[0].getAttribute("data-l10n-id"), "brandbrowser-badge-agent-active");
+  assert.equal(activeBadges[0].classList.contains("badge-agent-active"), true);
+  assert.equal(activeBadges[0].textContent, "✦");
+  const handoffBadges = controller.rail.statusNodes.get("brand-b").children;
+  assert.equal(handoffBadges.length, 1);
+  assert.equal(handoffBadges[0].getAttribute("data-l10n-id"), "brandbrowser-badge-agent-handoff");
+  assert.equal(handoffBadges[0].classList.contains("badge-agent-handoff"), true);
+  assert.equal(handoffBadges[0].textContent, "!");
+
+  const calls = [];
+  backend.pauseBrandAgent = async uuid => calls.push(["pause", uuid]);
+  backend.resumeBrandAgent = async uuid => calls.push(["resume", uuid]);
+  backend.takeOverBrandAgent = async (...args) => calls.push(["takeover", ...args]);
+  backend.stopBrandAgent = async uuid => calls.push(["stop", uuid]);
+  const brand = controller.brandsByUuid.get("brand-a");
+  const button = findElement(controller.rail.root, element =>
+    element.classList.contains("brandbrowser-rail-brand") && element.dataset.uuid === "brand-a"
+  );
+  assert.ok(button);
+  controller.rail.openMenu(brand, button, new TestEvent("contextmenu", { button: 2, screenX: 4, screenY: 5 }));
+  const items = [...controller.rail.menu.children];
+  assert.deepEqual(items.slice(0, 4).map(item => item.getAttribute("data-l10n-id")), [
+    "brandbrowser-agent-watch-menu",
+    "brandbrowser-agent-pause-menu",
+    "brandbrowser-agent-take-over-menu",
+    "brandbrowser-agent-stop-menu",
+  ]);
+  assert.equal(items[4].getAttribute("data-l10n-id"), "brandbrowser-edit-menu");
+
+  items[0].dispatchEvent(new TestEvent("command"));
+  await flushMicrotasks();
+  assert.equal(controller.drawer.isOpen, true);
+  assert.equal(controller.drawer.view, "agent");
+  assert.equal(controller.drawer.watchBrandUuid, "brand-a");
+  assert.equal(controller.active_brand_uuid, "brand-a", "watching does not switch the active brand");
+  controller.drawer.close(false);
+
+  items[1].dispatchEvent(new TestEvent("command"));
+  items[2].dispatchEvent(new TestEvent("command"));
+  items[3].dispatchEvent(new TestEvent("command"));
+  await flushMicrotasks();
+  assert.deepEqual(calls, [
+    ["pause", "brand-a"],
+    ["takeover", "brand-a", undefined, controller.window],
+    ["stop", "brand-a"],
+  ]);
+
+  agentStates["brand-a"] = { agent: "paused" };
+  controller.rail.openMenu(brand, button, new TestEvent("contextmenu", { button: 2, screenX: 4, screenY: 5 }));
+  const pausedItems = [...controller.rail.menu.children];
+  assert.equal(pausedItems[1].getAttribute("data-l10n-id"), "brandbrowser-agent-resume-menu");
+  pausedItems[1].dispatchEvent(new TestEvent("command"));
+  await flushMicrotasks();
+  assert.deepEqual(calls.at(-1), ["resume", "brand-a"]);
+
+  const handoffButton = findElement(controller.rail.root, element =>
+    element.classList.contains("brandbrowser-rail-brand") && element.dataset.uuid === "brand-b"
+  );
+  assert.ok(handoffButton);
+  handoffButton.click();
+  await flushMicrotasks();
+  assert.equal(controller.active_brand_uuid, "brand-a", "handoff clicks open passive watch instead of switching");
+  assert.equal(controller.drawer.isOpen, true);
+  assert.equal(controller.drawer.watchBrandUuid, "brand-b");
+});
+
+test("rail brand button exposes localized agent status and handoff reason", async t => {
+  const { controller, backend, window } = await setupController();
+  t.after(() => controller.destroy());
+  const { l10n } = window.document;
+  const { setAttributes } = l10n;
+  l10n.setAttributes = (element, id, args) => {
+    setAttributes(element, id, args);
+    if (id === "brandbrowser-rail-brand-status") {
+      const { brand, state, reason, reasonState } = args;
+      const status = {
+        active: "AI agent running",
+        paused: "AI agent paused",
+        handoff: reasonState === "some" ? `AI agent needs you: ${reason}` : "AI agent needs attention",
+      }[state];
+      const label = status ? `${brand} — ${status}` : brand;
+      element.title = label;
+      element.setAttribute("aria-label", label);
+      if (element.getAttribute("data-l10n-attrs") === "tooltiptext") {
+        element.setAttribute("tooltiptext", label);
+      }
+    }
+  };
+  const button = controller.rail.statusNodes.get("brand-b").parentElement;
+  for (const [status, expected] of [
+    [{ agent: "active" }, "Beta — AI agent running"],
+    [{ agent: "paused" }, "Beta — AI agent paused"],
+    [{ agent: "handoff" }, "Beta — AI agent needs attention"],
+    [{ agent: "handoff", agentReason: "2FA code required" }, "Beta — AI agent needs you: 2FA code required"],
+    [{ agent: "idle" }, "Beta"],
+  ]) {
+    backend.getBrandStatus = uuid => uuid === "brand-b" ? status : {};
+    controller.rail.updateStatus();
+    assert.equal(button.title, expected);
+    assert.equal(button.getAttribute("tooltiptext"), expected);
+    assert.equal(button.getAttribute("aria-label"), expected);
+  }
+});
+
+test("agent drawer tab appears for the active brand session", async t => {
+  const { controller, backend } = await setupController();
+  t.after(() => controller.destroy());
+  backend.getBrandStatus = uuid => uuid === "brand-a" ? { agent: "paused" } : {};
+  controller.drawer.toggle();
+  await flushMicrotasks();
+
+  const agentTab = controller.drawer.buttons.get("agent");
+  assert.equal(agentTab.hidden, false);
+  agentTab.click();
+  await flushMicrotasks();
+  assert.equal(controller.drawer.view, "agent");
+  assert.equal(controller.drawer.watchBrandUuid, "brand-a");
+  assert.equal(findL10n(controller.drawer.results, "agent-status-paused") !== null, true);
+});
+
+test("passive watch polls frames, exposes controls, and stops cleanly", async t => {
+  const { controller, backend, window } = await setupController();
+  t.after(() => controller.destroy());
+  const frames = [];
+  const calls = [];
+  let frameTabId;
+  backend.getBrandStatus = uuid => uuid === "brand-b" ? { agent: "active", agentTabCount: 2 } : {};
+  backend.getAgentBrandSnapshot = async uuid => ({
+    brand_uuid: uuid,
+    status: "active",
+    tabs: [
+      { tab_id: "tab-1", title: "First agent tab", url: "https://one.example/" },
+      { tab_id: "tab-2", title: "Second agent tab", url: "https://two.example/" },
+    ],
+  });
+  backend.captureAgentWatchFrame = async (uuid, tabId) => {
+    frames.push([uuid, tabId]);
+    return { tab_id: frameTabId, mime_type: "image/png", data_base64: "aGVsbG8" };
+  };
+  backend.pauseBrandAgent = async uuid => calls.push(["pause", uuid]);
+  backend.takeOverBrandAgent = async (...args) => calls.push(["takeover", ...args]);
+  backend.stopBrandAgent = async uuid => calls.push(["stop", uuid]);
+
+  controller.drawer.openAgentWatch("brand-b");
+  assert.equal(controller.active_brand_uuid, "brand-a");
+  await flushMicrotasks();
+  assert.deepEqual(frames, [["brand-b", "tab-1"]]);
+  assert.equal(window.__timeouts.size, 1);
+  assert.equal([...window.__timeouts.values()][0].delay, 1200);
+  const image = findElement(controller.drawer.results, element => element.localName === "img");
+  assert.ok(image);
+  assert.equal(image.src, "data:image/png;base64,aGVsbG8");
+  const select = findElement(controller.drawer.results, element => element.localName === "select");
+  assert.ok(select);
+  assert.equal(select.children.length, 2);
+  assert.equal(select.value, "tab-1");
+
+  window.runTimeout([...window.__timeouts.keys()][0]);
+  await flushMicrotasks();
+  assert.deepEqual(frames.at(-1), ["brand-b", "tab-1"], "the timer captures the selected tab");
+  assert.equal(window.__timeouts.size, 1, "a completed poll schedules the next frame");
+
+  frameTabId = "tab-1";
+  select.value = "tab-2";
+  select.dispatchEvent(new TestEvent("change"));
+  await flushMicrotasks();
+  assert.deepEqual(frames.at(-1), ["brand-b", "tab-2"]);
+  assert.ok(findL10n(controller.drawer.results, "agent-watch-loading"), "a mismatched reply is discarded");
+  assert.equal(window.__timeouts.size, 1);
+  frameTabId = "tab-2";
+
+  controller.drawer.close(false);
+  assert.equal(window.__timeouts.size, 0, "closing the drawer clears the polling timer");
+
+  controller.drawer.toggle();
+  await flushMicrotasks();
+  assert.equal(window.__timeouts.size, 1, "reopening a passive-watch drawer resumes polling");
+  findL10n(controller.drawer.results, "agent-watch-pause").click();
+  await flushMicrotasks();
+  assert.deepEqual(calls[0], ["pause", "brand-b"]);
+  assert.equal(controller.drawer.isOpen, true);
+  assert.equal(window.__timeouts.size, 1);
+
+  findL10n(controller.drawer.results, "agent-watch-take-over").click();
+  await flushMicrotasks();
+  assert.deepEqual(calls[1], ["takeover", "brand-b", "tab-2", controller.window]);
+  assert.equal(controller.drawer.isOpen, false);
+  assert.equal(window.__timeouts.size, 0);
+
+  controller.drawer.openAgentWatch("brand-b");
+  await flushMicrotasks();
+  findL10n(controller.drawer.results, "agent-watch-stop").click();
+  await flushMicrotasks();
+  assert.deepEqual(calls[2], ["stop", "brand-b"]);
+  assert.equal(controller.drawer.isOpen, false);
+  assert.equal(window.__timeouts.size, 0);
+
+  const pendingCapture = Promise.withResolvers();
+  const nextFrame = frames.length;
+  backend.captureAgentWatchFrame = (uuid, tabId) => {
+    frames.push([uuid, tabId]);
+    return pendingCapture.promise;
+  };
+  controller.drawer.openAgentWatch("brand-b");
+  await flushMicrotasks();
+  assert.deepEqual(frames.slice(nextFrame), [["brand-b", "tab-2"]]);
+  controller.destroy();
+  pendingCapture.resolve(image.src);
+  await flushMicrotasks();
+  assert.equal(window.__timeouts.size, 0, "destroying during a capture does not leak or reschedule timers");
+});
+
+test("passive watch discards a closed tab's in-flight frame and takes over the replacement", async t => {
+  const { controller, backend, window } = await setupController();
+  t.after(() => controller.destroy());
+  const { drawer } = controller;
+  const tabA = { tab_id: "tab-a", title: "Agent tab A" };
+  const tabB = { tab_id: "tab-b", title: "Agent tab B" };
+  let tabs = [tabA, tabB];
+  const preview = () => findElement(drawer.results, element => element.localName === "img");
+  const firstFrame = { tab_id: "tab-a", dataURL: "data:image/png;base64,QQ==" };
+  const lateFrame = { tab_id: "tab-a", dataURL: "data:image/png;base64,QUE=" };
+  const replacementFrame = { tab_id: "tab-b", dataURL: "data:image/png;base64,Qg==" };
+  const captureA = Promise.withResolvers();
+  const captureB = Promise.withResolvers();
+  const captures = [];
+  const takeovers = [];
+  backend.getAgentBrandSnapshot = async () => ({ status: "active", tabs });
+  backend.captureAgentWatchFrame = async (_uuid, tabId) => {
+    captures.push(tabId);
+    if (tabId === "tab-b") {
+      return captureB.promise;
+    }
+    return captures.length === 1 ? firstFrame : captureA.promise;
+  };
+  backend.takeOverBrandAgent = async (...args) => takeovers.push(args);
+
+  drawer.openAgentWatch("brand-b");
+  await flushMicrotasks();
+  assert.equal(preview()?.src, firstFrame.dataURL);
+  window.runTimeout([...window.__timeouts.keys()][0]);
+  await flushMicrotasks();
+  assert.deepEqual(captures, ["tab-a", "tab-a"]);
+
+  tabs = [tabB];
+  drawer.onAgentStatusChanged();
+  await flushMicrotasks();
+  assert.deepEqual(captures, ["tab-a", "tab-a", "tab-b"]);
+  assert.equal(preview(), null, "switching tabs clears the old preview while B loads");
+  assert.ok(findL10n(drawer.results, "agent-watch-loading"));
+
+  captureA.resolve(lateFrame);
+  await flushMicrotasks();
+  assert.equal(preview(), null, "A's late frame cannot appear while watching B");
+  assert.equal(window.__timeouts.size, 0, "A's stale poll cannot restart the timer");
+  findL10n(drawer.results, "agent-watch-take-over").click();
+  await flushMicrotasks();
+  assert.deepEqual(takeovers, [["brand-b", "tab-b", window]]);
+  assert.equal(drawer.isOpen, false);
+
+  drawer.openAgentWatch("brand-b");
+  await flushMicrotasks();
+  captureB.resolve(replacementFrame);
+  await flushMicrotasks();
+  assert.equal(preview()?.src, replacementFrame.dataURL);
+  assert.equal(window.__timeouts.size, 1);
+  findL10n(drawer.results, "agent-watch-take-over").click();
+  await flushMicrotasks();
+  assert.deepEqual(takeovers[1], ["brand-b", "tab-b", window]);
+  assert.equal(window.__timeouts.size, 0);
+});
+
+test("passive watch rechecks the selected tab after capture without a status notification", async t => {
+  const { controller, backend } = await setupController();
+  t.after(() => controller.destroy());
+  const { drawer } = controller;
+  const frame = Promise.withResolvers();
+  let tabs = [{ tab_id: "tab-a" }];
+  const takeovers = [];
+  backend.getAgentBrandSnapshot = async () => ({ status: "active", tabs });
+  backend.captureAgentWatchFrame = () => frame.promise;
+  backend.takeOverBrandAgent = async (_uuid, tabId) => takeovers.push(tabId);
+
+  drawer.openAgentWatch("brand-b");
+  await flushMicrotasks();
+  tabs = [{ tab_id: "tab-b" }];
+  frame.resolve("data:image/png;base64,QQ==");
+  await flushMicrotasks();
+
+  assert.ok(findL10n(drawer.results, "agent-watch-loading"));
+  assert.equal(findElement(drawer.results, element => element.localName === "img"), null);
+  findL10n(drawer.results, "agent-watch-take-over").click();
+  await flushMicrotasks();
+  assert.deepEqual(takeovers, ["tab-b"]);
+});
+
+test("passive watch tolerates missing optional backend methods", async t => {
+  const { controller, backend, window } = await setupController();
+  t.after(() => controller.destroy());
+
+  controller.drawer.openAgentWatch("brand-a");
+  await flushMicrotasks();
+
+  assert.equal(controller.drawer.isOpen, true);
+  assert.equal(findL10n(controller.drawer.results, "agent-watch-unavailable") !== null, true);
+  assert.equal(findL10n(controller.drawer.results, "agent-watch-take-over").disabled, true);
+  assert.equal(findL10n(controller.drawer.results, "agent-watch-pause").disabled, true);
+  assert.equal(findL10n(controller.drawer.results, "agent-watch-stop").disabled, true);
+  assert.equal(window.__timeouts.size, 0);
+
+  let libraryRequests = 0;
+  const originalLibrary = backend.getBrandLibrary;
+  backend.getBrandLibrary = async uuid => {
+    libraryRequests++;
+    return originalLibrary(uuid);
+  };
+  controller.drawer.selectView("bookmarks");
+  await flushMicrotasks();
+  assert.equal(libraryRequests, 1, "leaving passive watch still populates the library view");
+  assert.equal(findL10n(controller.drawer.results, "bookmarks-empty") !== null, true);
 });

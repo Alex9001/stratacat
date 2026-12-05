@@ -323,8 +323,11 @@ export const BrandRouter = {
         target.userContextId,
       ),
     });
-    win.gBrowser.selectedTab = tab;
-    win.focus();
+    const browser = tab.linkedBrowser;
+    if (!browser?._brandAgentJobOwnerId && !browser?.browsingContext?.agentJobOwnerId) {
+      win.gBrowser.selectedTab = tab;
+      win.focus();
+    }
   },
 
   async resolveOpenTarget(input = {}) {
@@ -588,6 +591,9 @@ export const BrandRouter = {
   },
 
   noteClosedTab(tab) {
+    if (tab?.linkedBrowser?._brandAgentJobOwnerId || tab?.linkedBrowser?.browsingContext?.agentJobOwnerId) {
+      return null;
+    }
     let userContextId = contextIdFromBrowserLike(tab);
     if (!userContextId) {
       return null;

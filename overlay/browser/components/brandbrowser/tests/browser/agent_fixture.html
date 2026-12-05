@@ -1,0 +1,127 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Agent Social Profile Fixture</title>
+  <style>
+    body { font-family: sans-serif; margin: 16px; background: #181a20; color: #f1f5f9; }
+    .card { padding: 12px; border: 1px solid #334155; border-radius: 8px; margin-bottom: 12px; }
+    #hover-menu { display: none; padding: 6px; background: #334155; }
+    #hover-wrap:hover #hover-menu { display: block; }
+    #bio-editable { min-height: 48px; border: 1px solid #64748b; padding: 6px; background: #0f172a; }
+    #feed { height: 90px; overflow-y: auto; border: 1px solid #475569; padding: 6px; }
+    .feed-spacer { height: 420px; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>Profile Studio</h1>
+    <div class="card">
+      <label for="human-input">Human Input</label>
+      <input id="human-input" type="text" value="human typing">
+      <span id="human-blur-count">0</span>
+    </div>
+    <div class="card">
+      <label for="bio-input">Display Name</label>
+      <input id="bio-input" type="text" value="Old Name">
+      <div id="bio-editable" contenteditable="true" role="textbox" aria-label="Bio Editor">Initial Bio</div>
+      <label for="role-select">Account Type</label>
+      <select id="role-select">
+        <option value="personal">Personal</option>
+        <option value="creator">Creator</option>
+        <option value="brand">Brand</option>
+      </select>
+      <div id="hover-wrap">
+        <button id="hover-trigger" type="button">More Options</button>
+        <div id="hover-menu">
+          <button id="hover-action" type="button">Verify Hover</button>
+        </div>
+      </div>
+      <button id="async-upload-btn" type="button">Upload Avatar</button>
+      <button id="alert-btn" type="button">Trigger Confirm</button>
+      <button id="oauth-btn" type="button">Connect OAuth</button>
+      <div style="display: contents">
+        <button id="save-btn" type="button">Save Profile</button>
+      </div>
+    </div>
+    <div id="feed" aria-label="Activity Feed">
+      <div class="feed-spacer">Top of feed</div>
+      <div id="feed-bottom">Bottom of feed</div>
+    </div>
+    <iframe id="oop-frame" width="380" height="120"
+      src="https://example.org/browser/browser/components/brandbrowser/tests/browser/agent_oop_frame.html"></iframe>
+    <pre id="status-log"></pre>
+  </main>
+  <script>
+    window.__liveMarker = "preserved-42";
+    window.__events = {
+      humanBlurs: 0,
+      trustedClicks: 0,
+      hoverActionClicked: false,
+      saved: false,
+      uploadedFile: null,
+      confirmResult: null,
+      oauthMessage: null,
+    };
+
+    const humanInput = document.getElementById("human-input");
+    humanInput.addEventListener("blur", () => {
+      window.__events.humanBlurs += 1;
+      document.getElementById("human-blur-count").textContent = String(window.__events.humanBlurs);
+    });
+
+    document.getElementById("hover-action").addEventListener("click", (ev) => {
+      if (ev.isTrusted) {
+        window.__events.trustedClicks += 1;
+      }
+      window.__events.hoverActionClicked = true;
+    });
+
+    document.getElementById("save-btn").addEventListener("click", (ev) => {
+      if (ev.isTrusted) {
+        window.__events.trustedClicks += 1;
+      }
+      window.__events.saved = true;
+      document.getElementById("status-log").textContent = "SAVED:" + document.getElementById("bio-input").value;
+    });
+
+    document.getElementById("async-upload-btn").addEventListener("click", (ev) => {
+      if (ev.isTrusted) {
+        window.__events.trustedClicks += 1;
+      }
+      // Mimic React/SPA async hidden off-DOM file input trigger.
+      setTimeout(() => {
+        const input = document.createElement("input");
+        input.type = "file";
+        input.addEventListener("change", async () => {
+          const file = input.files && input.files[0];
+          if (file) {
+            const text = await file.text();
+            window.__events.uploadedFile = { name: file.name, size: file.size, text };
+            document.getElementById("status-log").textContent = `UPLOADED:${file.name}:${file.size}`;
+          }
+        });
+        input.click();
+      }, 15);
+    });
+
+    document.getElementById("alert-btn").addEventListener("click", () => {
+      window.__events.confirmResult = window.confirm("Publish changes?");
+    });
+
+    document.getElementById("oauth-btn").addEventListener("click", () => {
+      window.open(
+        "https://example.com/browser/browser/components/brandbrowser/tests/browser/agent_popup.html",
+        "_blank",
+        "width=480,height=520"
+      );
+    });
+
+    window.addEventListener("message", (ev) => {
+      if (ev.data && ev.data.type === "oauth_done") {
+        window.__events.oauthMessage = ev.data.token;
+      }
+    });
+  </script>
+</body>
+</html>

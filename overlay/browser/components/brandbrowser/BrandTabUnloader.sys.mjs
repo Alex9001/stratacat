@@ -330,6 +330,10 @@ export const BrandTabUnloader = {
           tab.hasAttribute("data-keep-awake") ||
           !!browser?.keepAwake ||
           !!browsingContext?.keepAwake;
+        let agentActive =
+          !!browser?._brandAgentKeepAlive ||
+          !!browser?._brandAgentJobOwnerId ||
+          !!numberOrZero(browsingContext?.agentJobOwnerId);
         let signal = {
           id:
             browsingContext?.id != null
@@ -358,6 +362,7 @@ export const BrandTabUnloader = {
           pip: pictureInPicture,
           pendingPrompt,
           keepAwake,
+          agentActive,
           lastAccessed: numberOrZero(tab.lastAccessed ?? tab._lastAccessed),
         };
         signals.push(signal);
@@ -389,7 +394,9 @@ export const BrandTabUnloader = {
       signal.audio ||
       signal.pictureInPicture ||
       signal.pendingPrompt ||
-      signal.keepAwake
+      signal.keepAwake ||
+      signal.agentActive ||
+      !!signal.browser?._brandAgentKeepAlive
     );
   },
 
@@ -420,7 +427,8 @@ export const BrandTabUnloader = {
         playingAudio: s.audio,
         pictureInPicture: s.pictureInPicture,
         pendingAuthPrompt: s.pendingPrompt,
-        keepAwake: s.keepAwake,
+        keepAwake: s.keepAwake || s.agentActive,
+        agentActive: s.agentActive,
       }));
     const brands = [...new Set(tabs.map((t) => t.brandId))].map((id) => ({
       id,
