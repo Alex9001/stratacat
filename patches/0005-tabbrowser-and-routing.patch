@@ -1,6 +1,6 @@
 --- a/browser/components/tabbrowser/content/tabbrowser.js
 +++ b/browser/components/tabbrowser/content/tabbrowser.js
-@@ -33,6 +33,58 @@
+@@ -33,6 +33,85 @@
    const DIRECTION_BACKWARD = -1;
    const TAB_LABEL_MAX_LENGTH = 256;
  
@@ -50,9 +50,36 @@
 +    );
 +  }
 +
++  function isExtensionURI(uriString) {
++    return typeof uriString == "string" && uriString.startsWith("moz-extension:");
++  }
++
++  function isGlobalExtensionTab(tab) {
++    if (!tab || getTabUserContextId(tab) != 0) {
++      return false;
++    }
++    if (tab.getAttribute("brand-extension-tab") == "true") {
++      return true;
++    }
++    let browser = tab.linkedBrowser;
++    if (browser?.currentURI?.scheme == "moz-extension") {
++      return true;
++    }
++    let ssData = browser?.__SS_data;
++    if (ssData?.entries?.length) {
++      let idx = Math.max(0, (ssData.index || 1) - 1);
++      if (isExtensionURI(ssData.entries[idx]?.url)) {
++        return true;
++      }
++    }
++    return false;
++  }
++
 +  function isBrandHiddenTab(tab, brandUserContextId) {
 +    return (
-+      brandUserContextId > 0 && getTabUserContextId(tab) != brandUserContextId
++      brandUserContextId > 0 &&
++      getTabUserContextId(tab) != brandUserContextId &&
++      !isGlobalExtensionTab(tab)
 +    );
 +  }
 +
@@ -108,13 +135,67 @@
        // If we're opening a foreground tab, set the owner by default.
        ownerTab ??= inBackground ? null : this.selectedTab;
  
-@@ -4162,6 +4240,9 @@
-       if (userContextId == null && openerTab) {
-         userContextId = openerTab.getAttribute("usercontextid") || 0;
-       }
-+      if (userContextId == null) {
-+        userContextId = getBrandUserContextIdForWindow(window) || 0;
+@@ -3372,18 +3450,42 @@
+       // Have to overwrite this if we're lazy-loading. Should go away
+       // with bug 1818777.
+       ({ uriString } = uriInfo);
++      let isExtLoad =
++        isExtensionURI(uriString) ||
++        Boolean(lazyBrowserURI?.schemeIs?.("moz-extension"));
++      if (isExtLoad) {
++        userContextId = 0;
++        if (
++          triggeringPrincipal?.isContentPrincipal &&
++          triggeringPrincipal.originAttributes?.userContextId
++        ) {
++          triggeringPrincipal = Services.scriptSecurityManager.principalWithOA(
++            triggeringPrincipal,
++            {
++              userContextId: 0,
++              privateBrowsingId:
++                triggeringPrincipal.originAttributes.privateBrowsingId || 0,
++              firstPartyDomain:
++                triggeringPrincipal.originAttributes.firstPartyDomain || "",
++            }
++          );
++        }
 +      }
+ 
+       let usingPreloadedContent = false;
+       let b, t;
+ 
+       try {
+         t = this._createTab({
+           uriString,
+           animate,
+           userContextId,
+           openerTab,
+           pinned,
+           noInitialLabel,
+           skipBackgroundNotify,
+         });
++        if (isExtLoad) {
++          t.setAttribute("brand-extension-tab", "true");
++        }
+         if (insertTab) {
+@@ -4160,8 +4262,18 @@
+       // Related tab inherits current tab's user context unless a different
+       // usercontextid is specified
+-      if (userContextId == null && openerTab) {
+-        userContextId = openerTab.getAttribute("usercontextid") || 0;
++      let isExtTab = isExtensionURI(uriString);
++      if (isExtTab) {
++        userContextId = 0;
++        t.setAttribute("brand-extension-tab", "true");
++      } else if (userContextId == null && openerTab) {
++        let openerUci = getTabUserContextId(openerTab);
++        if (openerUci > 0) {
++          userContextId = openerUci;
++        }
++      }
++      if (!isExtTab && userContextId == null) {
++        userContextId = getBrandUserContextIdForWindow(window) || 0;
+       }
  
        if (!noInitialLabel) {
          if (isBlankPageURL(uriString)) {
@@ -357,12 +438,25 @@
  function saveLink(window, url, params) {
    if ("isContentWindowPrivate" in params) {
      window.saveURL(
-@@ -493,6 +558,14 @@
+@@ -493,6 +558,27 @@
      // methods. To avoid impacting callers, copy the params.
      params = Object.assign({}, params);
  
-+    if (params.userContextId === undefined) {
++    let isExtensionURL =
++      typeof url == "string" && url.startsWith("moz-extension:");
++    if (isExtensionURL) {
++      params.userContextId = 0;
++    } else if (params.userContextId === undefined) {
 +      let inferredUserContextId = inferInitiatingUserContextId(params, window);
++      if (
++        !inferredUserContextId &&
++        window &&
++        !PrivateBrowsingUtils.isWindowPrivate(window)
++      ) {
++        inferredUserContextId = positiveUserContextId(
++          getBrandRouter()?.activeWindowUserContextId?.(window)
++        );
++      }
 +      if (inferredUserContextId) {
 +        params.userContextId = inferredUserContextId;
 +      }
@@ -372,6 +466,88 @@
      if (!params.referrerInfo) {
        params.referrerInfo = new lazy.ReferrerInfo(
          Ci.nsIReferrerInfo.EMPTY,
+@@ -986,12 +1070,20 @@
+       let browsers = aWindow.gBrowser.browsers;
+       for (let i = 0; i < browsers.length; i++) {
+         let browser = browsers[i];
++        let tab = aWindow.gBrowser.tabs[i];
++        if (tab?.hasAttribute("brand-hidden")) {
++          continue;
++        }
+         let browserCompare = cleanURL(
+           browser.currentURI.displaySpec,
+           ignoreQueryString || replaceQueryString,
+           ignoreFragmentWhenComparing
+         );
+-        let browserUserContextId = browser.getAttribute("usercontextid") || "";
+-        if (aUserContextId != null && aUserContextId != browserUserContextId) {
++        let browserUserContextId =
++          Number(browser.getAttribute("usercontextid")) || 0;
++        if (
++          effectiveUserContextId != null &&
++          Number(effectiveUserContextId) !== browserUserContextId
++        ) {
+           continue;
+         }
+@@ -1053,6 +1144,21 @@
+     if (!(aURI instanceof Ci.nsIURI)) {
+       aURI = Services.io.newURI(aURI);
+     }
++    let effectiveUserContextId = aUserContextId;
++    if (aURI.schemeIs("moz-extension")) {
++      effectiveUserContextId = 0;
++    } else if (
++      effectiveUserContextId == null &&
++      isBrowserWindow &&
++      !PrivateBrowsingUtils.isWindowPrivate(window)
++    ) {
++      let activeBrandUci = positiveUserContextId(
++        getBrandRouter()?.activeWindowUserContextId?.(window)
++      );
++      if (activeBrandUci) {
++        effectiveUserContextId = activeBrandUci;
++      }
++    }
+ 
+     // Prioritise this window.
+     if (isBrowserWindow && switchIfURIInWindow(window)) {
+@@ -1072,8 +1178,8 @@
+ 
+     // No opened tab has that url.
+     if (aOpenNew) {
+-      if (aUserContextId != null) {
+-        aOpenParams.userContextId = aUserContextId;
++      if (effectiveUserContextId != null) {
++        aOpenParams.userContextId = effectiveUserContextId;
+       }
+       if (isBrowserWindow && window.gBrowser.selectedTab.isEmpty) {
+         this.openTrustedLinkIn(window, aURI.spec, "current", aOpenParams);
+--- a/browser/actors/LinkHandlerParent.sys.mjs
++++ b/browser/actors/LinkHandlerParent.sys.mjs
+@@ -243,7 +243,7 @@
+         return;
+       }
+     }
+-    if (canStoreIcon) {
++    if (canStoreIcon && iconURI.schemeIs("data")) {
+       try {
+         lazy.PlacesUtils.favicons
+           .setFaviconForPage(
+--- a/browser/base/content/browser-addons.js
++++ b/browser/base/content/browser-addons.js
+@@ -1960,6 +1960,12 @@
+ 
+       const receivePong = function (aSubject) {
+         const browserWin = aSubject.browsingContext.topChromeWindow;
++        let pongTab = browserWin?.gBrowser?.getTabForBrowser?.(
++          aSubject.docShell?.chromeEventHandler
++        );
++        if (pongTab?.hasAttribute("brand-hidden")) {
++          return;
++        }
+         if (!emWindow || browserWin == window /* favor the current window */) {
+           if (
+             selectTabByViewId &&
 --- a/browser/components/BrowserContentHandler.sys.mjs
 +++ b/browser/components/BrowserContentHandler.sys.mjs
 @@ -80,6 +80,249 @@

@@ -1,14 +1,17 @@
 --- a/toolkit/components/extensions/NativeManifests.sys.mjs
 +++ b/toolkit/components/extensions/NativeManifests.sys.mjs
-@@ -38,6 +38,21 @@
+@@ -38,6 +38,24 @@
            Services.dirsvc.get("XREUserNativeManifests", Ci.nsIFile).path,
            Services.dirsvc.get("XRESysNativeManifests", Ci.nsIFile).path,
          ];
 +        if (platform == "linux") {
++          let homePath = Services.dirsvc.get("Home", Ci.nsIFile).path;
++          let xdgConfig = Services.env.get("XDG_CONFIG_HOME");
 +          let compatDirs = [
++            PathUtils.join(homePath, ".mozilla"),
 +            PathUtils.join(
-+              Services.dirsvc.get("Home", Ci.nsIFile).path,
-+              ".mozilla"
++              xdgConfig || PathUtils.join(homePath, ".config"),
++              "mozilla"
 +            ),
 +            "/usr/lib/mozilla",
 +            "/usr/lib64/mozilla",

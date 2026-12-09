@@ -577,3 +577,218 @@ add_task(async function firefoxHomeDisabledAndNewTabsAreBlank() {
     }
   }
 });
+
+add_task(async function extensionOptionsPagesAndCrossBrandInternalTabsWork() {
+  const controller = await awaitBrandController();
+  const brandA = await testBrand("Ext Brand A");
+  const brandB = await testBrand("Ext Brand B");
+  await switchToBrand(brandA);
+
+  const brandATab = BrowserTestUtils.addTab(gBrowser, "about:robots", {
+    userContextId: brandA.userContextId,
+    skipAnimation: true,
+  });
+  testTabs.add(brandATab);
+  gBrowser.selectedTab = brandATab;
+  await BrowserTestUtils.browserLoaded(brandATab.linkedBrowser);
+
+  const extension = ExtensionTestUtils.loadExtension({
+    useAddonManager: "temporary",
+    manifest: {
+      browser_specific_settings: {
+        gecko: { id: "stratacat-options-test@cyberfracture.com" },
+      },
+      permissions: ["storage", "tabs"],
+      options_ui: {
+        page: "options.html",
+        open_in_tab: true,
+      },
+    },
+    files: {
+      "options.html": `<!doctype html><html><head><meta charset="utf-8"><script src="options.js"></script></head><body>Options</body></html>`,
+      "options.js": async function () {
+        const bg = await browser.runtime.getBackgroundPage();
+        const st = await browser.storage.local.get("k");
+        const idb = await new Promise((resolve, reject) => {
+          const req = indexedDB.open("ext_opt_db", 1);
+          req.onupgradeneeded = () => {
+            if (!req.result.objectStoreNames.contains("s")) {
+              req.result.createObjectStore("s");
+            }
+          };
+          req.onerror = () => reject(req.error);
+          req.onsuccess = () => {
+            const tx = req.result.transaction("s", "readonly");
+            const g = tx.objectStore("s").get("k");
+            g.onsuccess = () => resolve(g.result ?? null);
+            g.onerror = () => reject(g.error);
+          };
+        });
+        browser.test.sendMessage("options-state", {
+          ls: localStorage.getItem("k"),
+          bgMagic: bg ? bg.BG_MAGIC : null,
+          storage: st.k ?? null,
+          idb,
+        });
+      },
+      "dashboard.html": `<!doctype html><html><head><meta charset="utf-8"><script src="dashboard.js"></script></head><body>Dashboard</body></html>`,
+      "dashboard.js": async function () {
+        const bg = await browser.runtime.getBackgroundPage();
+        browser.test.sendMessage("dashboard-state", {
+          ls: localStorage.getItem("k"),
+          bgMagic: bg ? bg.BG_MAGIC : null,
+        });
+      },
+    },
+    background: async function () {
+      window.BG_MAGIC = "stratacat-bg-ok";
+      localStorage.setItem("k", "ls-ok");
+      await browser.storage.local.set({ k: "storage-ok" });
+      await new Promise((resolve, reject) => {
+        const req = indexedDB.open("ext_opt_db", 1);
+        req.onupgradeneeded = () => req.result.createObjectStore("s");
+        req.onerror = () => reject(req.error);
+        req.onsuccess = () => {
+          const tx = req.result.transaction("s", "readwrite");
+          tx.objectStore("s").put("idb-ok", "k");
+          tx.oncomplete = resolve;
+          tx.onerror = () => reject(tx.error);
+        };
+      });
+      browser.test.onMessage.addListener(async (msg) => {
+        if (msg === "open-options") {
+          await browser.runtime.openOptionsPage();
+        } else if (msg === "open-dashboard") {
+          await browser.tabs.create({ url: browser.runtime.getURL("dashboard.html") });
+        } else if (msg === "open-web") {
+          await browser.tabs.create({ url: "https://example.com/" });
+        }
+      });
+      browser.test.sendMessage("bg-ready");
+    },
+  });
+
+  await extension.startup();
+  await extension.awaitMessage("bg-ready");
+
+  const openedTabs = [];
+  try {
+    // 1. browser.runtime.openOptionsPage() opens in container 0, stays visible & selected,
+    //    and shares localStorage, indexedDB, storage.local, and getBackgroundPage().
+    const optionsStatePromise = extension.awaitMessage("options-state");
+    extension.sendMessage("open-options");
+    const optState = await optionsStatePromise;
+    await BrowserTestUtils.waitForCondition(
+      () => gBrowser.selectedTab?.linkedBrowser?.currentURI?.spec?.endsWith("/options.html"),
+      "Options tab is selected in the active brand",
+    );
+    const optionsTab = gBrowser.selectedTab;
+    openedTabs.push(optionsTab);
+    is(optionsTab.userContextId, 0, "Extension options tab runs in container 0");
+    ok(!optionsTab.hasAttribute("brand-hidden"), "Extension options tab is visible");
+    is(optState.ls, "ls-ok", "Options page shares localStorage with background script");
+    is(optState.idb, "idb-ok", "Options page shares indexedDB with background script");
+    is(optState.storage, "storage-ok", "Options page shares browser.storage.local");
+    is(optState.bgMagic, "stratacat-bg-ok", "Options page accesses getBackgroundPage()");
+    is(
+      brandService("BrandRouter").activeWindowUserContextId(window),
+      brandA.userContextId,
+      "BrandRouter preserves active brand userContextId while viewing an extension tab",
+    );
+
+    // 2. browser.tabs.create({ url: moz-extension://... }) also runs in container 0 with full storage access.
+    const dashStatePromise = extension.awaitMessage("dashboard-state");
+    extension.sendMessage("open-dashboard");
+    const dashState = await dashStatePromise;
+    await BrowserTestUtils.waitForCondition(
+      () => gBrowser.selectedTab?.linkedBrowser?.currentURI?.spec?.endsWith("/dashboard.html"),
+      "Extension dashboard tab is selected",
+    );
+    const dashTab = gBrowser.selectedTab;
+    openedTabs.push(dashTab);
+    is(dashTab.userContextId, 0, "Extension dashboard tab runs in container 0");
+    ok(!dashTab.hasAttribute("brand-hidden"), "Extension dashboard tab is visible");
+    is(dashState.ls, "ls-ok", "Dashboard shares localStorage with background script");
+    is(dashState.bgMagic, "stratacat-bg-ok", "Dashboard accesses getBackgroundPage()");
+
+    // 3. Non-extension tab created from extension while viewing an extension tab opens in active Brand.
+    extension.sendMessage("open-web");
+    await BrowserTestUtils.waitForCondition(
+      () =>
+        gBrowser.selectedTab !== dashTab &&
+        gBrowser.selectedTab?.linkedBrowser?.currentURI?.spec === "https://example.com/",
+      "Non-extension tab opened from extension is selected",
+    );
+    const webFromExtTab = gBrowser.selectedTab;
+    openedTabs.push(webFromExtTab);
+    is(
+      webFromExtTab.userContextId,
+      brandA.userContextId,
+      "Non-extension tab opened from extension inherits active Brand container",
+    );
+
+    // 4. Typing/loading a non-extension URL in "current" while on an extension tab bounces to active Brand.
+    gBrowser.selectedTab = optionsTab;
+    openTrustedLinkIn("about:robots", "current");
+    await BrowserTestUtils.waitForCondition(
+      () => gBrowser.selectedTab !== optionsTab,
+      "Navigating a non-extension URL from an extension tab bounces to a Brand tab",
+    );
+    const bouncedTab = gBrowser.selectedTab;
+    openedTabs.push(bouncedTab);
+    is(
+      bouncedTab.userContextId,
+      brandA.userContextId,
+      "Bounced navigation runs in active Brand container, never container 0",
+    );
+    is(
+      optionsTab.linkedBrowser.currentURI.spec.endsWith("/options.html"),
+      true,
+      "Extension options tab remains intact after bounced navigation",
+    );
+
+    // 5. Cross-brand about:addons and about:addons -> Options (switchToTabHavingURI with null uci) work in Brand B.
+    await BrowserAddonUI.openAddonsMgr("addons://list/extension");
+    await BrowserTestUtils.waitForCondition(
+      () => gBrowser.selectedTab?.linkedBrowser?.currentURI?.spec === "about:addons",
+      "about:addons opens in Brand A",
+    );
+    const addonsA = gBrowser.selectedTab;
+    openedTabs.push(addonsA);
+    is(addonsA.userContextId, brandA.userContextId, "Brand A about:addons uses Brand A container");
+
+    await switchToBrand(brandB);
+    is(
+      gBrowser.selectedTab.userContextId,
+      brandB.userContextId,
+      "Switching to Brand B lands on Brand B's own tab",
+    );
+    await BrowserAddonUI.openAddonsMgr("addons://list/extension");
+    await BrowserTestUtils.waitForCondition(
+      () =>
+        gBrowser.selectedTab.userContextId === brandB.userContextId &&
+        gBrowser.selectedTab?.linkedBrowser?.currentURI?.spec === "about:addons",
+      "about:addons opens cleanly in Brand B instead of matching Brand A's hidden tab",
+    );
+    const addonsB = gBrowser.selectedTab;
+    openedTabs.push(addonsB);
+
+    // Clicking Options from Brand B switches directly to the existing options tab.
+    window.switchToTabHavingURI(optionsTab.linkedBrowser.currentURI.spec, true, {
+      relatedToCurrent: true,
+      triggeringPrincipal: Services.scriptSecurityManager.getSystemPrincipal(),
+    });
+    await BrowserTestUtils.waitForCondition(
+      () => gBrowser.selectedTab === optionsTab,
+      "openOptionsInTab switches to visible options tab from Brand B",
+    );
+    ok(!optionsTab.hasAttribute("brand-hidden"), "Options tab stays visible in Brand B");
+  } finally {
+    for (const t of openedTabs) {
+      if (t?.isConnected) {
+        await BrowserTestUtils.removeTab(t, { skipPermitUnload: true });
+      }
+    }
+    await extension.unload();
+  }
+});

@@ -11,6 +11,7 @@ const ACTIVE_BRAND_KEY = "brandbrowser-active-brand";
 const ACTIVE_THEME_PREF = "extensions.activeThemeID";
 const LAST_ACCENT_PREF = "stratacat.lastAccent";
 const HIDDEN = "brand-hidden";
+const EXTENSION_TAB = "brand-extension-tab";
 const AGENT_STATE = "brand-agent-state";
 const TAB_AGENT_STATES = new Set(["active", "paused", "handoff", "shared"]);
 const DEFAULT_ACCENT = "#7c5cff";
@@ -196,6 +197,30 @@ export class BrandWindowController {
       });
     }
     this.listen(browser, "TabSwitchDone", () => this.checkCurtain());
+    this.progressListener = {
+      onLocationChange: (targetBrowser, webProgress, _request, location) => {
+        if (!webProgress?.isTopLevel || this.destroyed) {
+          return;
+        }
+        const tab = this.browser.getTabForBrowser?.(targetBrowser);
+        if (!tab || tab.closing || Number(tab.getAttribute("usercontextid")) > 0) {
+          return;
+        }
+        const scheme = location?.scheme ?? "";
+        const spec = location?.spec ?? "";
+        if (scheme === "moz-extension") {
+          tab.setAttribute(EXTENSION_TAB, "true");
+          tab.removeAttribute(HIDDEN);
+        } else if (spec && spec !== "about:blank" && tab.getAttribute(EXTENSION_TAB) === "true") {
+          tab.removeAttribute(EXTENSION_TAB);
+          this.applyTabFilter();
+          if (tab === this.browser.selectedTab) {
+            this.ensureSelectedTab();
+          }
+        }
+      },
+    };
+    browser.addTabsProgressListener?.(this.progressListener);
     this.listen(window, "keydown", event => this.onKey(event), {
       capture: true,
       mozSystemGroup: true,
@@ -578,13 +603,38 @@ export class BrandWindowController {
     return this.contexts.get(Number(tab?.getAttribute("usercontextid"))) ?? null;
   }
 
+  isExtensionTab(tab) {
+    if (!tab || tab.closing || Number(tab.getAttribute("usercontextid")) > 0) {
+      return false;
+    }
+    if (tab.getAttribute(EXTENSION_TAB) === "true") {
+      return true;
+    }
+    const browser = tab.linkedBrowser;
+    if (browser?.currentURI?.scheme === "moz-extension") {
+      return true;
+    }
+    const ssData = browser?.__SS_data;
+    if (ssData?.entries?.length) {
+      const idx = Math.max(0, (ssData.index || 1) - 1);
+      if (ssData.entries[idx]?.url?.startsWith?.("moz-extension:")) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   belongsTo(tab, uuid) {
     return tab && !tab.closing && this.brandOfTab(tab) === uuid;
   }
 
+  isVisibleInBrand(tab, uuid = this.active_brand_uuid) {
+    return this.belongsTo(tab, uuid) || (uuid !== null && this.isExtensionTab(tab));
+  }
+
   applyTabFilter() {
     for (const tab of this.browser.tabs) {
-      if (this.brandOfTab(tab) === this.active_brand_uuid) {
+      if (this.isVisibleInBrand(tab, this.active_brand_uuid)) {
         tab.removeAttribute(HIDDEN);
       } else {
         tab.setAttribute(HIDDEN, "true");
@@ -719,7 +769,7 @@ export class BrandWindowController {
 
   ensureSelectedTab() {
     const tab = this.browser.selectedTab;
-    if (!this.belongsTo(tab, this.active_brand_uuid) || tab.hidden) {
+    if (!this.isVisibleInBrand(tab, this.active_brand_uuid) || tab.hidden) {
       this.switchBrand(this.active_brand_uuid);
     } else if (!this.curtain.hidden) {
       this.setCurtainTarget(tab);
@@ -753,8 +803,10 @@ export class BrandWindowController {
             break;
           }
         }
-        if (this.belongsTo(tab, this.active_brand_uuid)) {
-          this.selectedTabs.set(this.active_brand_uuid, tab);
+        if (this.isVisibleInBrand(tab, this.active_brand_uuid)) {
+          if (this.belongsTo(tab, this.active_brand_uuid)) {
+            this.selectedTabs.set(this.active_brand_uuid, tab);
+          }
           if (!this.curtain.hidden) {
             this.setCurtainTarget(tab);
           }
@@ -768,7 +820,7 @@ export class BrandWindowController {
       case "SSTabRestoring":
         this.updateTabAgentState(tab);
         this.updateAgentShareControls();
-        if (this.brandOfTab(tab) !== this.active_brand_uuid) {
+        if (!this.isVisibleInBrand(tab, this.active_brand_uuid)) {
           tab.setAttribute(HIDDEN, "true");
           if (tab === this.browser.selectedTab) {
             this.curtain.hidden = false;
@@ -888,7 +940,7 @@ export class BrandWindowController {
       const browser = tab?.linkedBrowser;
       const expired = now - this.curtainStart >= CURTAIN_TIMEOUT_MS;
       if (!browser || browser.isConnected === false || !tab?.isConnected || tab.closing ||
-          tab !== this.browser.selectedTab || !this.belongsTo(tab, this.active_brand_uuid) ||
+          tab !== this.browser.selectedTab || !this.isVisibleInBrand(tab, this.active_brand_uuid) ||
           expired) {
         this.hideCurtain();
         return;
@@ -1363,6 +1415,10 @@ export class BrandWindowController {
     } catch {}
     this.unsubscribe?.();
     this.titleObserver?.disconnect();
+    if (this.progressListener) {
+      this.browser?.removeTabsProgressListener?.(this.progressListener);
+      this.progressListener = null;
+    }
     this.userContextObserver?.disconnect();
     this.userContextObserver = null;
     this.resetUserContextIndicator();

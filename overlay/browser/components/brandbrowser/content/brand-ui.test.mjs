@@ -532,6 +532,10 @@ class TestBrowser extends TestEventTarget {
     this.addTrustedTab("about:blank");
   }
 
+  getTabForBrowser(browser) {
+    return this.tabs.find(tab => tab.linkedBrowser === browser) ?? null;
+  }
+
   get selectedTab() {
     return this._selectedTab;
   }
@@ -3253,4 +3257,58 @@ test("passive watch tolerates missing optional backend methods", async t => {
   await flushMicrotasks();
   assert.equal(libraryRequests, 1, "leaving passive watch still populates the library view");
   assert.equal(findL10n(controller.drawer.results, "bookmarks-empty") !== null, true);
+});
+
+test("global moz-extension tabs stay visible and selectable across brands without leaking container 0", async t => {
+  const { controller, browser } = await setupController();
+  t.after(() => controller.destroy());
+
+  const brandATab = browser.selectedTab;
+  const extTab = browser.addTrustedTab("about:blank", { userContextId: 0 });
+  extTab.setAttribute("brand-extension-tab", "true");
+  extTab.linkedBrowser.currentURI = { spec: "moz-extension://abc/options.html", scheme: "moz-extension" };
+  browser.tabContainer.dispatchEvent(new TestEvent("TabOpen", { target: extTab }));
+  browser.selectedTab = extTab;
+  await flushMicrotasks();
+
+  assert.equal(controller.isExtensionTab(extTab), true);
+  assert.equal(extTab.hasAttribute("brand-hidden"), false, "extension tab stays visible in active brand");
+  assert.equal(browser.selectedTab, extTab, "selecting an extension tab is not yanked back");
+  assert.equal(controller.active_brand_uuid, "brand-a", "active brand remains unchanged");
+
+  // Restored lazy session tab with moz-extension:// URL in __SS_data is recognized.
+  const lazyExtTab = browser.addTrustedTab("about:blank", { userContextId: 0 });
+  lazyExtTab.linkedBrowser.__SS_data = { index: 1, entries: [{ url: "moz-extension://xyz/dashboard.html" }] };
+  controller.applyTabFilter();
+  assert.equal(controller.isExtensionTab(lazyExtTab), true);
+  assert.equal(lazyExtTab.hasAttribute("brand-hidden"), false);
+
+  // Non-extension container-0 web tab stays hidden and cannot be selected.
+  const webZeroTab = browser.addTrustedTab("https://example.com", { userContextId: 0 });
+  webZeroTab.linkedBrowser.currentURI = { spec: "https://example.com/", scheme: "https" };
+  controller.applyTabFilter();
+  assert.equal(controller.isExtensionTab(webZeroTab), false);
+  assert.equal(webZeroTab.getAttribute("brand-hidden"), "true");
+
+  // Switching to brand B selects brand B's own tab while keeping the extension tab visible.
+  assert.equal(controller.switchBrand("brand-b"), true);
+  assert.equal(controller.brandOfTab(browser.selectedTab), "brand-b");
+  assert.equal(extTab.hasAttribute("brand-hidden"), false);
+  assert.equal(brandATab.getAttribute("brand-hidden"), "true");
+
+  // Navigating the extension tab away from moz-extension clears the extension marker and hides it.
+  browser.selectedTab = extTab;
+  await flushMicrotasks();
+  assert.equal(browser.selectedTab, extTab);
+  extTab.linkedBrowser.currentURI = { spec: "https://example.org/", scheme: "https" };
+  controller.progressListener.onLocationChange(
+    extTab.linkedBrowser,
+    { isTopLevel: true },
+    null,
+    { scheme: "https", spec: "https://example.org/" },
+  );
+  await flushMicrotasks();
+  assert.equal(extTab.hasAttribute("brand-extension-tab"), false);
+  assert.equal(extTab.getAttribute("brand-hidden"), "true");
+  assert.equal(controller.brandOfTab(browser.selectedTab), "brand-b");
 });

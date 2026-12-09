@@ -1,5 +1,12 @@
 import { BrandCatalog } from "resource:///modules/brandbrowser/BrandCatalog.sys.mjs";
 
+const lazy = {};
+ChromeUtils.defineESModuleGetters(lazy, {
+  BrandWindowController:
+    "resource:///modules/brandbrowser/BrandWindowController.sys.mjs",
+  PrivateBrowsingUtils: "resource://gre/modules/PrivateBrowsingUtils.sys.mjs",
+});
+
 const MAX_CLOSED_TABS_PER_BRAND = 25;
 
 function numberOrZero(value) {
@@ -276,6 +283,22 @@ export const BrandRouter = {
 
   activeWindowUserContextId(window = null) {
     let browserWindow = window ?? Services.wm.getMostRecentBrowserWindow();
+    if (browserWindow) {
+      try {
+        let isPrivate =
+          Boolean(browserWindow.docShell) &&
+          lazy.PrivateBrowsingUtils.isWindowPrivate(browserWindow);
+        if (!isPrivate) {
+          let controller = lazy.BrandWindowController.forWindow(browserWindow);
+          if (controller?.chromeReady) {
+            let activeId = numberOrZero(controller.activeBrand?.userContextId);
+            if (activeId > 0) {
+              return this.isContextBlocked(activeId) ? 0 : activeId;
+            }
+          }
+        }
+      } catch (ex) {}
+    }
     let tab = browserWindow?.gBrowser?.selectedTab;
     const id = contextIdFromBrowserLike(tab);
     return this.isContextBlocked(id) ? 0 : id;
