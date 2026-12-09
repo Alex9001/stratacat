@@ -3,17 +3,18 @@ package control
 import "time"
 
 type Tunnel struct {
-	Permanent bool      `json:"permanent,omitempty"`
-	ID        string    `json:"id"`
-	Type      string    `json:"type"`
-	State     string    `json:"state"`
-	Error     string    `json:"error,omitempty"`
-	Endpoint  string    `json:"endpoint,omitempty"`
-	Username  string    `json:"username,omitempty"`
-	Password  string    `json:"password,omitempty"`
-	CreatedAt time.Time `json:"created_at"`
-	StartedAt time.Time `json:"started_at,omitempty"`
-	UpdatedAt time.Time `json:"updated_at"`
+	ReasonCode string    `json:"reason_code,omitempty"`
+	Permanent  bool      `json:"permanent,omitempty"`
+	ID         string    `json:"id"`
+	Type       string    `json:"type"`
+	State      string    `json:"state"`
+	Error      string    `json:"error,omitempty"`
+	Endpoint   string    `json:"endpoint,omitempty"`
+	Username   string    `json:"username,omitempty"`
+	Password   string    `json:"password,omitempty"`
+	CreatedAt  time.Time `json:"created_at"`
+	StartedAt  time.Time `json:"started_at,omitempty"`
+	UpdatedAt  time.Time `json:"updated_at"`
 }
 
 type StartTunnelRequest struct {
@@ -36,8 +37,9 @@ type ValidateRequest struct {
 }
 
 type ValidateResponse struct {
-	Valid bool   `json:"valid"`
-	Error string `json:"error,omitempty"`
+	ReasonCode string `json:"reason_code,omitempty"`
+	Valid      bool   `json:"valid"`
+	Error      string `json:"error,omitempty"`
 }
 
 type HealthResponse struct {
@@ -47,5 +49,6 @@ type HealthResponse struct {
 }
 
 type errorResponse struct {
-	Error string `json:"error"`
+	ReasonCode string `json:"reason_code,omitempty"`
+	Error      string `json:"error"`
 }

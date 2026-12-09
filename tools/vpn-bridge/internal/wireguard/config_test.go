@@ -1,11 +1,7 @@
 package wireguard
 
 import (
-	"context"
 	"encoding/base64"
-	"os"
-	"path/filepath"
-	"regexp"
 	"strings"
 	"testing"
 )
@@ -121,101 +117,63 @@ func TestParseErrorsDoNotLeakKeyMaterial(t *testing.T) {
 	}
 }
 
-func testPort() (int, error) {
-	return 49152, nil
-}
-
-func TestGenerateWireproxyConfig(t *testing.T) {
-	cfg, err := Parse([]byte(validConfigText()))
-	if err != nil {
-		t.Fatal(err)
-	}
-	first, err := Generate(cfg, GenerateOptions{AllocatePort: testPort})
-	if err != nil {
-		t.Fatalf("Generate failed: %v", err)
-	}
-	second, err := Generate(cfg, GenerateOptions{AllocatePort: testPort})
-	if err != nil {
-		t.Fatalf("Generate failed: %v", err)
-	}
-	if first.Port <= 0 || first.Port > 65535 || !strings.HasPrefix(first.BindAddress, "127.0.0.1:") {
-		t.Fatalf("invalid loopback endpoint %+v", first)
-	}
-	if first.Username == "" || first.Password == "" {
-		t.Fatal("missing generated credentials")
-	}
-	if first.Username == second.Username || first.Password == second.Password {
-		t.Fatal("credentials were not randomized per session")
-	}
-	text := string(first.Contents)
-	for _, want := range []string{"[Interface]", "[Peer]", "[Socks5]", "DNS = 10.20.30.1, 2606:4700:4700::1111", "Username = " + first.Username, "Password = " + first.Password} {
-		if !strings.Contains(text, want) {
-			t.Fatalf("generated config missing %q:\n%s", want, text)
+func TestFullTunnelRoutesAndKeepalive(t *testing.T) {
+	for _, tt := range []struct {
+		address, routes string
+		ok              bool
+	}{
+		{"10.0.0.2/32", "10.0.0.0/8", false},
+		{"10.0.0.2/32", "0.0.0.0/1, 128.0.0.0/1", true},
+		{"fd00::2/128", "::/1", false},
+		{"fd00::2/128", "::/1, 8000::/1", true},
+		{"10.0.0.2/32, fd00::2/128", "::/0", false},
+	} {
+		profile := strings.NewReplacer("10.20.30.2/32", tt.address, "0.0.0.0/0, ::/0", tt.routes).Replace(validConfigText())
+		_, err := Parse([]byte(profile))
+		if (err == nil) != tt.ok || err != nil && !strings.Contains(err.Error(), "split tunneling") {
+			t.Errorf("%s / %s: %v", tt.address, tt.routes, err)
 		}
 	}
-	if matched := regexp.MustCompile(`(?m)^BindAddress = 127\.0\.0\.1:[0-9]+$`).MatchString(text); !matched {
-		t.Fatalf("generated config does not bind loopback ephemeral port:\n%s", text)
-	}
-	if strings.Contains(text, "PostUp") || strings.Contains(text, "PreUp") || strings.Contains(text, "PostDown") {
-		t.Fatal("generated config contains execution directives")
-	}
-}
-
-func TestGenerateAddsRemoteDNSWhenAbsent(t *testing.T) {
-	input := strings.Replace(validConfigText(), "DNS = 10.20.30.1, 2606:4700:4700::1111\n", "", 1)
-	cfg, err := Parse([]byte(input))
-	if err != nil {
-		t.Fatal(err)
-	}
-	generated, err := Generate(cfg, GenerateOptions{AllocatePort: testPort})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(generated.DNS) == 0 || !strings.Contains(string(generated.Contents), "DNS = ") {
-		t.Fatal("generated config lacks tunnel DNS")
+	for _, v := range []string{"", "PersistentKeepalive = 0", "PersistentKeepalive = 60", "PersistentKeepalive = 7"} {
+		c, err := Parse([]byte(strings.Replace(validConfigText(), "PersistentKeepalive = 25", v, 1)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := 25
+		if v == "PersistentKeepalive = 7" {
+			want = 7
+		}
+		if !c.Peer.HasKeepalive || c.Peer.PersistentKeepalive != want {
+			t.Fatalf("keepalive %q: %d", v, c.Peer.PersistentKeepalive)
+		}
+		uapi := c.FormatUAPI()
+		if !strings.Contains(uapi, "private_key=0102030405060708090a") || !strings.Contains(uapi, "preshared_key=6162636465") {
+			t.Fatal("UAPI key encoding")
+		}
 	}
 }
 
-func TestWriteFileUses0600(t *testing.T) {
-	cfg, err := Parse([]byte(validConfigText()))
-	if err != nil {
-		t.Fatal(err)
+func TestDNSRestrictions(t *testing.T) {
+	for _, ip := range []string{"::1", "0.2.3.4", "::", "127.10.2.1", "::ffff:127.0.0.1", "fe80::a", "169.254.52.1", "ff02::1", "fd00::1%tun0"} {
+		if _, err := Parse([]byte(strings.Replace(validConfigText(), "10.20.30.1", ip, 1))); err == nil {
+			t.Errorf("accepted DNS %s", ip)
+		}
 	}
-	generated, err := Generate(cfg, GenerateOptions{AllocatePort: testPort})
-	if err != nil {
-		t.Fatal(err)
-	}
-	path := filepath.Join(t.TempDir(), "wireproxy.conf")
-	if err := WriteFile(path, generated); err != nil {
-		t.Fatalf("WriteFile failed: %v", err)
-	}
-	st, err := os.Stat(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got := st.Mode().Perm(); got != 0o600 {
-		t.Fatalf("mode = %o, want 600", got)
-	}
-	contents, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if string(contents) != string(generated.Contents) {
-		t.Fatal("written contents differ from generated config")
+	for _, ip := range []string{"10.64.0.1", "172.16.0.1", "100.64.0.1"} {
+		if _, err := Parse([]byte(strings.Replace(validConfigText(), "10.20.30.1", ip, 1))); err != nil {
+			t.Errorf("DNS %s: %v", ip, err)
+		}
 	}
 }
 
-func TestSupervisorFailsClosedWhenBinaryMissing(t *testing.T) {
-	missing := filepath.Join(t.TempDir(), "definitely-not-wireproxy")
-	sup := NewSupervisor(missing, filepath.Join(t.TempDir(), "config.conf"), "127.0.0.1:1234")
-	if err := sup.Start(context.Background()); err == nil {
-		t.Fatal("Start unexpectedly succeeded")
-	}
-	status := sup.Status()
-	if status.State != "failed" || status.LastError == "" {
-		t.Fatalf("unexpected status %+v", status)
-	}
-	if strings.Contains(status.LastError, testKey(1)) {
-		t.Fatal("status leaked key material")
+func TestDNSRequiresEnabledAddressFamily(t *testing.T) {
+	for _, tc := range []struct{ addr, dns string }{
+		{"10.0.0.2/32", "2606:4700:4700::1111"},
+		{"fd00::2/128", "1.1.1.1"},
+	} {
+		config := strings.NewReplacer("10.20.30.2/32", tc.addr, "10.20.30.1, 2606:4700:4700::1111", tc.dns).Replace(validConfigText())
+		if _, err := Parse([]byte(config)); err == nil {
+			t.Errorf("accepted %s with DNS %s", tc.addr, tc.dns)
+		}
 	}
 }

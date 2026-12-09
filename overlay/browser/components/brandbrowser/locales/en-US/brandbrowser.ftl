@@ -89,6 +89,10 @@ brandbrowser-rail-brand-status =
         [disconnected] { " — " }{ brandbrowser-vpn-disconnected.title }
         [pending] { " — " }{ brandbrowser-vpn-pending.title }
        *[none] { "" }
+    }{ $warning ->
+        [direct_kept_data] { " — " }{ brandbrowser-rail-route-unprotected-direct.title }
+        [kill_switch_disabled] { " — " }{ brandbrowser-rail-route-killswitch-off.title }
+       *[none] { "" }
     }{ $state ->
         [active] { " — " }{ brandbrowser-badge-agent-active.title }
         [paused] { " — " }{ brandbrowser-badge-agent-paused.title }
@@ -299,3 +303,63 @@ brandbrowser-agent-watch-take-over = Take Over
 brandbrowser-agent-watch-pause = Pause
 brandbrowser-agent-watch-resume = Resume
 brandbrowser-agent-watch-stop = Stop (Kill Switch)
+
+brandbrowser-rail-route-unprotected-direct =
+    .title = Direct connection — sites can link your real IP to retained VPN profile data
+    .tooltiptext = { brandbrowser-rail-route-unprotected-direct.title }
+    .aria-label = { brandbrowser-rail-route-unprotected-direct.title }
+brandbrowser-rail-route-killswitch-off =
+    .title = VPN kill switch disabled — sites can see your real IP if the route fails
+    .tooltiptext = { brandbrowser-rail-route-killswitch-off.title }
+    .aria-label = { brandbrowser-rail-route-killswitch-off.title }
+brandbrowser-urlbar-unprotected = { $brand } — { $mode ->
+        [direct_kept_data] { brandbrowser-rail-route-unprotected-direct.title }
+       *[kill_switch_disabled] { brandbrowser-rail-route-killswitch-off.title }
+    }
+
+brandbrowser-neterror-title = Traffic Blocked by VPN Kill Switch — Real IP Protected
+brandbrowser-neterror-profile = Profile: { $brand } · Network route: { $route }
+brandbrowser-neterror-reason =
+    { $code ->
+        [handshaking] Waiting for the VPN handshake to finish.
+        [wg_handshake_timeout] WireGuard did not receive a handshake in time.
+        [wg_handshake_expired] The last WireGuard handshake has expired.
+        [wg_peer_unreachable] The WireGuard peer has stopped responding.
+        [ovpn_reconnecting] OpenVPN is reconnecting.
+        [ovpn_privilege_missing] OpenVPN needs additional system permissions to connect.
+        [split_tunnel_rejected] This configuration leaves some traffic outside the VPN. Import a full-tunnel configuration.
+        [config_invalid] The VPN configuration is invalid. Check it in profile settings.
+        [binary_missing] A program required to start the VPN is missing.
+        [bridge_crashed] The local VPN bridge stopped unexpectedly.
+        [catalog_unavailable] The browser could not verify this profile’s network policy.
+       *[tunnel_unavailable] The protected network route is unavailable.
+    }
+brandbrowser-neterror-reconnect = Reconnect VPN
+brandbrowser-neterror-settings = VPN & Profile Settings…
+brandbrowser-neterror-retry = Retry
+brandbrowser-neterror-auto-reload = Auto-reload when connected
+
+brandbrowser-vpn-safeguards = VPN Leakage Safeguards
+brandbrowser-vpn-enforced = Profile protections (locked)
+brandbrowser-vpn-recommended = Recommended protections
+brandbrowser-vpn-kill-switch = VPN Kill Switch (Fail-Closed)
+brandbrowser-vpn-webrtc = WebRTC Hard Block
+brandbrowser-vpn-private-network = Local/Private Network Block
+brandbrowser-vpn-geolocation = Geolocation Disabled
+brandbrowser-vpn-fpi = Strict First-Party Isolation
+brandbrowser-vpn-beacon = Mock Beacon API
+brandbrowser-vpn-fingerprinting = Resist Fingerprinting + UTC Timezone
+brand-settings-vpn-safeguards = { brandbrowser-vpn-safeguards }
+brand-settings-vpn-webrtc = { brandbrowser-vpn-webrtc }
+brand-settings-vpn-private-network = { brandbrowser-vpn-private-network }
+brand-settings-vpn-locked = These safeguards are locked by this profile’s network route.
+
+brandbrowser-vpn-downgrade-title = Change VPN protection?
+brandbrowser-vpn-downgrade-warning = Sites can link your real IP address to cookies, logins, and storage previously used with this VPN profile.
+brandbrowser-vpn-downgrade-name = To accept this risk, type the profile name exactly: { $brand }
+brandbrowser-vpn-keep-protection = Keep VPN Protection
+brandbrowser-vpn-wipe-description = To switch to Direct with a clean profile, permanently erase its site data. This saves only the route change.
+brandbrowser-vpn-wipe-switch = Wipe Profile Data & Switch to Direct
+brandbrowser-vpn-expose-ip = Keep Data & Expose Real IP
+brandbrowser-vpn-disable-switch = Disable Kill Switch
+brandbrowser-vpn-wipe-error = Could not finish wiping profile data. The switch to Direct was canceled.

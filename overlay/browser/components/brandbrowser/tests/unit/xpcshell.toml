@@ -10,3 +10,4 @@ stratacat-appdir = "browser"
 ["test_startup_recovery.js"]
 ["test_tunnel_regressions.js"]
 ["test_brand_agent_policy_and_broker.js"]
+["test_vpn_provenance_and_failclosed.js"]

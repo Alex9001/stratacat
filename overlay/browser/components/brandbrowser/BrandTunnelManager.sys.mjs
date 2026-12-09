@@ -5,8 +5,13 @@ import {
   setInterval,
   clearInterval,
 } from "resource://gre/modules/Timer.sys.mjs";
-import { resolveRoutePolicy, routeStatus } from "resource:///modules/brandbrowser/core/BrandRoutePolicy.mjs";
+import { isRoutedBrand, resolveRoutePolicy, routeStatus } from "resource:///modules/brandbrowser/core/BrandRoutePolicy.mjs";
 import { BrandCatalog } from "resource:///modules/brandbrowser/BrandCatalog.sys.mjs";
+
+const lazy = {};
+ChromeUtils.defineESModuleGetters(lazy, {
+  BrandRouter: "resource:///modules/brandbrowser/BrandRouter.sys.mjs",
+});
 
 const proxyService =
   Services.pps ??
@@ -14,15 +19,29 @@ const proxyService =
     Ci.nsIProtocolProxyService,
   );
 const DNS_AT_PROXY = Ci.nsIProxyInfo.TRANSPARENT_PROXY_RESOLVES_HOST;
+const MISSING_TUNNEL = Symbol("missing tunnel");
 const LINK_CHANGE = "network:link-status-changed";
 const tunnels = new Map();
-const mandatoryRoutes = new Map();
+const routedRoutes = new Map();
 const transitioning = new Set();
 const activeRequests = new Map();
 
 function contextId(channel) {
-  return channel?.loadInfo?.originAttributes?.userContextId ||
-    channel?.loadInfo?.triggeringPrincipal?.originAttributes?.userContextId;
+  const info = channel?.loadInfo;
+  let id = 0;
+  for (const candidate of [
+    info?.originAttributes?.userContextId,
+    info?.triggeringPrincipal?.originAttributes?.userContextId,
+    info?.loadingPrincipal?.originAttributes?.userContextId,
+  ]) {
+    if (candidate) {
+      if (id && id !== candidate) {
+        throw new Error("Conflicting channel container identities");
+      }
+      id = candidate;
+    }
+  }
+  return id;
 }
 
 function cancelContext(id) {
@@ -128,7 +147,7 @@ async function launchBridge() {
     Services.uuid.generateUUID().toString();
   const binary = resolveBridgeBinary();
   if (!binary.exists()) {
-    throw new PermanentTunnelError("VPN bridge executable is missing");
+    throw new PermanentTunnelError("VPN bridge executable is missing", "binary_missing");
   }
   const args = [
     "serve-control",
@@ -156,8 +175,16 @@ async function launchBridge() {
     }
     child = bridge = null;
     for (const entry of tunnels.values()) {
+      entry.generation++;
+      if (!entry.permanentError) {
+        entry.reasonCode = "bridge_crashed";
+        entry.lastError = "VPN bridge exited";
+      }
       entry.status = "blocked";
       entry.proxy = null;
+      entry.bridgeRequested = false;
+      entry.needsReverify = false;
+      cancelContext(entry.userContextId);
       entry.started = false;
       entry.readinessDeadline = null;
     }
@@ -175,7 +202,12 @@ async function launchBridge() {
   }
 }
 
-class PermanentTunnelError extends Error {}
+class PermanentTunnelError extends Error {
+  constructor(message, reasonCode = "config_invalid") {
+    super(message);
+    this.reasonCode = reasonCode;
+  }
+}
 
 async function readConfig(route) {
   if (!/^[a-f0-9]{64}$/.test(route.configId)) {
@@ -195,7 +227,7 @@ async function readConfig(route) {
   }
 }
 
-async function request(path, method, body, { allowMissing = false, signal } = {}) {
+async function request(path, method, body, { allowMissing = false, missingValue = null, signal } = {}) {
   bridge ??= launchBridge().catch((error) => {
     bridge = null;
     throw error;
@@ -215,20 +247,27 @@ async function request(path, method, body, { allowMissing = false, signal } = {}
     signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
   });
   if (allowMissing && response.status === 404) {
-    return null;
-  }
-  if (response.status === 400 || response.status === 413) {
-    const details = await response.json().catch(() => ({}));
-    throw new PermanentTunnelError(details.error || "Invalid VPN configuration");
+    return missingValue;
   }
   if (!response.ok) {
-    throw new Error("Bridge request failed (" + response.status + ")");
+    const details = await response.json().catch(() => null);
+    if (response.status === 400 || response.status === 413) {
+      throw new PermanentTunnelError(
+        details?.error || "Invalid VPN configuration",
+        details?.reason_code || "config_invalid",
+      );
+    }
+    const error = new Error(details?.error || "Bridge request failed (" + response.status + ")");
+    if (details?.reason_code) {
+      error.reasonCode = details.reason_code;
+    }
+    throw error;
   }
   return response.status === 204 ? null : response.json();
 }
 
 const isTunnel = (route) => ["wireguard", "openvpn"].includes(route?.type);
-const routeKey = (route) => JSON.stringify([route.type, route.configId]);
+const routeKey = (route) => JSON.stringify([route.type, route.configId, route.failClosed !== false]);
 
 function awaitingReadiness(entry) {
   // Include the final poll that observes the deadline expiring.
@@ -240,9 +279,9 @@ function fenceMandatoryRoutes() {
   const next = new Map();
   for (const { userContextId: id, route } of BrandCatalog.getCachedBrands()) {
     const policy = resolveRoutePolicy(route);
-    if ((policy.tunneled || policy.proxied) && policy.mandatory) {
-      const key = policy.tunneled ? routeKey(route) : JSON.stringify([policy.type, policy.proxy]);
-      if (mandatoryRoutes.get(id) !== key) {
+    if (isRoutedBrand(route)) {
+      const key = policy.tunneled ? routeKey(route) : JSON.stringify([policy.type, policy.proxy, route.failClosed !== false]);
+      if (routedRoutes.get(id) !== key) {
         if (policy.tunneled) {
           transitioning.add(id);
         } else {
@@ -253,20 +292,21 @@ function fenceMandatoryRoutes() {
       next.set(id, key);
     }
   }
-  for (const id of transitioning) {
+  for (const id of routedRoutes.keys()) {
     if (!next.has(id)) {
+      cancelContext(id);
       transitioning.delete(id);
     }
   }
-  mandatoryRoutes.clear();
+  routedRoutes.clear();
   for (const [id, key] of next) {
-    mandatoryRoutes.set(id, key);
+    routedRoutes.set(id, key);
   }
 }
 
 function publish(entry, state) {
   if (state.id === entry.bridgeId && state.permanent) {
-    throw new PermanentTunnelError(state.error || "Tunnel prerequisite unavailable");
+    throw new PermanentTunnelError(state.error || "Tunnel prerequisite unavailable", state.reason_code || "tunnel_unavailable");
   }
   if (
     state.id !== entry.bridgeId ||
@@ -274,7 +314,7 @@ function publish(entry, state) {
     !state.username ||
     !state.password
   ) {
-    throw new Error("Tunnel is unavailable");
+    throw new Error(state.error || "Tunnel is unavailable");
   }
   entry.proxy = {
     type: "socks",
@@ -286,13 +326,13 @@ function publish(entry, state) {
   entry.status = "connected";
 }
 
+function hasProxyEndpoint(proxy) {
+  return Boolean(proxy?.host) && Number.isInteger(proxy.port) &&
+    proxy.port >= 1 && proxy.port <= 65535;
+}
+
 function proxyInfo(proxy, uuid) {
-  if (
-    !proxy?.host ||
-    !Number.isInteger(proxy.port) ||
-    proxy.port < 1 ||
-    proxy.port > 65535
-  ) {
+  if (!hasProxyEndpoint(proxy)) {
     throw new Error("Missing route endpoint");
   }
   return proxyService.newProxyInfoWithAuth(
@@ -322,7 +362,7 @@ export const BrandTunnelManager = {
     if (this._registered) {
       return;
     }
-    proxyService.registerChannelFilter(this, 0x7fffffff);
+    proxyService.registerChannelFilter(this, 0xfffffffe);
     Services.obs.addObserver(this, LINK_CHANGE);
     Services.obs.addObserver(this, "http-on-opening-request");
     Services.obs.addObserver(this, "http-on-stop-request");
@@ -431,11 +471,11 @@ export const BrandTunnelManager = {
         return;
       }
       const { uuid, route } = brand;
-      if (!isTunnel(route) || BrandCatalog.isDeletionPendingCached(uuid)) {
+      if (!isTunnel(route) || lazy.BrandRouter.isContextBlocked(brand.userContextId)) {
         continue;
       }
       let entry = tunnels.get(uuid);
-      if (entry?.permanentError && entry.key === mandatoryRoutes.get(brand.userContextId)) {
+      if (entry?.permanentError && entry.key === routedRoutes.get(brand.userContextId)) {
         transitioning.delete(brand.userContextId);
       }
       if (entry?.cleanupPending || entry?.permanentError ||
@@ -443,18 +483,40 @@ export const BrandTunnelManager = {
           (entry?.started && !poll && entry.status !== "pending" && !transitioning.has(brand.userContextId))) {
         continue;
       }
+      if (!entry) {
+        entry = {
+          uuid,
+          userContextId: brand.userContextId,
+          bridgeId: Services.uuid.generateUUID().toString().slice(1, -1),
+          key: routeKey(route),
+          generation: 0,
+          status: "pending",
+          reasonCode: "handshaking",
+          started: false,
+          proxy: null,
+        };
+        tunnels.set(uuid, entry);
+      }
+      const generation = entry.generation;
+      const wasConnected = entry.status === "connected";
+      const path = "/tunnels/" + entry.bridgeId;
+      let state;
       try {
-        let state;
-        if (!entry || !entry.started) {
-          entry ??= {
-            uuid,
-            bridgeId: Services.uuid.generateUUID().toString().slice(1, -1),
-            key: routeKey(route),
-            status: "pending",
-            started: false,
-            proxy: null,
-          };
-          tunnels.set(uuid, entry);
+        if (entry.needsReverify && entry.bridgeRequested) {
+          state = await request(path + "/reverify", "POST", undefined, {
+            allowMissing: true, missingValue: MISSING_TUNNEL, signal,
+          });
+          if (state === MISSING_TUNNEL) {
+            // A restarted bridge has no such tunnel. An older bridge that
+            // still owns it cannot certify liveness with an ordinary GET.
+            if (await request(path, "GET", undefined, { allowMissing: true, signal })) {
+              throw new Error("Bridge cannot reverify the running tunnel");
+            }
+            entry.started = entry.bridgeRequested = false;
+            state = null;
+          }
+        }
+        if (!state && !entry.started) {
           const config = await readConfig(route);
           if (!this._ready || signal?.aborted) {
             return;
@@ -477,24 +539,35 @@ export const BrandTunnelManager = {
               type: route.type,
               config,
             }));
-          entry.started = true;
-        } else {
-          const path = "/tunnels/" + entry.bridgeId;
+        } else if (!state) {
           state = await request(path, "GET", undefined, { signal });
-          if (!this._ready || signal?.aborted) {
-            return;
-          }
-          if (!readinessOnly && !state.permanent && ["stopped", "failed", "error"].includes(state.state)) {
-            entry.readinessDeadline = null;
-            state = await request(path + "/start", "POST");
-          }
         }
         if (!this._ready || signal?.aborted) {
           return;
         }
+        if (entry.generation !== generation) {
+          continue;
+        }
+        if (state && !readinessOnly && !state.permanent && ["stopped", "failed", "error"].includes(state.state)) {
+          if (wasConnected) {
+            entry.status = "blocked";
+            entry.proxy = null;
+            cancelContext(brand.userContextId);
+          }
+          entry.readinessDeadline = null;
+          state = await request(path + "/start", "POST");
+          if (!this._ready || signal?.aborted) {
+            return;
+          }
+          if (entry.generation !== generation) {
+            continue;
+          }
+        }
+        entry.needsReverify = false;
+        entry.started = true;
         const current = BrandCatalog.getCachedBrand(uuid);
         if (!isTunnel(current?.route) || routeKey(current.route) !== entry.key ||
-            BrandCatalog.isDeletionPendingCached(uuid)) {
+            lazy.BrandRouter.isContextBlocked(brand.userContextId)) {
           continue;
         }
         if (state.id === entry.bridgeId && state.state === "starting") {
@@ -502,14 +575,23 @@ export const BrandTunnelManager = {
           entry.readinessDeadline ??= now + 20000;
           entry.status = now >= entry.readinessDeadline ? "blocked" : "pending";
           entry.proxy = null;
+          entry.reasonCode = state.reason_code || "handshaking";
+          entry.lastError = state.error || null;
         } else {
           entry.readinessDeadline = null;
           publish(entry, state);
+          entry.reasonCode = entry.lastError = null;
         }
       } catch (error) {
         if (signal?.aborted) {
           return;
         }
+        if (entry.generation !== generation) {
+          continue;
+        }
+        entry.reasonCode = error.reasonCode || state?.reason_code ||
+          (error.name === "NotFoundError" ? "config_invalid" : "tunnel_unavailable");
+        entry.lastError = error.message;
         if (error instanceof PermanentTunnelError || error.name === "NotFoundError") {
           entry.permanentError = error.message;
           console.error("BrandTunnelManager:", entry.permanentError);
@@ -517,7 +599,10 @@ export const BrandTunnelManager = {
         entry.status = "blocked";
         entry.proxy = null;
       }
-      if (mandatoryRoutes.get(brand.userContextId) === entry.key) {
+      if (wasConnected && entry.status !== "connected") {
+        cancelContext(brand.userContextId);
+      }
+      if (routedRoutes.get(brand.userContextId) === entry.key) {
         transitioning.delete(brand.userContextId);
       }
     }
@@ -541,6 +626,10 @@ export const BrandTunnelManager = {
   },
 
   stopTunnel(uuid) {
+    const brand = BrandCatalog.getCachedBrand(uuid);
+    if (brand) {
+      cancelContext(brand.userContextId);
+    }
     this._pollAbort?.abort();
     return this._run(() => this._stop(uuid));
   },
@@ -548,12 +637,12 @@ export const BrandTunnelManager = {
   _policy(brand) {
     const route = brand?.route;
     if (!isTunnel(route)) {
-      return resolveRoutePolicy(route);
+      return resolveRoutePolicy(route, isRoutedBrand(route) ? { mandatory: route.failClosed !== false } : {});
     }
     const entry = tunnels.get(brand.uuid);
     const status = !transitioning.has(brand.userContextId) && entry?.key === routeKey(route)
       ? entry.status : "pending";
-    return resolveRoutePolicy({ ...route, status });
+    return resolveRoutePolicy({ ...route, status }, { mandatory: route.failClosed !== false });
   },
 
   getTunnelStatus(uuid) {
@@ -565,6 +654,71 @@ export const BrandTunnelManager = {
       return "blocked";
     }
     return routeStatus(this._policy(brand));
+  },
+
+  getBlockDetails(userContextId) {
+    const id = Number(userContextId);
+    if (!Number.isInteger(id) || id < 6 || lazy.BrandRouter.isContextBlocked(id)) {
+      return null;
+    }
+    const brand = BrandCatalog.getCachedBrandByContextId(id);
+    const entry = tunnels.get(brand?.uuid);
+    const currentEntry = isTunnel(brand?.route) && !transitioning.has(id) &&
+      entry?.key === routeKey(brand.route) ? entry : null;
+    let status = "blocked";
+    let reasonCode;
+    if (!this._ready) {
+      if (this._catalogUnavailable && BrandCatalog.canUseNativeRouteDuringRecovery(id)) {
+        return null;
+      }
+      reasonCode = "catalog_unavailable";
+    } else {
+      const policy = this._policy(brand);
+      if (policy.action === "proxy" && !hasProxyEndpoint(policy.proxy)) {
+        reasonCode = "config_invalid";
+      } else {
+        if (!isRoutedBrand(brand?.route) || policy.action !== "block") {
+          return null;
+        }
+        status = routeStatus(policy);
+        reasonCode = currentEntry?.reasonCode || (status === "pending" ? "handshaking" : "tunnel_unavailable");
+      }
+    }
+    return {
+      blocked: true,
+      brandUuid: brand?.uuid ?? null,
+      brandName: brand?.name ?? null,
+      userContextId: id,
+      routeType: brand?.route?.type ?? null,
+      status,
+      reasonCode,
+      detail: currentEntry?.lastError ?? null,
+    };
+  },
+
+  _requestReverification(entry) {
+    entry.generation++;
+    entry.needsReverify = true;
+    entry.readinessDeadline = null;
+    entry.status = "pending";
+    entry.reasonCode = "handshaking";
+    entry.lastError = null;
+    entry.proxy = null;
+  },
+
+  async reconnect(uuid) {
+    const brand = BrandCatalog.getCachedBrand(uuid);
+    if (!isTunnel(brand?.route) || lazy.BrandRouter.isContextBlocked(brand.userContextId)) {
+      return;
+    }
+    const entry = tunnels.get(uuid);
+    if (entry) {
+      entry.permanentError = null;
+      this._requestReverification(entry);
+      cancelContext(brand.userContextId);
+    }
+    BrandCatalog.notifyListeners("status");
+    await this._sync(false);
   },
 
   applyFilter(channel, previous, callback) {
@@ -590,8 +744,8 @@ export const BrandTunnelManager = {
     if (!id) {
       return previous;
     }
-    if (BrandCatalog.isDeletionPendingCached(id)) {
-      throw new Error("Retired profile");
+    if (lazy.BrandRouter.isContextBlocked(id)) {
+      throw new Error("Blocked profile");
     }
     if (!this._ready) {
       if (this._catalogUnavailable && BrandCatalog.canUseNativeRouteDuringRecovery(id)) {
@@ -619,9 +773,24 @@ export const BrandTunnelManager = {
     if (topic === "http-on-opening-request" || topic === "http-on-stop-request" ||
         topic === "http-on-failed-opening-request") {
       const channel = subject.QueryInterface(Ci.nsIHttpChannel);
-      const id = contextId(channel);
+      let id;
+      try {
+        id = contextId(channel);
+      } catch {
+        if (topic === "http-on-opening-request") {
+          channel.cancel(Cr.NS_ERROR_PROXY_CONNECTION_REFUSED);
+        }
+        return;
+      }
       if (!id) {
         return;
+      }
+      if (topic === "http-on-failed-opening-request" && this._ready && id >= 6 &&
+          isTunnel(BrandCatalog.getCachedBrandByContextId(id)?.route) && this._failureTimer == null) {
+        this._failureTimer = setTimeout(() => {
+          this._failureTimer = null;
+          this._sync(true).catch(console.error);
+        }, 100);
       }
       let requests = activeRequests.get(id);
       if (topic === "http-on-opening-request") {
@@ -638,14 +807,19 @@ export const BrandTunnelManager = {
       }
       return;
     }
-    for (const entry of tunnels.values()) {
-      if (entry.permanentError || entry.cleanupPending) {
-        continue;
-      }
-      entry.status = "pending";
-      entry.proxy = null;
-      entry.readinessDeadline = null;
+    if (topic !== LINK_CHANGE) {
+      return;
     }
+    for (const brand of BrandCatalog.getCachedBrands()) {
+      if (isTunnel(brand.route) || (isRoutedBrand(brand.route) && brand.route.failClosed !== false)) {
+        const entry = tunnels.get(brand.uuid);
+        if (entry && !entry.permanentError && !entry.cleanupPending) {
+          this._requestReverification(entry);
+        }
+        cancelContext(brand.userContextId);
+      }
+    }
+    BrandCatalog.notifyListeners("status");
     Services.obs.notifyObservers(null, "net:cancel-all-connections");
     Services.obs.notifyObservers(null, "net:prune-all-connections");
     if (this._ready) {
@@ -661,18 +835,22 @@ export const BrandTunnelManager = {
     this._pollPending = false;
     this._pollAbort?.abort();
     clearInterval(this._timer);
+    clearTimeout(this._failureTimer);
+    this._failureTimer = null;
     clearTimeout(this._readinessTimer);
     this._readinessTimer = null;
     this._unsubscribe?.();
     this._unregisterStatus?.();
     await this._queue;
-    if (child) {
-      await child.kill(20000);
+    const proc = child;
+    child = bridge = null;
+    if (proc) {
+      await proc.kill(20000);
     }
     tunnels.clear();
     activeRequests.clear();
     transitioning.clear();
-    mandatoryRoutes.clear();
+    routedRoutes.clear();
     proxyService.unregisterChannelFilter(this);
     Services.obs.removeObserver(this, LINK_CHANGE);
     Services.obs.removeObserver(this, "http-on-opening-request");

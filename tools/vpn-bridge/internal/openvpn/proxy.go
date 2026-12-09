@@ -20,7 +20,12 @@ type ProxyConfig struct {
 
 // StartProxy passes a host loopback socket into the network namespace so the
 // browser can connect without exposing a listener on the VPN's interfaces.
-func StartProxy(ctx context.Context, plan *LaunchPlan, executable string, listener *net.TCPListener, cfg ProxyConfig) (func() error, error) {
+type ProxyProcess struct {
+	Wait    func() error
+	Control io.WriteCloser
+}
+
+func StartProxy(ctx context.Context, plan *LaunchPlan, executable string, listener *net.TCPListener, cfg ProxyConfig) (*ProxyProcess, error) {
 	file, err := listener.File()
 	if err != nil {
 		return nil, errors.New("failed duplicating OpenVPN SOCKS listener")
@@ -63,7 +68,7 @@ func StartProxy(ctx context.Context, plan *LaunchPlan, executable string, listen
 	select {
 	case err := <-started:
 		if err == nil {
-			return cmd.Wait, nil
+			return &ProxyProcess{Wait: cmd.Wait, Control: stdin}, nil
 		}
 	case <-ctx.Done():
 	case <-timer.C:

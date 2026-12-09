@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"encoding/base64"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"net"
@@ -43,8 +44,7 @@ type PeerConfig struct {
 }
 
 // Parse validates a strict subset of wg-quick configuration syntax. Unknown
-// sections and keys are rejected so configuration-authored commands can never
-// be propagated into a generated wireproxy file.
+// sections and keys are rejected.
 func Parse(data []byte) (*Config, error) {
 	if len(data) == 0 {
 		return nil, errors.New("wireguard config is empty")
@@ -159,7 +159,32 @@ func Parse(data []byte) (*Config, error) {
 	if len(cfg.Peer.AllowedIPs) == 0 {
 		return nil, errors.New("wireguard peer allowed IPs are missing")
 	}
-	return &cfg, nil
+	routes := make(map[string]bool)
+	for _, p := range cfg.Peer.AllowedIPs {
+		routes[p.Masked().String()] = true
+	}
+	if cfg.HasIPv4() && !(routes["0.0.0.0/0"] || routes["0.0.0.0/1"] && routes["128.0.0.0/1"]) ||
+		cfg.HasIPv6() && !(routes["::/0"] || routes["::/1"] && routes["8000::/1"]) {
+		return nil, ErrSplitTunnel
+	}
+	if cfg.Peer.PersistentKeepalive == 0 || cfg.Peer.PersistentKeepalive > 25 {
+		cfg.Peer.PersistentKeepalive = 25
+		cfg.Peer.HasKeepalive = true
+	}
+	if len(cfg.Interface.DNS) == 0 {
+		dns := "1.1.1.1"
+		if !cfg.HasIPv4() {
+			dns = "2606:4700:4700::1111"
+		}
+		cfg.Interface.DNS = []netip.Addr{netip.MustParseAddr(dns)}
+	}
+	ipv4, ipv6 := cfg.HasIPv4(), cfg.HasIPv6()
+	for _, dns := range cfg.Interface.DNS {
+		if dns.Is4() && ipv4 || dns.Is6() && ipv6 {
+			return &cfg, nil
+		}
+	}
+	return nil, errors.New("wireguard DNS requires a server in an enabled interface address family")
 }
 
 func stripInlineComment(value string) string {
@@ -243,10 +268,10 @@ func parseAddrList(s string) ([]netip.Addr, error) {
 	for _, part := range parts {
 		part = strings.TrimSpace(part)
 		addr, err := netip.ParseAddr(part)
-		if err != nil || !addr.IsValid() || addr.Zone() != "" {
+		if err != nil || !addr.IsValid() || addr.Zone() != "" || !addr.Unmap().IsGlobalUnicast() || netip.MustParsePrefix("0.0.0.0/8").Contains(addr.Unmap()) {
 			return nil, errors.New("invalid DNS server IP address")
 		}
-		out = append(out, addr)
+		out = append(out, addr.Unmap())
 	}
 	if len(out) == 0 {
 		return nil, errors.New("empty DNS server list")
@@ -284,4 +309,42 @@ func validateEndpoint(endpoint string) error {
 		}
 	}
 	return nil
+}
+
+var ErrSplitTunnel = errors.New("split tunneling is unsupported: AllowedIPs must cover each interface address family")
+
+func (c *Config) HasIPv4() bool {
+	for _, p := range c.Interface.Addresses {
+		if p.Addr().Is4() {
+			return true
+		}
+	}
+	return false
+}
+
+func (c *Config) HasIPv6() bool {
+	for _, p := range c.Interface.Addresses {
+		if p.Addr().Is6() {
+			return true
+		}
+	}
+	return false
+}
+
+// FormatUAPI formats a validated single-peer profile for an in-memory IpcSet.
+func (c *Config) FormatUAPI() string {
+	key := func(base64Key string) string {
+		raw, _ := base64.StdEncoding.DecodeString(base64Key)
+		return hex.EncodeToString(raw)
+	}
+	var out strings.Builder
+	fmt.Fprintf(&out, "private_key=%s\nreplace_peers=true\npublic_key=%s\n", key(c.Interface.PrivateKey), key(c.Peer.PublicKey))
+	if c.Peer.HasPresharedKey {
+		fmt.Fprintf(&out, "preshared_key=%s\n", key(c.Peer.PresharedKey))
+	}
+	fmt.Fprintf(&out, "endpoint=%s\npersistent_keepalive_interval=%d\n", c.Peer.Endpoint, c.Peer.PersistentKeepalive)
+	for _, p := range c.Peer.AllowedIPs {
+		fmt.Fprintf(&out, "allowed_ip=%s\n", p.Masked())
+	}
+	return out.String()
 }

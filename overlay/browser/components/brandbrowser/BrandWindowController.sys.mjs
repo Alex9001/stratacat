@@ -81,6 +81,8 @@ const BADGES = {
   connected: ["✓", "vpn-connected"],
   blocked: ["!", "vpn-blocked"],
   fallback: ["↪", "rail-route-fallback"],
+  direct_kept_data: ["⚠", "rail-route-unprotected-direct"],
+  kill_switch_disabled: ["⚠", "rail-route-killswitch-off"],
   disconnected: ["–", "vpn-disconnected"],
   pending: ["…", "vpn-pending"],
   agentActive: ["✦", "badge-agent-active"],
@@ -1130,11 +1132,21 @@ export class BrandWindowController {
     const icons = this.document.getElementById("userContext-icons");
     const label = this.document.getElementById("userContext-label");
     const indicator = this.document.getElementById("userContext-indicator");
+    this.vpnTooltip = null;
+    if (icons?.hasAttribute("data-vpn-unprotected")) {
+      icons.removeAttribute("data-vpn-unprotected");
+      icons.removeAttribute("tooltiptext");
+    }
     if (icons?.hasAttribute("data-stratacat-profile")) {
       icons.removeAttribute("data-stratacat-profile");
     }
     this.setUserContextClass(label, "stratacat-profile-monogram", false);
     this.clearUserContextLogo(indicator);
+  }
+
+  unprotectedMode(brand) {
+    const mode = brand.vpnProvenance?.unprotectedMode;
+    return mode === "direct_kept_data" || mode === "kill_switch_disabled" ? mode : null;
   }
 
   profileBadgeText(brand, fallback = this.monogram(brand?.name) || "?") {
@@ -1162,8 +1174,30 @@ export class BrandWindowController {
         return;
       }
       const fullName = String(brand.name ?? "").replace(/[\t\n\f\r ]+/g, " ").trim();
-      if (icons.getAttribute("tooltiptext") !== fullName) {
-        icons.setAttribute("tooltiptext", fullName);
+      const mode = this.unprotectedMode(brand);
+      if (mode) {
+        if (!icons.hasAttribute("data-vpn-unprotected")) {
+          icons.setAttribute("data-vpn-unprotected", "true");
+        }
+        if (this.vpnTooltip?.name !== fullName || this.vpnTooltip.mode !== mode) {
+          const entry = this.vpnTooltip = { name: fullName, mode };
+          this.document.l10n.formatValue("brandbrowser-urlbar-unprotected", { brand: fullName, mode })
+            .then(value => {
+              if (this.vpnTooltip === entry) {
+                entry.value = value;
+                this.syncUserContextIndicator();
+              }
+            }).catch(() => {});
+        }
+      } else {
+        this.vpnTooltip = null;
+        if (icons.hasAttribute("data-vpn-unprotected")) {
+          icons.removeAttribute("data-vpn-unprotected");
+        }
+      }
+      const tooltip = this.vpnTooltip?.value ?? fullName;
+      if (icons.getAttribute("tooltiptext") !== tooltip) {
+        icons.setAttribute("tooltiptext", tooltip);
       }
       this.setUserContextHidden(icons, false);
       const avatarSrc = this.avatarURL(brand.avatar);
@@ -1327,6 +1361,10 @@ export class BrandWindowController {
       const reported = status.vpn;
       types.push(["connected", "blocked", "fallback", "disconnected"].includes(reported) ?
         reported : "pending");
+    }
+    const warning = this.unprotectedMode(brand);
+    if (warning) {
+      types.push(warning);
     }
     return types;
   }

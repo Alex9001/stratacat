@@ -3,13 +3,9 @@ package main
 import (
 	"bytes"
 	"encoding/base64"
-	"encoding/json"
-	"errors"
-	"net"
 	"os"
 	"path/filepath"
 	"strings"
-	"syscall"
 	"testing"
 )
 
@@ -90,51 +86,6 @@ func TestCLIValidateWireGuardAndOpenVPN(t *testing.T) {
 	}
 	if strings.Contains(stderr.String(), cliTestKey(1)) {
 		t.Fatal("stderr leaked private key")
-	}
-}
-
-func TestCLIGenerateWireproxy(t *testing.T) {
-	listener, err := net.Listen("tcp4", "127.0.0.1:0")
-	if err != nil {
-		if errors.Is(err, syscall.EPERM) || errors.Is(err, syscall.EACCES) {
-			t.Skipf("TCP loopback unavailable: %v", err)
-		}
-		t.Fatal(err)
-	}
-	listener.Close()
-	inputPath := writeTempConfig(t, cliWireGuardConfig())
-	outputPath := filepath.Join(t.TempDir(), "wireproxy.conf")
-	var stdout, stderr bytes.Buffer
-	code := run([]string{"generate-wireproxy", "-config", inputPath, "-output", outputPath}, &stdout, &stderr)
-	if code != 0 {
-		t.Fatalf("generate exit = %d stderr %s", code, stderr.String())
-	}
-	st, err := os.Stat(outputPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if st.Mode().Perm() != 0o600 {
-		t.Fatalf("output mode = %o, want 600", st.Mode().Perm())
-	}
-	var metadata map[string]any
-	if err := json.Unmarshal(stdout.Bytes(), &metadata); err != nil {
-		t.Fatalf("output is not JSON: %v", err)
-	}
-	if metadata["bind_address"] == "" || metadata["output"] != outputPath {
-		t.Fatalf("unexpected metadata %+v", metadata)
-	}
-	if _, ok := metadata["password"]; ok {
-		t.Fatal("credentials printed without explicit opt-in")
-	}
-
-	stdout.Reset()
-	outputPath2 := filepath.Join(t.TempDir(), "wireproxy-auth.conf")
-	code = run([]string{"generate-wireproxy", "-config", inputPath, "-output", outputPath2, "-print-credentials"}, &stdout, &stderr)
-	if code != 0 {
-		t.Fatalf("generate with credentials exit = %d stderr %s", code, stderr.String())
-	}
-	if !strings.Contains(stdout.String(), "username") || !strings.Contains(stdout.String(), "password") {
-		t.Fatalf("explicit credential output missing credentials: %q", stdout.String())
 	}
 }
 

@@ -14,3 +14,4 @@ support-files = [
 ["browser_brand_agent_background.js"]
 ["browser_brand_bookmarks.js"]
 ["browser_brand_power_user_privacy_and_settings.js"]
+["browser_vpn_killswitch_and_leaks.js"]

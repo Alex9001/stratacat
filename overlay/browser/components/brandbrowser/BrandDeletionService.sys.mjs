@@ -48,11 +48,14 @@ function clearDataFromOriginAttributesPattern(pattern) {
   });
 }
 
-function sessionStateUserContextId(state) {
+function sessionStateUserContextId(tab) {
+  const state = tab?.state ?? tab;
   return Number(
     state?.userContextId ??
       state?.state?.userContextId ??
       state?.attributes?.userContextId ??
+      tab?.userContextId ??
+      tab?.attributes?.userContextId ??
       0,
   );
 }
@@ -60,12 +63,12 @@ function sessionStateUserContextId(state) {
 function closedWindowContainsContext(windowState, userContextId) {
   return [
     windowState.tabs,
-    windowState._closedTabs?.map(tab => tab.state ?? tab),
-    windowState.closedTabs?.map(tab => tab.state ?? tab),
-    ...(windowState.closedGroups ?? []).map(group => group.tabs),
+    windowState._closedTabs,
+    windowState.closedTabs,
+    ...(windowState.closedGroups ?? []).map(group => group?.tabs),
   ].some(tabs => tabs?.some(tab => sessionStateUserContextId(tab) === userContextId)) ||
     windowState.cookies?.some(
-      cookie => Number(cookie.originAttributes?.userContextId) === userContextId,
+      cookie => Number(cookie?.originAttributes?.userContextId) === userContextId,
     );
 }
 
@@ -158,38 +161,7 @@ export const BrandDeletionService = {
       }
 
       await BrandTunnelManager.stopTunnel(uuid, { reason: "brand-deletion" });
-      await this.closeBrandTabsAndPopups(userContextId, uuid);
-
-      const downloads = await Downloads.getList(Downloads.ALL);
-      for (const download of await downloads.getAll()) {
-        if (resolveDownloadUserContextId(download) === userContextId) {
-          if (!download.stopped) {
-            await download.cancel();
-          }
-          if (download.canceled) {
-            await download.finalize(true);
-          }
-          await downloads.remove(download);
-        }
-      }
-
-      let failedFlags = 0;
-      if (userContextId) {
-        failedFlags = await this._clearData({ userContextId });
-      }
-      if (failedFlags) {
-        let names =
-          describeClearDataFlags(failedFlags).join(", ") ||
-          `0x${failedFlags.toString(16)}`;
-        let clearError = new Error(`ClearDataService failed for ${names}`);
-        clearError.failedFlags = failedFlags;
-        throw clearError;
-      }
-
-      await this._clearMediaKeysAndZoom(brand);
-      await this._scrubSessionStoreClosedTabs(userContextId);
-      BrandRouter.clearClosedTabs(uuid);
-      await BrandActivityStore.deleteBrandActivity(uuid);
+      await this.wipeContainerData(brand);
 
       if (userContextId) {
         await this._retireContextualIdentity(userContextId);
@@ -198,7 +170,6 @@ export const BrandDeletionService = {
       await BrandBookmarks.deleteBrandFolder(uuid);
       // The catalog transaction cascades to brand_privacy.
       await BrandCatalog.finalizeBrandRemoval(uuid);
-      BrandCatalog.syncPrivacyOverrides();
       return { uuid, userContextId, failedFlags: 0, deleted: true };
     } catch (ex) {
       let failedFlags = ex?.failedFlags ?? 0;
@@ -221,6 +192,44 @@ export const BrandDeletionService = {
     }
   },
 
+  async wipeContainerData(brand) {
+    const { uuid, userContextId } = brand;
+    if (!uuid || !Number.isInteger(userContextId) || userContextId < 6) {
+      throw new Error("Cannot wipe an invalid Brand container");
+    }
+    await this.closeBrandTabsAndPopups(userContextId, uuid);
+
+    const downloads = await Downloads.getList(Downloads.ALL);
+    for (const download of await downloads.getAll()) {
+      if (resolveDownloadUserContextId(download) === userContextId) {
+        if (!download.stopped) {
+          await download.cancel();
+        }
+        if (download.canceled) {
+          await download.finalize(true);
+        }
+        await downloads.remove(download);
+      }
+    }
+
+    const failedFlags = await this._clearData({ userContextId });
+    if (failedFlags !== 0) {
+      let names =
+        describeClearDataFlags(failedFlags).join(", ") ||
+        `0x${failedFlags.toString(16)}`;
+      let clearError = new Error(`ClearDataService failed for ${names}`);
+      clearError.failedFlags = failedFlags;
+      throw clearError;
+    }
+
+    await this._clearMediaKeysAndZoom(brand);
+    await this._scrubSessionStoreClosedTabs(userContextId);
+    BrandRouter.clearClosedTabs(uuid);
+    await BrandActivityStore.deleteBrandActivity(uuid);
+    Services.obs.notifyObservers(null, "net:cancel-all-connections");
+    Services.obs.notifyObservers(null, "net:prune-all-connections");
+  },
+
   async closeBrandTabsAndPopups(userContextId, uuid) {
     if (!userContextId) {
       return 0;
@@ -239,6 +248,7 @@ export const BrandDeletionService = {
     let normalWindowCount = browserWindows.filter(
       (window) => !popupLikeWindow(window),
     ).length;
+    let remainingWindows = browserWindows.length;
     let closed = 0;
     for (let window of browserWindows) {
       let gBrowser = window.gBrowser;
@@ -250,7 +260,7 @@ export const BrandDeletionService = {
         continue;
       }
       let popupLike = popupLikeWindow(window);
-      let closeWindowWithLastTab = popupLike || normalWindowCount > 1;
+      let closeWindowWithLastTab = remainingWindows > 1 && (popupLike || normalWindowCount > 1);
       if (!closeWindowWithLastTab && brandTabs.length === tabs.length) {
         const survivor = BrandCatalog.getCachedBrands().find(
           (brand) =>
@@ -265,9 +275,12 @@ export const BrandDeletionService = {
           triggeringPrincipal: Services.scriptSecurityManager.getSystemPrincipal(),
         });
       }
-      if (!popupLike && closeWindowWithLastTab && brandTabs.length === tabs.length) {
+      if (closeWindowWithLastTab && brandTabs.length === tabs.length) {
         // Window teardown can finish after we move on to the next window.
-        normalWindowCount--;
+        remainingWindows--;
+        if (!popupLike) {
+          normalWindowCount--;
+        }
       }
       for (let tab of brandTabs.reverse()) {
         gBrowser.removeTab(tab, {
@@ -303,40 +316,26 @@ export const BrandDeletionService = {
       for (const node of await IOUtils.getChildren(ids, {
         ignoreAbsent: true,
       })) {
-        try {
-          for (const field of ["origin", "topLevelOrigin"]) {
-            const path = PathUtils.join(node, field);
-            if (!(await IOUtils.exists(path))) {
-              continue;
-            }
-            const origin = await IOUtils.readUTF8(path);
-            const principal =
-              Services.scriptSecurityManager.createContentPrincipalFromOrigin(
-                origin,
-              );
-            if (principal.originAttributes.userContextId === userContextId) {
-              hosts.add(principal.URI.host);
-              nodes.push(node);
-              break;
-            }
+        for (const field of ["origin", "topLevelOrigin"]) {
+          const path = PathUtils.join(node, field);
+          if (!(await IOUtils.exists(path))) {
+            continue;
           }
-        } catch (ex) {
-          console.error(
-            "BrandDeletionService: unable to inspect media-key origin node",
-            ex,
-          );
+          const origin = await IOUtils.readUTF8(path);
+          const principal =
+            Services.scriptSecurityManager.createContentPrincipalFromOrigin(
+              origin,
+            );
+          if (principal.originAttributes.userContextId === userContextId) {
+            hosts.add(principal.URI.host);
+            nodes.push(node);
+            break;
+          }
         }
       }
     }
     for (const host of hosts) {
-      try {
-        service.forgetThisSite(host, JSON.stringify({ userContextId }));
-      } catch (ex) {
-        console.error(
-          "BrandDeletionService: unable to retire media keys for host",
-          ex,
-        );
-      }
+      service.forgetThisSite(host, JSON.stringify({ userContextId }));
     }
     // forgetThisSite dispatches to the GMP thread. Keep the tombstone pending
     // if that thread fails to remove the matching origin records.
@@ -369,7 +368,7 @@ export const BrandDeletionService = {
       }
       hasSession = true;
       for (const closed of [...SessionStore.getClosedTabDataForWindow(win)]) {
-        if (sessionStateUserContextId(closed.state ?? closed) === userContextId) {
+        if (sessionStateUserContextId(closed) === userContextId) {
           SessionStore.forgetClosedTabById(closed.closedId, win);
         }
       }
@@ -381,11 +380,31 @@ export const BrandDeletionService = {
       // getCurrentState returns a shallow copy of the closed-window array.
       // The window records are live, unlike the clones in getClosedWindowData.
       for (const win of SessionStore.getCurrentState()._closedWindows) {
-        if (!needsScrub(win)) {
+        if (!win || !needsScrub(win)) {
           continue;
         }
         const selected = win?.tabs?.[win.selected - 1];
-        BrandRouter.validateSessionState({ _closedWindows: [win] });
+        // A wiped Brand still owns its identity. Remove this context explicitly
+        // from the live record, including cookies and tabs inside closed groups.
+        const keepTab = tab => sessionStateUserContextId(tab) !== userContextId;
+        for (const key of ["tabs", "_closedTabs", "closedTabs"]) {
+          if (win[key]) {
+            win[key] = win[key].filter(keepTab);
+          }
+        }
+        if (win.cookies) {
+          win.cookies = win.cookies.filter(cookie =>
+            Number(cookie?.originAttributes?.userContextId) !== userContextId);
+        }
+        if (win.closedGroups) {
+          for (const group of win.closedGroups) {
+            if (group?.tabs) {
+              group.tabs = group.tabs.filter(keepTab);
+            }
+          }
+          win.closedGroups = win.closedGroups.filter(group => group?.tabs?.length);
+        }
+        win.selected = Math.max(1, (win.tabs?.indexOf(selected) ?? -1) + 1);
         if (win?.tabs?.length && selected !== win.tabs[win.selected - 1]) {
           const tab = win.tabs[win.selected - 1];
           const entries = tab.entries ?? [];

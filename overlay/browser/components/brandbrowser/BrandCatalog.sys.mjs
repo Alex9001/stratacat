@@ -6,6 +6,8 @@ ChromeUtils.defineESModuleGetters(lazy, {
   BrandActivityStore:
     "resource:///modules/brandbrowser/BrandActivityStore.sys.mjs",
   BrandBookmarks: "resource:///modules/brandbrowser/BrandBookmarks.sys.mjs",
+  BrandRouter: "resource:///modules/brandbrowser/BrandRouter.sys.mjs",
+  BrandTunnelManager: "resource:///modules/brandbrowser/BrandTunnelManager.sys.mjs",
   BrandDeletionService:
     "resource:///modules/brandbrowser/BrandDeletionService.sys.mjs",
   BrandAgentManager:
@@ -14,11 +16,26 @@ ChromeUtils.defineESModuleGetters(lazy, {
 import {
   CATALOG_DDL,
   DEFAULT_BRAND_PRIVACY,
+  computeEffectiveBrandPrivacy,
   normalizeBrandPrivacy,
   serializeBrandPrivacyOverrides,
   allocateNextUserContextId,
 } from "resource:///modules/brandbrowser/core/BrandSchema.mjs";
 import { normalizeAllowedOrigins } from "resource:///modules/brandbrowser/core/BrandAgentProtocol.mjs";
+import { isRoutedBrand, ROUTE_TYPES } from "resource:///modules/brandbrowser/core/BrandRoutePolicy.mjs";
+
+const WIPED_CONTAINER = Symbol("wiped container");
+
+export class VpnProvenanceError extends Error {
+  constructor(brandUuid, policyRevision, action) {
+    super("Current VPN policy confirmation required for " + action);
+    this.name = "VpnProvenanceError";
+    this.code = "VPN_PROVENANCE_REQUIRED";
+    this.brandUuid = brandUuid;
+    this.policyRevision = policyRevision;
+    this.action = action;
+  }
+}
 
 const PRIVACY_PREF = "stratacat.privacy.overrides";
 const PRIVACY_PARTS = "stratacat.privacy.overrideParts";
@@ -39,7 +56,7 @@ function privacyOverridePartCount(json) {
 function syncExposurePref(pref, setting, needed) {
   const prefs = Services.prefs;
   if (prefs.prefIsLocked(pref)) {
-    return;
+    return false;
   }
   const saved = `stratacat.privacy.disabledGate.${setting}`;
   const previous = prefs.getIntPref(saved, 0);
@@ -48,6 +65,7 @@ function syncExposurePref(pref, setting, needed) {
       prefs.setIntPref(saved, prefs.prefHasUserValue(pref) ? 2 : 1);
     }
     prefs.setBoolPref(pref, true);
+    return true;
   } else if (!needed && previous) {
     if (previous === 2) {
       prefs.setBoolPref(pref, false);
@@ -55,7 +73,9 @@ function syncExposurePref(pref, setting, needed) {
       prefs.clearUserPref(pref);
     }
     prefs.clearUserPref(saved);
+    return true;
   }
+  return false;
 }
 
 const DATABASE_FILE = "brands.sqlite";
@@ -323,7 +343,15 @@ function rowBrand(row) {
     uploadDir: field("upload_root"),
     downloadDir: field("download_root"),
     uploadLastDir: field("last_dir"),
-    route: field("config_json") ? JSON.parse(field("config_json")) : null,
+    route: field("config_json") ? Object.freeze(JSON.parse(field("config_json"))) : null,
+    vpnProvenance: field("vpn_bound_since") == null ? null : Object.freeze({
+      vpnBoundSince: field("vpn_bound_since"),
+      firstRouteType: field("first_route_type"),
+      lastVpnRouteType: field("last_vpn_route_type"),
+      policyRevision: field("policy_revision"),
+      unprotectedMode: field("unprotected_mode"),
+      unprotectedAckAt: field("unprotected_ack_at"),
+    }),
     agentAllowed: !!Number(field("agent_allowed") ?? 0),
     allowedOrigins: parseAgentAllowedOrigins(field("allowed_origins_json")),
   };
@@ -362,7 +390,20 @@ async function persistRoute(route) {
       )
     ).hash;
   }
-  return saved;
+  // Evaluate consent against exactly the representation that SQLite stores.
+  return JSON.parse(JSON.stringify(saved));
+}
+
+function canonicalRouteKey(route) {
+  const normalized = !route || route.type === "direct"
+    ? { type: "direct" }
+    : { ...route, failClosed: route.failClosed !== false };
+  return JSON.stringify(normalized, (_key, value) => {
+    if (value && typeof value === "object" && !Array.isArray(value)) {
+      return Object.fromEntries(Object.keys(value).sort().map(key => [key, value[key]]));
+    }
+    return value;
+  });
 }
 
 function routeBlobName(route) {
@@ -500,6 +541,16 @@ export const BrandCatalog = {
          SELECT id,:json,updated_at FROM brands`,
         { json: JSON.stringify(DEFAULT_BRAND_PRIVACY) },
       );
+      await this._db.execute(
+        `INSERT INTO brand_vpn_provenance
+          (brand_id,vpn_bound_since,first_route_type,last_vpn_route_type,unprotected_mode,updated_at)
+         SELECT b.id,:now,r.type,r.type,
+           CASE WHEN json_type(r.config_json,'$.failClosed')='false'
+             THEN 'kill_switch_disabled' ELSE 'none' END,:now
+         FROM brands b JOIN routes r ON r.id=b.route_id WHERE r.type!='direct'
+         ON CONFLICT(brand_id) DO NOTHING`,
+        { now: Date.now() },
+      );
       await this._db.execute(`CREATE TABLE IF NOT EXISTS brand_rail (
         brand_id TEXT PRIMARY KEY REFERENCES brands(id) ON DELETE CASCADE,
         position INTEGER NOT NULL, presentation TEXT NOT NULL)`);
@@ -532,7 +583,6 @@ export const BrandCatalog = {
       this._privacyByBrand.set(uuid, Object.freeze(settings));
     }
     await this._refresh();
-    this.syncPrivacyOverrides();
     // Rebuild only catalog-owned identities using their original numeric IDs.
     for (const brand of this._brandCache.values()) {
       if (!this.isContextIdRetiredCached(brand.userContextId)) {
@@ -643,17 +693,22 @@ export const BrandCatalog = {
   async _refresh() {
     const rows = await this._db
       .execute(`SELECT b.*, r.position, r.presentation, routes.config_json,
-        policy.agent_allowed, policy.allowed_origins_json
+        policy.agent_allowed, policy.allowed_origins_json, vpn.vpn_bound_since,
+        vpn.first_route_type, vpn.last_vpn_route_type, vpn.policy_revision,
+        vpn.unprotected_mode, vpn.unprotected_ack_at
       FROM brands b LEFT JOIN brand_rail r ON r.brand_id=b.id
       LEFT JOIN routes ON routes.id=b.route_id
+      LEFT JOIN brand_vpn_provenance vpn ON vpn.brand_id=b.id
       LEFT JOIN brand_agent_policy policy ON policy.brand_id=b.id
       ORDER BY r.position, b.created_at, b.id`);
     this._brandCache = new Map(
       rows.map((row) => {
         const brand = rowBrand(row);
-        return [brand.uuid, brand];
+        brand.privacy = this._privacyByBrand.get(brand.uuid) ?? DEFAULT_BRAND_PRIVACY;
+        return [brand.uuid, Object.freeze(brand)];
       }),
     );
+    this.syncPrivacyOverrides();
     this._publishRecovery(
       new Set(this._retiredContextIds),
       new Set(this.getCachedBrands()
@@ -701,6 +756,7 @@ export const BrandCatalog = {
         { uuid: brand.uuid, json: JSON.stringify(settings), time: Date.now() },
       );
       this._privacyByBrand.set(brand.uuid, settings);
+      this._brandCache.set(brand.uuid, Object.freeze({ ...brand, privacy: settings }));
       this.syncPrivacyOverrides(entries, json);
       Services.obs.notifyObservers(null, "brandbrowser-privacy-changed", brand.uuid);
       return settings;
@@ -708,38 +764,54 @@ export const BrandCatalog = {
   },
 
   _privacyOverrideEntries(updatedUuid, updatedSettings) {
-    return this.getCachedBrands().map(({ uuid, userContextId }) => ({
-      userContextId,
-      settings: uuid === updatedUuid ? updatedSettings : this.getCachedBrandPrivacy(uuid),
+    return this.getCachedBrands().map(brand => ({
+      userContextId: brand.userContextId,
+      settings: computeEffectiveBrandPrivacy(
+        brand.uuid === updatedUuid ? updatedSettings : brand.privacy, brand.route, brand.vpnProvenance,
+      ),
     }));
   },
 
   syncPrivacyOverrides(entries = this._privacyOverrideEntries(), json = serializeBrandPrivacyOverrides(entries)) {
     const parts = privacyOverridePartCount(json);
-    const defaults = Services.prefs.getDefaultBranch("");
+    const prefs = Services.prefs;
+    const defaults = prefs.getDefaultBranch("");
     defaults.setStringPref(PRIVACY_PREF, "{}");
-    const previous = Services.prefs.getIntPref(PRIVACY_PARTS, 0);
+    const previous = prefs.getIntPref(PRIVACY_PARTS, 0);
+    const jsonChanged = prefs.getStringPref(PRIVACY_PREF) !== json;
+    let changed = jsonChanged;
     // libpref skips strings larger than 4 KiB when sending preferences to
     // children. Publish complete chunks before changing the signed count.
     for (let i = 0; i < parts; i++) {
       const key = `${PRIVACY_PARTS}.${i}`;
       defaults.setStringPref(key, "");
-      Services.prefs.setStringPref(key, json.slice(i * PREF_IPC_LIMIT, (i + 1) * PREF_IPC_LIMIT));
+      const chunk = json.slice(i * PREF_IPC_LIMIT, (i + 1) * PREF_IPC_LIMIT);
+      if (prefs.getStringPref(key) !== chunk) {
+        prefs.setStringPref(key, chunk);
+        changed = true;
+      }
     }
-    if (parts) {
-      Services.prefs.setIntPref(PRIVACY_PARTS, previous > 0 ? -parts : parts);
+    if (parts && (changed || parts !== Math.abs(previous))) {
+      prefs.setIntPref(PRIVACY_PARTS, previous > 0 ? -parts : parts);
+      changed = true;
     }
-    Services.prefs.setStringPref(PRIVACY_PREF, json);
+    if (jsonChanged) {
+      prefs.setStringPref(PRIVACY_PREF, json);
+    }
     if (!parts && previous) {
-      Services.prefs.clearUserPref(PRIVACY_PARTS);
+      prefs.clearUserPref(PRIVACY_PARTS);
+      changed = true;
     }
     for (let i = parts; i < Math.min(Math.abs(previous), MAX_PRIVACY_OVERRIDE_PARTS); i++) {
-      Services.prefs.clearUserPref(`${PRIVACY_PARTS}.${i}`);
+      prefs.clearUserPref(`${PRIVACY_PARTS}.${i}`);
     }
-    syncExposurePref("geo.enabled", "geoEnabled",
+    const geoChanged = syncExposurePref("geo.enabled", "geoEnabled",
       entries.some(({ settings }) => settings.geoEnabled));
-    syncExposurePref("dom.screenwakelock.enabled", "screenWakeLock",
+    const wakeLockChanged = syncExposurePref("dom.screenwakelock.enabled", "screenWakeLock",
       entries.some(({ settings }) => settings.screenWakeLock));
+    if (changed || geoChanged || wakeLockChanged) {
+      prefs.savePrefFile(null);
+    }
   },
 
   getCachedBrands() {
@@ -790,11 +862,11 @@ export const BrandCatalog = {
   createBrand(draft) {
     return this.saveBrand(draft);
   },
-  updateBrand(uuid, draft) {
-    return this.saveBrand(draft, uuid);
+  updateBrand(uuid, draft, options = {}) {
+    return this.saveBrand(draft, uuid, options);
   },
-  async saveBrand(draft, uuid = null) {
-    const brand = await this._run(() => this._save(draft, uuid));
+  async saveBrand(draft, uuid = null, options = {}) {
+    const brand = await this._run(() => this._save(draft, uuid, options));
     if (!uuid) {
       // The Brand transaction has committed. A Places failure is recoverable
       // on first use and must not prompt a retry that creates a second Brand.
@@ -804,7 +876,33 @@ export const BrandCatalog = {
     return brand;
   },
 
-  async _save(draft, uuid = null) {
+  wipeBrandDataAndChangeRoute(uuid, nextRoute, { expectedRevision } = {}) {
+    return this._run(async () => {
+      const brand = this.getCachedBrand(uuid);
+      const revision = brand?.vpnProvenance?.policyRevision;
+      if (revision == null || revision !== expectedRevision) {
+        throw new VpnProvenanceError(uuid, revision ?? null, "wipe_and_switch");
+      }
+      await this.assertBrandWritable(uuid);
+      if (!ROUTE_TYPES.includes(nextRoute?.type)) {
+        throw new Error("Invalid replacement route");
+      }
+      const route = await persistRoute(nextRoute);
+      const { userContextId } = brand;
+      lazy.BrandRouter.blockContext(userContextId, "vpn-wipe");
+      try {
+        await lazy.BrandTunnelManager.stopTunnel(uuid);
+        await lazy.BrandDeletionService.wipeContainerData(brand);
+        return await this._save({ route }, uuid, WIPED_CONTAINER);
+      } finally {
+        lazy.BrandRouter.unblockContext(userContextId, "vpn-wipe");
+        // Resume the previously committed route if stopping or scrubbing failed.
+        this.notifyListeners("brands");
+      }
+    });
+  },
+
+  async _save(draft, uuid = null, options = {}) {
     const old = uuid ? await this.assertBrandWritable(uuid) : null;
     const brand = { ...old, ...draft };
     for (const key of ["accent", "agentAllowed", "allowedOrigins"]) {
@@ -826,12 +924,20 @@ export const BrandCatalog = {
     brand.userContextId =
       old?.userContextId ??
       allocateNextUserContextId(identities, this._retiredContextIds);
-    if (!old) {
-      const entries = this._privacyOverrideEntries();
-      entries.push({ userContextId: brand.userContextId, settings: DEFAULT_BRAND_PRIVACY });
-      privacyOverridePartCount(serializeBrandPrivacyOverrides(entries));
-    }
     brand.route = await persistRoute(brand.route);
+    const routed = isRoutedBrand(brand.route);
+    const mandatory = routed && brand.route.failClosed !== false;
+    const provenance = old?.vpnProvenance;
+    const routeChanged = canonicalRouteKey(old?.route) !== canonicalRouteKey(brand.route);
+    const wiped = options === WIPED_CONTAINER;
+    const consent = options?.vpnDowngradeConsent;
+    if (provenance && !mandatory && !wiped && (routeChanged || consent)) {
+      const action = routed ? "disable_kill_switch" : "keep_data_expose_ip";
+      if (consent?.expectedRevision !== provenance.policyRevision ||
+          consent.confirmedBrandName !== old.name || consent.action !== action) {
+        throw new VpnProvenanceError(old.uuid, provenance.policyRevision, action);
+      }
+    }
     brand.agentAllowed = brand.agentAllowed === true;
     brand.allowedOrigins = normalizeAllowedOrigins(
       Array.isArray(brand.allowedOrigins) ? brand.allowedOrigins : [],
@@ -860,10 +966,35 @@ export const BrandCatalog = {
     const id = brand.uuid;
     const time = Date.now();
     let identityChanged = false;
-    if (brand.route && brand.route.type !== "direct") {
+    const previousPrivacy = old?.privacy ?? DEFAULT_BRAND_PRIVACY;
+    const hasPrivacyDraft = !wiped && draft.privacy != null &&
+      typeof draft.privacy === "object" && !Array.isArray(draft.privacy);
+    let savedPrivacy = previousPrivacy;
+    if (hasPrivacyDraft) {
+      const mergedPrivacy = { ...previousPrivacy };
+      for (const [key, value] of Object.entries(draft.privacy)) {
+        if (value !== undefined) {
+          mergedPrivacy[key] = value;
+        }
+      }
+      savedPrivacy = Object.freeze(normalizeBrandPrivacy(mergedPrivacy));
+    }
+    const privacyChanged = Object.keys(savedPrivacy).some(key => savedPrivacy[key] !== previousPrivacy[key]);
+    const entries = this._privacyOverrideEntries().filter(entry => entry.userContextId !== brand.userContextId);
+    entries.push({
+      userContextId: brand.userContextId,
+      settings: computeEffectiveBrandPrivacy(savedPrivacy, brand.route, provenance),
+    });
+    const overrides = serializeBrandPrivacyOverrides(entries);
+    privacyOverridePartCount(overrides);
+    if (routed) {
       this._protectForRecovery("routed", brand.userContextId);
     }
     try {
+      // Persist tighter engine gates before SQLite can commit an upgrade.
+      if (mandatory && (!isRoutedBrand(old?.route) || old.route.failClosed === false)) {
+        this.syncPrivacyOverrides(entries, overrides);
+      }
       await db.executeTransaction(async () => {
         if (brand.group) {
           await db.execute(
@@ -905,10 +1036,34 @@ export const BrandCatalog = {
             time,
           },
         );
-        if (!old) {
+        if (wiped && !routed) {
+          // Never reuse a confirmation revision if this same identity is later
+          // bound again. Keep only the counter when discarding route history.
           await db.execute(
-            "INSERT INTO brand_privacy(brand_uuid,settings_json,updated_at) VALUES(:id,:json,:time)",
-            { id, json: JSON.stringify(DEFAULT_BRAND_PRIVACY), time },
+            "INSERT OR REPLACE INTO meta(key,value) VALUES('policyRevision:' || :id,:revision)",
+            { id, revision: provenance.policyRevision },
+          );
+          await db.execute("DELETE FROM brand_vpn_provenance WHERE brand_id=:id", { id });
+        } else if ((routed || provenance) && (routeChanged || wiped || (!mandatory && consent))) {
+          const mode = mandatory ? "none" : routed ? "kill_switch_disabled" : "direct_kept_data";
+          const type = routed ? brand.route.type : provenance.lastVpnRouteType;
+          await db.execute(
+            `INSERT INTO brand_vpn_provenance
+              (brand_id,vpn_bound_since,first_route_type,last_vpn_route_type,
+               unprotected_mode,unprotected_ack_at,updated_at,policy_revision)
+             VALUES(:id,:time,:type,:type,:mode,:ack,:time,
+               1+COALESCE((SELECT value FROM meta WHERE key='policyRevision:' || :id),0))
+             ON CONFLICT(brand_id) DO UPDATE SET last_vpn_route_type=excluded.last_vpn_route_type,
+               policy_revision=policy_revision+1, unprotected_mode=excluded.unprotected_mode,
+               unprotected_ack_at=excluded.unprotected_ack_at, updated_at=excluded.updated_at`,
+            { id, time, type, mode, ack: mandatory ? null : time },
+          );
+        }
+        if (!old || hasPrivacyDraft) {
+          await db.execute(
+            `INSERT INTO brand_privacy(brand_uuid,settings_json,updated_at) VALUES(:id,:json,:time)
+             ON CONFLICT(brand_uuid) DO UPDATE SET settings_json=excluded.settings_json,updated_at=excluded.updated_at`,
+            { id, json: JSON.stringify(savedPrivacy), time },
           );
         }
         if (!brand.route) {
@@ -957,6 +1112,7 @@ export const BrandCatalog = {
         await this._flushIdentityService(service);
       });
     } catch (error) {
+      this.syncPrivacyOverrides();
       if (identityChanged) {
         if (old) {
           this._ensureIdentity(old);
@@ -967,10 +1123,10 @@ export const BrandCatalog = {
       }
       throw error;
     }
+    this._privacyByBrand.set(id, savedPrivacy);
     await this._refresh();
-    if (!old) {
-      this._privacyByBrand.set(id, DEFAULT_BRAND_PRIVACY);
-      this.syncPrivacyOverrides();
+    if (old && privacyChanged) {
+      Services.obs.notifyObservers(null, "brandbrowser-privacy-changed", id);
     }
     return this.getCachedBrand(id);
   },
@@ -1246,6 +1402,7 @@ export const BrandCatalog = {
       }
       await this._db.executeTransaction(async () => {
         await this._db.execute("DELETE FROM brands WHERE id=:uuid", { uuid });
+        await this._db.execute("DELETE FROM meta WHERE key='policyRevision:' || :uuid", { uuid });
         await this._db.execute(
           "DELETE FROM routes WHERE id=:uuid AND NOT EXISTS (SELECT 1 FROM brands WHERE route_id=:uuid)",
           { uuid },
@@ -1256,8 +1413,8 @@ export const BrandCatalog = {
           { uuid },
         );
       });
-      this._brandCache.delete(uuid);
       this._privacyByBrand.delete(uuid);
+      await this._refresh();
       this.notifyListeners("brands");
     });
   },
@@ -1430,8 +1587,20 @@ export const BrandBackendAdapter = {
     return BrandCatalog.listBrands().catch(() => []);
   },
 
-  saveBrand(draft, uuid) {
-    return BrandCatalog.saveBrand(draft, uuid);
+  saveBrand(draft, uuid, options) {
+    return BrandCatalog.saveBrand(draft, uuid, options);
+  },
+
+  wipeBrandDataAndChangeRoute(uuid, nextRoute, options) {
+    return BrandCatalog.wipeBrandDataAndChangeRoute(uuid, nextRoute, options);
+  },
+
+  getBlockDetails(userContextId) {
+    return lazy.BrandTunnelManager.getBlockDetails(userContextId);
+  },
+
+  reconnectTunnel(uuid) {
+    return lazy.BrandTunnelManager.reconnect(uuid);
   },
 
   moveBrand(uuid, options) {

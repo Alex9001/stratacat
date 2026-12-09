@@ -1,9 +1,12 @@
 package openvpn
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"fmt"
+	"net"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
@@ -243,7 +246,8 @@ type recordingRunner struct {
 	readyGate chan func()
 }
 
-func (r *recordingRunner) RunOpenVPN(ctx context.Context, c Command, ready func()) error {
+func (r *recordingRunner) RunOpenVPN(ctx context.Context, c Command, state func(bool), _ <-chan struct{}) error {
+	ready := func() { state(true) }
 	if r.readyGate != nil {
 		r.readyGate <- ready
 	} else {
@@ -300,7 +304,7 @@ func TestOpenVPNSupervisorRunsPlanAndStops(t *testing.T) {
 	runner.mu.Lock()
 	commands := append([]string(nil), runner.commands...)
 	runner.mu.Unlock()
-	if len(commands) < 2 || !strings.Contains(commands[0], "link set lo up") || !strings.Contains(commands[len(commands)-1], "--config /tmp/client.ovpn") {
+	if len(commands) < 2 || !strings.Contains(commands[0], "-P OUTPUT DROP") || !strings.Contains(strings.Join(commands, "\n"), "--config /tmp/client.ovpn") {
 		t.Fatalf("unexpected commands: %#v", commands)
 	}
 }
@@ -362,12 +366,12 @@ func TestOpenVPNSupervisorStopsProxyAndCleansUpAfterOpenVPNExits(t *testing.T) {
 	proxyStopped := make(chan struct{})
 	sup, err := NewSupervisor(plan, SupervisorOptions{
 		Runner: runner, SkipPreflight: true,
-		StartProxy: func(ctx context.Context) (func() error, error) {
-			return func() error {
+		StartProxy: func(ctx context.Context) (*ProxyProcess, error) {
+			return &ProxyProcess{Wait: func() error {
 				<-ctx.Done()
 				close(proxyStopped)
 				return nil
-			}, nil
+			}}, nil
 		},
 	})
 	if err != nil {
@@ -479,18 +483,121 @@ func TestStopReturnsAndRetriesFailedCleanup(t *testing.T) {
 	}
 }
 
-func TestReadinessLog(t *testing.T) {
-	calls := 0
-	log := readinessLog{ready: func() { calls++ }}
-	const marker = "Initialization Sequence Completed"
-	for _, part := range []string{"prefix " + marker + "\n", marker + strings.Repeat(" ", 600) + "suffix\n", "Initialization Sequence "} {
-		log.Write([]byte(part))
-		if calls != 0 {
-			t.Fatal("accepted incomplete or unrelated log line")
+func TestSplitTunnelAndPersistTun(t *testing.T) {
+	for _, line := range []string{"route-nopull", "redirect-private", "pull-filter ignore redirect-gateway", "pull-filter accept route", "pull-filter reject route-ipv6", "pull-filter ignore \"dhcp-option DNS\"", "pull-filter ignore redir"} {
+		if _, err := Parse([]byte(validOpenVPNConfig() + line + "\n")); !errors.Is(err, ErrSplitTunnel) {
+			t.Errorf("accepted %s: %v", line, err)
 		}
 	}
-	log.Write([]byte("Completed\r\n" + marker + "\n"))
-	if calls != 1 {
-		t.Fatalf("readiness notifications: %d", calls)
+	cfg, err := Parse([]byte(validOpenVPNConfig() + "keepalive 5 120\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := Sanitize(cfg)
+	if err != nil || strings.Contains(string(data), "persist-tun") || !strings.Contains(string(data), "persist-key") {
+		t.Fatal("sanitizer lost persistence policy", err)
+	}
+	plan, err := BuildNetnsPlan("/tmp/client.ovpn", NetnsOptions{HostInterface: "eth0", Profile: cfg, Device: "tun123", Remotes: []Remote{{Addr: netip.MustParseAddr("8.8.8.8"), Proto: "udp", Port: 1194}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd := strings.Join(plan.OpenVPN.Args, " ")
+	if !strings.Contains(cmd, "--management /tmp/client.mgmt unix --ping 5 --ping-restart 30") {
+		t.Fatal(cmd)
+	}
+	var commands []string
+	for _, c := range plan.Setup {
+		commands = append(commands, strings.Join(c.Args, " "))
+	}
+	setup := strings.Join(commands, "\n")
+	_, uplink := vethNames(plan.Namespace)
+	firstUp := strings.Index(setup, " up\n")
+	for _, table := range []string{"iptables", "ip6tables"} {
+		for _, chain := range []string{"OUTPUT", "INPUT", "FORWARD"} {
+			i := strings.Index(setup, table+" -P "+chain+" DROP")
+			if i < 0 || i >= firstUp {
+				t.Fatalf("missing %s %s before uplink", table, chain)
+			}
+		}
+	}
+	if !strings.Contains(setup, "-o "+uplink+" -d 8.8.8.8 -p udp --dport 1194 -j ACCEPT") || !strings.Contains(setup, "-o tun123 -j ACCEPT") {
+		t.Fatal(setup)
+	}
+}
+
+func TestManagementGateSequence(t *testing.T) {
+	management, client := net.Pipe()
+	states := make(chan bool, 8)
+	reconnect := make(chan struct{}, 1)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		handleManagement(context.Background(), client, func(up bool) { states <- up }, reconnect)
+	}()
+	defer management.Close()
+	management.SetDeadline(time.Now().Add(2 * time.Second))
+	reader := bufio.NewReader(management)
+	for _, want := range []string{"state on\n", "state\n"} {
+		if got, err := reader.ReadString('\n'); err != nil || got != want {
+			t.Fatal(got, err)
+		}
+	}
+	reconnect <- struct{}{}
+	if got, err := reader.ReadString('\n'); err != nil || got != "signal SIGUSR1\n" {
+		t.Fatal(got, err)
+	}
+	for _, state := range []string{"CONNECTED,SUCCESS", "RECONNECTING,", "WAIT,", "AUTH,", "RESOLVE,", "CONNECTED,SUCCESS", "EXITING,"} {
+		if _, err := fmt.Fprintf(management, ">STATE:100,%s,\n", state); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case got := <-states:
+			if got != (state == "CONNECTED,SUCCESS") {
+				t.Fatal(state)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("no transition")
+		}
+	}
+	management.Close()
+	<-done
+	if <-states {
+		t.Fatal("open on management EOF")
+	}
+}
+
+func TestWriteManagedStripsSupervisedOptions(t *testing.T) {
+	input := validOpenVPNConfig() + "ping 2\nping-restart 12\nping-exit 15\nkeepalive 4 16\nremote-random-hostname\n"
+	cfg, err := Parse([]byte(input))
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), "managed.ovpn")
+	if err := WriteManaged(path, cfg); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	expected, err := Parse([]byte(strings.Replace(validOpenVPNConfig(), "persist-tun\n", "", 1)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want, err := Sanitize(expected)
+	if err != nil || string(data) != string(want) {
+		t.Fatal("unexpected managed profile", err)
+	}
+}
+
+func TestPinRemotesRejectsZeroNetwork(t *testing.T) {
+	for _, host := range []string{"0.10.2.1", "::ffff:0.10.2.1"} {
+		cfg, err := Parse([]byte(strings.Replace(validOpenVPNConfig(), "vpn.example.com", host, 1)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := PinRemotes(context.Background(), cfg, NetnsOptions{HostInterface: "eth0"}); err == nil {
+			t.Errorf("pinned %s", host)
+		}
 	}
 }

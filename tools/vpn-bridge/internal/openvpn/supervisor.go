@@ -5,11 +5,13 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -38,7 +40,9 @@ type NetnsOptions struct {
 	OpenVPNBinary string
 	HostInterface string
 	// Device is the dedicated interface used by a managed SOCKS process.
-	Device string
+	Device  string
+	Remotes []Remote
+	Profile *Config
 	// UseProfileScriptSecurity preserves the validated profile's script level.
 	UseProfileScriptSecurity bool
 }
@@ -116,15 +120,53 @@ func BuildNetnsPlan(configPath string, opts NetnsOptions) (*LaunchPlan, error) {
 		plan.Cleanup = nil
 	}
 
+	// A newly created namespace starts with both veth ends down. Install
+	// both family policies before bringing either interface up.
+	pos := 0
+	nsVeth := ""
+	if opts.HostInterface != "" {
+		pos = 3
+		_, nsVeth = vethNames(namespace)
+	}
+	rules, err := firewallCommands(ipBinary, namespace, opts.Device, nsVeth, opts.Remotes)
+	if err != nil {
+		return nil, err
+	}
+	if plan.needsForwarding {
+		delete(plan.undo, len(plan.Setup)-1)
+		plan.undo[len(plan.Setup)+len(rules)-1] = plan.Cleanup[0]
+	} else {
+		plan.undo = make(map[int]Command)
+		for i, rule := range rules {
+			if rule.Args[4] == "-I" {
+				args := append([]string{}, rule.Args[:4]...)
+				args = append(args, "-D", rule.Args[5])
+				args = append(args, rule.Args[7:]...)
+				undo := Command{rule.Name, args}
+				plan.undo[i] = undo
+				plan.Cleanup = append(plan.Cleanup, undo)
+			}
+		}
+		slices.Reverse(plan.Cleanup)
+	}
+	plan.Setup = slices.Insert(plan.Setup, pos, rules...)
+
 	plan.OpenVPN = Command{
 		Name: ipBinary,
 		Args: []string{
 			"netns", "exec", namespace, openvpnBinary,
 			"--cd", filepath.Dir(configPath),
+			"--pull-filter", "ignore", "ping", "--pull-filter", "ignore", "keepalive",
 			"--config", configPath,
 			"--auth-nocache",
 		},
 	}
+	ping, restart := 10, 30
+	if opts.Profile != nil {
+		ping, restart = opts.Profile.pingIntervals()
+	}
+	plan.OpenVPN.Args = append(plan.OpenVPN.Args, "--management", strings.TrimSuffix(configPath, filepath.Ext(configPath))+".mgmt", "unix",
+		"--ping", strconv.Itoa(ping), "--ping-restart", strconv.Itoa(restart))
 	if !opts.UseProfileScriptSecurity {
 		// Level 1 permits OpenVPN's built-in networking commands.
 		plan.OpenVPN.Args = append(plan.OpenVPN.Args, "--script-security", "1")
@@ -163,7 +205,7 @@ func vethNames(namespace string) (string, string) {
 var ErrPrerequisite = errors.New("OpenVPN prerequisite unavailable")
 
 type CommandRunner interface {
-	RunOpenVPN(ctx context.Context, command Command, ready func()) error
+	RunOpenVPN(ctx context.Context, command Command, state func(bool), reconnect <-chan struct{}) error
 	Run(ctx context.Context, name string, args ...string) error
 }
 
@@ -174,62 +216,34 @@ func (systemRunner) Run(ctx context.Context, name string, args ...string) error 
 	return cmd.Run()
 }
 
-// Consume OpenVPN's initialization notification without retaining its logs.
-// Keep only a bounded prefix of each line, including on malformed output.
-type readinessLog struct {
-	line      []byte
-	truncated bool
-	ready     func()
-}
-
-func (l *readinessLog) Write(p []byte) (int, error) {
-	for _, c := range p {
-		if c == '\n' {
-			if !l.truncated && l.ready != nil && strings.TrimSpace(string(l.line)) == "Initialization Sequence Completed" {
-				l.ready()
-				l.ready = nil
-			}
-			l.line = l.line[:0]
-			l.truncated = false
-		} else if len(l.line) < 512 {
-			l.line = append(l.line, c)
-		} else {
-			l.truncated = true
-		}
-	}
-	return len(p), nil
-}
-
-func (systemRunner) RunOpenVPN(ctx context.Context, command Command, ready func()) error {
-	args := append(append([]string{}, command.Args...), "--verb", "3", "--suppress-timestamps")
-	cmd := childprocess.Command(ctx, command.Name, args...)
-	log := &readinessLog{ready: ready}
-	cmd.Stdout, cmd.Stderr = log, log
-	return cmd.Run()
-}
-
 type SupervisorOptions struct {
 	Runner        CommandRunner
 	SkipPreflight bool
-	StartProxy    func(context.Context) (func() error, error)
+	StartProxy    func(context.Context) (*ProxyProcess, error)
 }
 
 type Supervisor struct {
 	plan       *LaunchPlan
 	runner     CommandRunner
 	skipPre    bool
-	startProxy func(context.Context) (func() error, error)
+	startProxy func(context.Context) (*ProxyProcess, error)
 
 	// Serialize Start and Stop while allowing status reads during rollback.
-	operations sync.Mutex
-	mu         sync.Mutex
-	state      string
-	lastErr    string
-	started    time.Time
-	cancel     context.CancelFunc
-	done       chan struct{}
-	cleanup    []Command
-	cleanupErr error
+	operations  sync.Mutex
+	mu          sync.Mutex
+	state       string
+	lastErr     string
+	started     time.Time
+	cancel      context.CancelFunc
+	done        chan struct{}
+	cleanup     []Command
+	cleanupErr  error
+	reason      string
+	control     io.WriteCloser
+	reconnect   chan struct{}
+	verify      chan struct{}
+	verifyTimer *time.Timer
+	sawDown     bool
 }
 
 func NewSupervisor(plan *LaunchPlan, opts SupervisorOptions) (*Supervisor, error) {
@@ -255,10 +269,12 @@ func (s *Supervisor) Start(ctx context.Context) error {
 	if !s.skipPre {
 		if err := s.Preflight(); err != nil {
 			s.setFailed(err.Error())
-			return fmt.Errorf("%w: %w", ErrPrerequisite, err)
+			s.reason = "ovpn_privilege_missing"
+			return err
 		}
 	}
 	s.state = "starting"
+	s.reason = "handshaking"
 	for i, command := range s.plan.Setup {
 		if err := s.runner.Run(ctx, command.Name, command.Args...); err != nil {
 			s.cleanupErr = s.rollbackLocked()
@@ -271,10 +287,10 @@ func (s *Supervisor) Start(ctx context.Context) error {
 	}
 
 	runCtx, cancel := context.WithCancel(context.Background())
-	var waitProxy func() error
+	var proxy *ProxyProcess
 	if s.startProxy != nil {
 		var err error
-		waitProxy, err = s.startProxy(runCtx)
+		proxy, err = s.startProxy(runCtx)
 		if err != nil {
 			cancel()
 			s.cleanupErr = s.rollbackLocked()
@@ -286,31 +302,58 @@ func (s *Supervisor) Start(ctx context.Context) error {
 	s.cancel = cancel
 	s.done = done
 	s.lastErr = ""
-	ready := func() {
+	if proxy != nil {
+		s.control = proxy.Control
+	}
+	reconnect := make(chan struct{}, 1)
+	s.reconnect = reconnect
+	startup := time.AfterFunc(10*time.Second, func() {
 		s.mu.Lock()
 		defer s.mu.Unlock()
 		if s.done == done && s.state == "starting" {
-			s.state = "running"
-			s.started = time.Now()
+			s.state, s.reason = "blocked", "ovpn_reconnecting"
+		}
+	})
+	state := func(connected bool) {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if s.done != done || s.state == "stopping" || s.state == "failed" {
+			return
+		}
+		if s.verify != nil && connected && !s.sawDown {
+			return
+		}
+		if !connected {
+			s.sawDown = true
+		}
+		if err := s.gateLocked(connected); err != nil {
+			cancel()
+			return
+		}
+		if connected {
+			startup.Stop()
+			s.finishVerifyLocked()
 		}
 	}
 	go func() {
 		exits := make(chan string, 2)
 		go func() {
-			_ = s.runner.RunOpenVPN(runCtx, s.plan.OpenVPN, ready)
+			_ = s.runner.RunOpenVPN(runCtx, s.plan.OpenVPN, state, reconnect)
 			exits <- "openvpn"
 		}()
-		if waitProxy != nil {
-			go func() { _ = waitProxy(); exits <- "OpenVPN SOCKS proxy" }()
+		if proxy != nil {
+			go func() { _ = proxy.Wait(); exits <- "OpenVPN SOCKS proxy" }()
 		}
 		exited := <-exits
+		startup.Stop()
 		s.mu.Lock()
+		_ = s.gateOnExitLocked()
 		if s.state != "stopping" {
 			s.setFailed(exited + " exited unexpectedly")
 		}
 		s.mu.Unlock()
 		cancel()
-		if waitProxy != nil {
+		if proxy != nil {
 			<-exits
 		}
 		s.mu.Lock()
@@ -318,8 +361,10 @@ func (s *Supervisor) Start(ctx context.Context) error {
 		if s.cleanupErr != nil {
 			s.setFailed(s.cleanupErr.Error())
 		} else if s.state == "stopping" {
-			s.state = "stopped"
+			s.state, s.reason = "stopped", ""
 		}
+		s.finishVerifyLocked()
+		s.control = nil
 		s.cancel = nil
 		s.done = nil
 		close(done)
@@ -341,7 +386,7 @@ func (s *Supervisor) Stop(ctx context.Context) error {
 		if err != nil {
 			s.setFailed(err.Error())
 		} else if retry || s.state != "failed" {
-			s.state = "stopped"
+			s.state, s.reason = "stopped", ""
 			s.lastErr = ""
 		}
 		s.mu.Unlock()
@@ -362,9 +407,12 @@ func (s *Supervisor) Stop(ctx context.Context) error {
 
 func (s *Supervisor) Preflight() error {
 	if runtime.GOOS != "linux" {
-		return errors.New("openvpn network namespaces require Linux")
+		return fmt.Errorf("%w: openvpn network namespaces require Linux", ErrPrerequisite)
 	}
-	return s.preflightLinux(os.Geteuid())
+	if err := s.preflightLinux(os.Geteuid()); err != nil {
+		return fmt.Errorf("%w: %w", ErrPrerequisite, err)
+	}
+	return nil
 }
 
 func (s *Supervisor) preflightLinux(euid int) error {
@@ -408,6 +456,28 @@ func (s *Supervisor) preflightLinux(euid int) error {
 	if err := check(openvpnBinary, "openvpn"); err != nil {
 		return err
 	}
+	for _, binary := range []string{"iptables", "ip6tables"} {
+		if err := check(binary, binary); err != nil {
+			return err
+		}
+	}
+	// Namespace entry requires SYS_ADMIN even with a pre-provisioned
+	// uplink. UID zero alone does not grant these inside a container.
+	procStatus, err := os.ReadFile("/proc/self/status")
+	if err != nil {
+		return errors.New("unable to verify OpenVPN namespace capabilities")
+	}
+	var effective uint64
+	for line := range strings.SplitSeq(string(procStatus), "\n") {
+		if value, ok := strings.CutPrefix(line, "CapEff:"); ok {
+			effective, _ = strconv.ParseUint(strings.TrimSpace(value), 16, 64)
+			break
+		}
+	}
+	const required = 1<<12 | 1<<21 // CAP_NET_ADMIN and CAP_SYS_ADMIN.
+	if effective&required != required {
+		return errors.New("OpenVPN requires network and namespace administration capabilities")
+	}
 	if !s.plan.needsForwarding {
 		if _, err := os.Stat(filepath.Join("/var/run/netns", s.plan.Namespace)); err != nil {
 			return errors.New("required OpenVPN network namespace is unavailable")
@@ -423,9 +493,10 @@ func (s *Supervisor) preflightLinux(euid int) error {
 }
 
 type Status struct {
-	State     string    `json:"state"`
-	LastError string    `json:"last_error,omitempty"`
-	StartedAt time.Time `json:"started_at,omitempty"`
+	ReasonCode string
+	State      string    `json:"state"`
+	LastError  string    `json:"last_error,omitempty"`
+	StartedAt  time.Time `json:"started_at,omitempty"`
 }
 
 // Done returns nil if the child has already exited.
@@ -438,7 +509,7 @@ func (s *Supervisor) Done() <-chan struct{} {
 func (s *Supervisor) Status() Status {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return Status{State: s.state, LastError: s.lastErr, StartedAt: s.started}
+	return Status{State: s.state, ReasonCode: s.reason, LastError: s.lastErr, StartedAt: s.started}
 }
 
 // Called with mu held. Start and Stop are serialized, and done stays open
@@ -465,6 +536,85 @@ func (s *Supervisor) rollbackLocked() error {
 }
 
 func (s *Supervisor) setFailed(message string) {
+	s.reason = "tunnel_unavailable"
 	s.state = "failed"
 	s.lastErr = message
+}
+
+func (s *Supervisor) gateOnExitLocked() error {
+	if s.control == nil {
+		return nil
+	}
+	_, err := s.control.Write([]byte{'K'})
+	s.control.Close()
+	s.control = nil
+	return err
+}
+
+func (s *Supervisor) gateLocked(connected bool) error {
+	signal := byte('K')
+	if connected {
+		signal = 'R'
+	}
+	if s.control != nil {
+		if _, err := s.control.Write([]byte{signal}); err != nil {
+			s.setFailed("OpenVPN proxy control unavailable")
+			return err
+		}
+	}
+	if connected {
+		s.state, s.reason = "running", ""
+		if s.started.IsZero() {
+			s.started = time.Now()
+		}
+	} else if s.state != "starting" {
+		s.state, s.reason = "blocked", "ovpn_reconnecting"
+	}
+	return nil
+}
+
+func (s *Supervisor) finishVerifyLocked() {
+	if s.verify != nil {
+		s.verifyTimer.Stop()
+		close(s.verify)
+		s.verify = nil
+		s.verifyTimer = nil
+	}
+}
+
+func (s *Supervisor) Reverify(ctx context.Context) error {
+	s.mu.Lock()
+	if s.done == nil || s.state == "stopping" || s.state == "failed" {
+		s.mu.Unlock()
+		return errors.New("OpenVPN tunnel unavailable")
+	}
+	if s.verify == nil {
+		if err := s.gateLocked(false); err != nil {
+			s.cancel()
+			s.mu.Unlock()
+			return err
+		}
+		s.state, s.reason = "blocked", "ovpn_reconnecting"
+		wait := make(chan struct{})
+		s.verify = wait
+		s.verifyTimer = time.AfterFunc(10*time.Second, func() {
+			s.mu.Lock()
+			defer s.mu.Unlock()
+			if s.verify == wait {
+				s.finishVerifyLocked()
+			}
+		})
+		s.sawDown = false
+		select {
+		case s.reconnect <- struct{}{}:
+		default:
+		}
+	}
+	wait := s.verify
+	s.mu.Unlock()
+	select {
+	case <-wait:
+	case <-ctx.Done():
+	}
+	return ctx.Err()
 }

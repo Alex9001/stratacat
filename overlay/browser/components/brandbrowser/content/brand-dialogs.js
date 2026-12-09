@@ -4,7 +4,7 @@
 
 "use strict";
 
-const { BRAND_COLOR_PALETTE, nextBrandPaletteAccent } = ChromeUtils.importESModule(
+const { BrandCatalog, BRAND_COLOR_PALETTE, nextBrandPaletteAccent } = ChromeUtils.importESModule(
   "resource:///modules/brandbrowser/BrandCatalog.sys.mjs",
 );
 const SWATCH_LABELS = [
@@ -75,10 +75,10 @@ var BrandDialogs = class {
     return actions;
   }
 
-  field(id, control) {
+  field(id, control, args) {
     const { controller } = this;
     const label = controller.element("label", "brandbrowser-field");
-    label.append(controller.label(controller.element("span"), id), control);
+    label.append(controller.label(controller.element("span"), id, args), control);
     return label;
   }
 
@@ -124,8 +124,9 @@ var BrandDialogs = class {
     dialog.dataset.busy = "true";
     fields.disabled = button.disabled = cancel.disabled = true;
     try {
-      await operation();
-      dialog.close();
+      if (await operation() !== false) {
+        dialog.close();
+      }
     } catch {
       if (dialog.open) {
         this.showError();
@@ -249,7 +250,8 @@ var BrandDialogs = class {
     const upload = this.folderField("upload-dir", brand?.uploadDir);
     const download = this.folderField("download-dir", brand?.downloadDir);
     paths.append(upload.field, download.field);
-    const route = this.routeEditor(brand?.route);
+    const privacy = brand && (brand.privacy ?? BrandCatalog.getCachedBrandPrivacy(brand.uuid));
+    const route = this.routeEditor(brand?.route, privacy);
 
     const agent = this.section("agent-section");
     const agentEnabled = this.input("checkbox");
@@ -269,7 +271,7 @@ var BrandDialogs = class {
     updateAllowedOrigins();
     agent.append(agentEnabledField, this.field("agent-allowed-origins", allowedOrigins));
 
-    fields.append(identity, social.field, paths, route.field, agent);
+    fields.append(identity, social.field, paths, route.field, route.safeguards, agent);
     const cancel = controller.button("cancel", () => dialog.close());
     const save = controller.label(controller.element("button", "brandbrowser-primary"), "save");
     save.type = "submit";
@@ -298,6 +300,7 @@ var BrandDialogs = class {
         downloadDir: download.value,
         socialTemplates: social.getValue(),
         route: routeValue,
+        ...(routeValue.type !== "direct" && { privacy: route.getPrivacy() }),
         agentAllowed: agentEnabled.checked,
         allowedOrigins: allowedOrigins.value.split(/\r?\n/)
           .map(origin => origin.trim()).filter(Boolean),
@@ -308,6 +311,33 @@ var BrandDialogs = class {
       }
       const pending = photoPending;
       this.submit(dialog, save, cancel, fields, async () => {
+        let options;
+        const provenance = brand?.vpnProvenance;
+        const direct = routeValue.type === "direct";
+        if (provenance?.vpnBoundSince != null &&
+            (direct ? brand.route?.type !== "direct" : !routeValue.failClosed &&
+              (brand.route?.type === "direct" || brand.route?.failClosed !== false))) {
+          const decision = await this.confirmVpnDowngrade(dialog, brand, direct);
+          if (!decision || !dialog.open) {
+            return false;
+          }
+          const expectedRevision = provenance.policyRevision;
+          if (decision.wipe) {
+            try {
+              await controller.backend.wipeBrandDataAndChangeRoute(brand.uuid, draft.route, { expectedRevision });
+            } catch {
+              this.showError("vpn-wipe-error");
+              return false;
+            }
+            await controller.refreshBrands();
+            return true;
+          }
+          options = { vpnDowngradeConsent: {
+            action: direct ? "keep_data_expose_ip" : "disable_kill_switch",
+            expectedRevision,
+            confirmedBrandName: decision.confirmedBrandName,
+          } };
+        }
         draft.avatar = pending ? await pending : avatar;
         await Promise.all(draft.socialTemplates.map(async template => {
           if (!template.title && social.ids.has(template.id)) {
@@ -316,7 +346,7 @@ var BrandDialogs = class {
             );
           }
         }));
-        const saved = await controller.backend.saveBrand(draft, brandUuid);
+        const saved = await controller.backend.saveBrand(draft, brandUuid, options);
         if (!brandUuid && saved?.uuid) {
           // A retry after a refresh or switch failure must edit the saved brand.
           brandUuid = saved.uuid;
@@ -331,6 +361,55 @@ var BrandDialogs = class {
     });
     dialog.append(form);
     this.show(dialog);
+  }
+
+  confirmVpnDowngrade(editor, brand, direct) {
+    const { controller } = this;
+    const modal = controller.element("dialog", "brandbrowser-dialog");
+    const title = controller.label(controller.element("h1"), "vpn-downgrade-title");
+    title.id = "brandbrowser-vpn-downgrade-title";
+    modal.setAttribute("aria-labelledby", title.id);
+    const warning = controller.label(controller.element("p"), "vpn-downgrade-warning");
+    warning.id = "brandbrowser-vpn-downgrade-warning";
+    modal.setAttribute("aria-describedby", warning.id);
+    const typed = this.input("text");
+    typed.autocomplete = "off";
+    const label = this.field("vpn-downgrade-name", typed, { brand: brand.name });
+    let decision = null;
+    const keep = controller.button("vpn-keep-protection", () => modal.close(), "brandbrowser-primary");
+    keep.autofocus = true;
+    const expose = controller.button(direct ? "vpn-expose-ip" : "vpn-disable-switch", () => {
+      if (typed.value === brand.name) {
+        decision = { confirmedBrandName: typed.value };
+        modal.close();
+      }
+    }, "brandbrowser-danger");
+    expose.disabled = true;
+    typed.addEventListener("input", () => { expose.disabled = typed.value !== brand.name; });
+    const actions = this.actions(keep);
+    if (direct) {
+      actions.append(controller.button("vpn-wipe-switch", () => {
+        decision = { wipe: true };
+        modal.close();
+      }));
+    }
+    actions.append(expose);
+    modal.append(title, warning);
+    if (direct) {
+      modal.append(controller.label(controller.element("p"), "vpn-wipe-description"));
+    }
+    modal.append(label, actions);
+    const closeWithEditor = () => modal.close();
+    editor.addEventListener("close", closeWithEditor);
+    return new Promise(resolve => {
+      modal.addEventListener("close", () => {
+        editor.removeEventListener("close", closeWithEditor);
+        modal.remove();
+        resolve(decision);
+      }, { once: true });
+      this.show(modal);
+      keep.focus();
+    });
   }
 
   async readPhoto(file) {
@@ -417,7 +496,7 @@ var BrandDialogs = class {
     return { field, get value() { return input.value; } };
   }
 
-  routeEditor(existing) {
+  routeEditor(existing, privacy = {}) {
     existing ??= {};
     const { controller } = this;
     const field = this.section("route-section");
@@ -458,8 +537,35 @@ var BrandDialogs = class {
     const failClosedField = this.field("fail-closed", failClosed);
     failClosedField.classList.add("brandbrowser-checkbox");
 
+    const safeguards = this.section("vpn-safeguards");
+    const addCheck = (id, checked, locked) => {
+      const input = this.input("checkbox");
+      input.checked = checked;
+      input.disabled = locked;
+      const label = this.field(id, input);
+      label.classList.add("brandbrowser-checkbox");
+      safeguards.append(label);
+      return input;
+    };
+    safeguards.append(controller.label(controller.element("strong"), "vpn-enforced"));
+    const killSwitch = addCheck("vpn-kill-switch", failClosed.checked, true);
+    addCheck("vpn-webrtc", true, true);
+    addCheck("vpn-private-network", true, true);
+    addCheck("vpn-geolocation", true, true);
+    safeguards.append(controller.label(controller.element("strong"), "vpn-recommended"));
+    const recommend = type.value === "direct";
+    const fpi = addCheck("vpn-fpi", recommend || !!privacy?.strictFirstPartyIsolation, false);
+    const beacon = addCheck("vpn-beacon", recommend || !!privacy?.mockBeaconApi, false);
+    const fingerprinting = addCheck("vpn-fingerprinting",
+      recommend || !!(privacy?.resistFingerprinting && privacy?.spoofTimezoneUtc), false);
+    // Preferences allows the two settings to differ. Preserve that choice until edited.
+    fingerprinting.indeterminate = !recommend &&
+      !!privacy?.resistFingerprinting !== !!privacy?.spoofTimezoneUtc;
+    failClosed.addEventListener("change", () => { killSwitch.checked = failClosed.checked; });
+
     const update = () => {
       const mode = type.value;
+      safeguards.hidden = mode === "direct";
       proxy.hidden = mode !== "socks5" && mode !== "http";
       host.disabled = port.disabled = proxy.hidden;
       host.required = port.required = !proxy.hidden;
@@ -480,6 +586,15 @@ var BrandDialogs = class {
 
     return {
       field,
+      safeguards,
+      getPrivacy() {
+        return {
+          strictFirstPartyIsolation: fpi.checked,
+          mockBeaconApi: beacon.checked,
+          resistFingerprinting: fingerprinting.indeterminate ? !!privacy?.resistFingerprinting : fingerprinting.checked,
+          spoofTimezoneUtc: fingerprinting.indeterminate ? !!privacy?.spoofTimezoneUtc : fingerprinting.checked,
+        };
+      },
       getValue() {
         const mode = type.value;
         const route = { type: mode, failClosed: !failClosedField.hidden && failClosed.checked };

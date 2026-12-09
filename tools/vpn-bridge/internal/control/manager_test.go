@@ -3,7 +3,14 @@ package control
 import (
 	"context"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
+
+	"net/http"
+
+	"time"
+
+	"brandbrowser/tools/vpn-bridge/internal/openvpn"
 	"os"
 	"path/filepath"
 	"strings"
@@ -26,7 +33,7 @@ DNS = 1.1.1.1
 
 [Peer]
 PublicKey = ` + managerTestKey(65) + `
-Endpoint = vpn.example.com:51820
+Endpoint = 127.0.0.1:51820
 AllowedIPs = 0.0.0.0/0
 `
 }
@@ -92,41 +99,29 @@ func TestManagerRejectsInvalidIDsAndDoesNotLeakSecrets(t *testing.T) {
 	}
 }
 
-func TestManagerWireGuardRuntimeFailureIsFailClosed(t *testing.T) {
-	workdir := t.TempDir()
-	missingBinary := filepath.Join(t.TempDir(), "missing-wireproxy")
-	manager, err := NewManager(ManagerConfig{WorkDir: workdir, WireproxyPath: missingBinary})
+func TestManagerWireGuardUsesMemoryOnly(t *testing.T) {
+	dir := t.TempDir()
+	m, err := NewManager(ManagerConfig{WorkDir: dir})
 	if err != nil {
 		t.Fatal(err)
 	}
-	tunnel, err := manager.StartTunnel(context.Background(), StartTunnelRequest{ID: "wg1", Type: "wireguard", Config: validWireGuardForManager()})
-	if err != nil {
-		t.Fatalf("runtime startup failure should be represented in status, got error %v", err)
+	defer m.Close(context.Background())
+	info, err := m.StartTunnel(context.Background(), StartTunnelRequest{ID: "wg", Type: "wireguard", Config: validWireGuardForManager()})
+	if err != nil || info.State != "starting" || info.ReasonCode != "handshaking" || info.Endpoint != "" || info.Password != "" {
+		t.Fatalf("starting tunnel: %+v, %v", info, err)
 	}
-	if tunnel.State != "failed" || tunnel.Username != "" || tunnel.Password != "" {
-		t.Fatalf("unexpected failed tunnel state/credential redaction: %+v", tunnel)
-	}
-	status, err := manager.TunnelStatus(context.Background(), "wg1")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if status.State != "failed" || status.Error != "wireproxy binary is unavailable" || status.Endpoint != "" {
-		t.Fatalf("unexpected persisted status: %+v", status)
-	}
-	list := manager.ListTunnels(context.Background())
-	if len(list) != 1 || list[0].Password != "" || list[0].Username != "" {
-		t.Fatalf("list exposed credentials or wrong tunnels: %+v", list)
-	}
-	if _, err := os.Stat(filepath.Join(workdir, "wg1.wireproxy.conf")); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("failed preflight should precede writing the generated config, got %v", err)
+	files, err := os.ReadDir(dir)
+	if err != nil || len(files) != 0 {
+		t.Fatalf("unexpected runtime files: %v %v", files, err)
 	}
 }
 
 func TestManagerDuplicateAndMissingTunnel(t *testing.T) {
-	manager, err := NewManager(ManagerConfig{WorkDir: t.TempDir(), WireproxyPath: filepath.Join(t.TempDir(), "missing")})
+	manager, err := NewManager(ManagerConfig{WorkDir: t.TempDir()})
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer manager.Close(context.Background())
 	req := StartTunnelRequest{ID: "wg1", Type: "wireguard", Config: validWireGuardForManager()}
 	if _, err := manager.StartTunnel(context.Background(), req); err != nil {
 		t.Fatal(err)
@@ -198,7 +193,7 @@ func TestDeleteAndClosePurgeRuntimeAndRestartState(t *testing.T) {
 	ctx := context.Background()
 	for _, id := range []string{"retired", "shutdown"} {
 		info, err := manager.StartTunnel(ctx, StartTunnelRequest{ID: id, Type: "openvpn", Config: validOpenVPNForManager()})
-		if err != nil || info.State != "failed" || !info.Permanent {
+		if err != nil || info.State != "failed" || info.ReasonCode != "ovpn_privilege_missing" || !info.Permanent {
 			t.Fatalf("preflight status: %+v, %v", info, err)
 		}
 		path := filepath.Join(dir, id+".ovpn")
@@ -230,5 +225,62 @@ func TestDeleteAndClosePurgeRuntimeAndRestartState(t *testing.T) {
 	files, err := os.ReadDir(dir)
 	if err != nil || len(files) != 0 {
 		t.Fatalf("runtime files after shutdown: %v, %v", files, err)
+	}
+}
+
+type reconnectRunner struct{}
+
+func (reconnectRunner) Run(context.Context, string, ...string) error { return nil }
+func (reconnectRunner) RunOpenVPN(ctx context.Context, _ openvpn.Command, state func(bool), reconnect <-chan struct{}) error {
+	select {
+	case <-reconnect:
+		state(false)
+		state(true)
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+func TestManagerReverifyTunnel(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	s, err := openvpn.NewSupervisor(&openvpn.LaunchPlan{}, openvpn.SupervisorOptions{Runner: reconnectRunner{}, SkipPreflight: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer s.Stop(context.Background())
+	m := &Manager{tunnels: map[string]*managedTunnel{"vpn": {openvpnSup: s, info: Tunnel{ID: "vpn", Username: "u", Password: "p", Endpoint: "127.0.0.1:1234"}}}}
+	if _, err := m.ReverifyTunnel(ctx, "missing"); !errors.Is(err, ErrNotFound) {
+		t.Fatal(err)
+	}
+	info, err := m.ReverifyTunnel(ctx, "vpn")
+	if err != nil || info.State != "running" || info.ReasonCode != "" || info.Endpoint == "" || info.Password != "p" {
+		t.Fatal(info, err)
+	}
+}
+
+func TestManagerValidationReasonCodes(t *testing.T) {
+	server, err := NewServer(ServerConfig{Token: testToken}, &Manager{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := handlerClient{server.http.Handler}
+	for _, tc := range []struct{ kind, profile, reason string }{
+		{"wireguard", strings.Replace(validWireGuardForManager(), "0.0.0.0/0", "10.0.0.0/8", 1), "split_tunnel_rejected"},
+		{"openvpn", validOpenVPNForManager() + "route-nopull\n", "split_tunnel_rejected"},
+		{"openvpn", validOpenVPNForManager() + "dhcp-option DNS 1.1.1.1\ndhcp-option dNs 0.1.2.3\n", "config_invalid"},
+		{"openvpn", validOpenVPNForManager() + "dhcp-option dns ::1\n", "config_invalid"},
+		{"openvpn", validOpenVPNForManager() + "DHCP-OPTION dnS 10.0.0.1\n", ""},
+	} {
+		status, body := doJSON(t, client, http.MethodPost, "/validate", ValidateRequest{Type: tc.kind, Config: tc.profile}, testToken)
+		var result ValidateResponse
+		if err := json.Unmarshal(body, &result); err != nil || status != http.StatusOK || result.ReasonCode != tc.reason || result.Valid != (tc.reason == "") {
+			t.Fatalf("validate %s: %s (%v)", tc.kind, body, err)
+		}
 	}
 }

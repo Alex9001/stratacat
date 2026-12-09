@@ -2,7 +2,6 @@ package openvpn
 
 import (
 	"bufio"
-	"context"
 	"encoding/json"
 	"errors"
 	"io"
@@ -15,16 +14,7 @@ import (
 )
 
 func ServeProxy(stdin io.Reader, stdout io.Writer) error {
-	input := bufio.NewReader(io.LimitReader(stdin, 4096))
-	line, err := input.ReadSlice('\n')
-	if err != nil {
-		return errors.New("failed reading OpenVPN SOCKS settings")
-	}
-	var cfg ProxyConfig
-	if err := json.Unmarshal(line, &cfg); err != nil || cfg.Username == "" || cfg.Password == "" {
-		return errors.New("invalid OpenVPN SOCKS settings")
-	}
-	dialer, err := tunnelDialer(cfg)
+	server, input, err := readProxySettings(stdin)
 	if err != nil {
 		return err
 	}
@@ -35,22 +25,32 @@ func ServeProxy(stdin io.Reader, stdout io.Writer) error {
 		return errors.New("failed opening OpenVPN SOCKS listener")
 	}
 	defer listener.Close()
-	server := socks5.NewServer(socks5.Config{Username: cfg.Username, Password: cfg.Password, Dialer: dialer})
 	if _, err := stdout.Write([]byte{1}); err != nil {
 		return errors.New("failed signaling OpenVPN SOCKS readiness")
 	}
-	go func() {
-		// The supervisor keeps stdin open for the lifetime of this proxy.
-		// EOF also stops the proxy if the supervisor dies.
-		_, _ = io.Copy(io.Discard, input)
-		_ = server.Close()
-	}()
+	go controlProxy(input, server)
 	return server.Serve(listener)
 }
 
-func tunnelDialer(cfg ProxyConfig) (*net.Dialer, error) {
+func controlProxy(input *bufio.Reader, server *socks5.Server) {
+	defer server.Close()
+	for {
+		signal, err := input.ReadByte()
+		if err != nil {
+			return
+		}
+		switch signal {
+		case 'R':
+			server.ResetKillSwitch()
+		case 'K':
+			server.TripKillSwitch()
+		}
+	}
+}
+
+func tunnelServer(cfg ProxyConfig) (*socks5.Server, error) {
 	ip, err := netip.ParseAddr(cfg.DNS)
-	if err != nil || ip.Zone() != "" || !validDevice(cfg.Device) || len(cfg.Device) > 15 {
+	if err != nil || !validTunnelIP(ip) || !validDevice(cfg.Device) || len(cfg.Device) > 15 {
 		return nil, errors.New("invalid OpenVPN SOCKS device or DNS settings")
 	}
 	// Every upstream socket, including DNS, is bound to the tunnel. If the
@@ -64,12 +64,27 @@ func tunnelDialer(cfg ProxyConfig) (*net.Dialer, error) {
 		}
 		return sockErr
 	}}
-	dnsDialer := dialer
-	dialer.Resolver = &net.Resolver{
-		PreferGo: true,
-		Dial: func(ctx context.Context, network, _ string) (net.Conn, error) {
-			return dnsDialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), "53"))
-		},
+	return socks5.New(socks5.Config{StartTripped: true, RequireCustomDialer: true, RequireAuth: true,
+		Username: cfg.Username, Password: cfg.Password, DialContext: dialer.DialContext,
+		Resolve: socks5.TunnelResolver(dialer.DialContext, []netip.Addr{ip.Unmap()}, true, true)})
+}
+
+// Limit the settings record, then join any prefetched commands to the
+// original stream so the control pipe remains live for the child's lifetime.
+func readProxySettings(stdin io.Reader) (*socks5.Server, *bufio.Reader, error) {
+	const limit = 4096
+	first := bufio.NewReaderSize(io.LimitReader(stdin, limit), limit)
+	line, err := first.ReadSlice('\n')
+	if err != nil {
+		return nil, nil, errors.New("failed reading OpenVPN SOCKS settings")
 	}
-	return &dialer, nil
+	var cfg ProxyConfig
+	if err = json.Unmarshal(line, &cfg); err != nil || cfg.Username == "" || cfg.Password == "" {
+		return nil, nil, errors.New("invalid OpenVPN SOCKS settings")
+	}
+	server, err := tunnelServer(cfg)
+	if err != nil {
+		return nil, nil, err
+	}
+	return server, bufio.NewReader(io.MultiReader(first, stdin)), nil
 }

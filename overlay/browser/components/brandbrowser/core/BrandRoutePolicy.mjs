@@ -2,6 +2,10 @@ export const ROUTE_TYPES = Object.freeze(["direct", "socks5", "http", "wireguard
 export const PROXIED_ROUTE_TYPES = Object.freeze(["socks5", "http"]);
 export const TUNNELED_ROUTE_TYPES = Object.freeze(["wireguard", "openvpn"]);
 
+export function isRoutedBrand(route) {
+  return Boolean(route && route.type && route.type !== "direct");
+}
+
 function firstDefined(object, keys) {
   if (!object || typeof object !== "object") {
     return undefined;

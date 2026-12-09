@@ -1479,6 +1479,14 @@ notification-message,
   }
 }
 
+.brandbrowser-badge.is-direct_kept_data,
+.brandbrowser-badge.is-kill_switch_disabled,
+#userContext-icons[data-vpn-unprotected="true"]::after {
+  background: #ffbf47;
+  color: #291800;
+  font-weight: bold;
+}
+
 @media (forced-colors: active) {
   .tabbrowser-tab[brand-agent-state] > .tab-stack > .tab-background::after {
     animation: none;
@@ -1491,7 +1499,10 @@ notification-message,
 
   .brandbrowser-badge.badge-agent-active,
   .brandbrowser-badge.badge-agent-paused,
-  .brandbrowser-badge.badge-agent-handoff {
+  .brandbrowser-badge.badge-agent-handoff,
+  .brandbrowser-badge.is-direct_kept_data,
+  .brandbrowser-badge.is-kill_switch_disabled,
+  #userContext-icons[data-vpn-unprotected="true"]::after {
     animation: none;
     background: ButtonFace;
     color: ButtonText;
@@ -1545,4 +1556,18 @@ notification-message,
   :root[brandbrowser-active][brandbrowser-tint-chrome] #TabsToolbar {
     border-block-end: 2px solid Highlight;
   }
+}
+
+:root[brandbrowser-active] #userContext-icons[data-vpn-unprotected="true"] {
+  width: auto;
+  max-width: none;
+}
+
+#userContext-icons[data-vpn-unprotected="true"]::after {
+  content: "⚠";
+  display: inline-flex;
+  align-items: center;
+  height: 16px;
+  font: 700 10px/16px sans-serif;
+  padding-inline: 2px;
 }

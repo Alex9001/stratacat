@@ -754,6 +754,11 @@ function loadCatalog() {
       prefs: {
         getStringPref: (_name, fallback = "") => fallback,
         setStringPref() {},
+        getIntPref: (_name, fallback = 0) => fallback,
+        setIntPref() {},
+        getBoolPref: (_name, fallback = false) => fallback,
+        setBoolPref() {},
+        clearUserPref() {},
         savePrefFile() {},
       },
       obs: { notifyObservers() {} },
@@ -774,9 +779,30 @@ function loadCatalog() {
       geoUseNetwork: false,
       screenWakeLock: false,
       videoWakeLock: true,
+      vpnEnforced: false,
+      blockWebRtc: false,
+      blockPrivateNetwork: false,
     },
     normalizeBrandPrivacy(input) {
-      return { ...this.DEFAULT_BRAND_PRIVACY, ...(input || {}) };
+      return { ...context.DEFAULT_BRAND_PRIVACY, ...(input || {}) };
+    },
+    computeEffectiveBrandPrivacy(privacy, route) {
+      const base = context.normalizeBrandPrivacy(privacy);
+      if (route && route.type && route.type !== "direct") {
+        return {
+          ...base,
+          vpnEnforced: route.failClosed !== false,
+          blockWebRtc: true,
+          blockPrivateNetwork: true,
+          geoEnabled: false,
+          geoUseNetwork: false,
+        };
+      }
+      return { ...base, vpnEnforced: false };
+    },
+    ROUTE_TYPES: ["direct", "socks5", "http", "wireguard", "openvpn"],
+    isRoutedBrand(route) {
+      return Boolean(route && route.type && route.type !== "direct");
     },
     serializeBrandPrivacyOverrides() {
       return "{}";
@@ -3648,4 +3674,380 @@ test("newly opened moz-extension tab stays visible and selected while initial ab
   assert.equal(tab.hasAttribute("brand-hidden"), false);
   assert.equal(tab.getAttribute("brand-extension-tab"), "true");
   assert.equal(browser.selectedTab, tab);
+});
+
+function editorControl(dialog, id) {
+  return findL10n(dialog, id).parentElement.children[1];
+}
+
+function submitEditor(dialog) {
+  findElement(dialog, node => node.localName === "form")
+    .dispatchEvent(new TestEvent("submit", { cancelable: true }));
+}
+
+test("VPN safeguards follow the route and submit editable privacy choices", async t => {
+  const { controller, backend } = await setupController();
+  t.after(() => controller.destroy());
+  controller.dialogs.openEditor(controller.activeBrand);
+  const dialog = controller.dialogs.dialog;
+  const safeguards = findL10n(dialog, "vpn-safeguards").parentElement;
+  const route = editorControl(dialog, "route-type");
+  assert.equal(safeguards.hidden, true);
+  for (const type of ["wireguard", "openvpn", "socks5", "http"]) {
+    route.value = type;
+    route.dispatchEvent("change");
+    assert.equal(safeguards.hidden, false);
+    for (const id of ["vpn-kill-switch", "vpn-webrtc", "vpn-private-network", "vpn-geolocation"]) {
+      const control = editorControl(dialog, id);
+      assert.ok(control.checked && control.disabled, id);
+    }
+    for (const id of ["vpn-fpi", "vpn-beacon", "vpn-fingerprinting"]) {
+      const control = editorControl(dialog, id);
+      assert.ok(control.checked && !control.disabled, id);
+    }
+  }
+  const failClosed = editorControl(dialog, "fail-closed");
+  for (const checked of [false, true]) {
+    failClosed.checked = checked;
+    failClosed.dispatchEvent("change");
+    assert.equal(editorControl(dialog, "vpn-kill-switch").checked, checked);
+  }
+  editorControl(dialog, "proxy-host").value = "proxy.example";
+  editorControl(dialog, "proxy-port").value = "1080";
+  editorControl(dialog, "vpn-fpi").checked = false;
+  submitEditor(dialog);
+  await flushMicrotasks();
+  assert.deepEqual({ ...backend.state.brands[0].privacy }, {
+    strictFirstPartyIsolation: false, mockBeaconApi: true,
+    resistFingerprinting: true, spoofTimezoneUtc: true,
+  });
+  controller.dialogs.openEditor(controller.activeBrand);
+  assert.equal(editorControl(controller.dialogs.dialog, "vpn-fpi").checked, false);
+});
+
+test("VPN provenance downgrade requires an explicit revision-bound choice", async t => {
+  const brands = baseBrands();
+  Object.assign(brands[0], {
+    route: { type: "wireguard", failClosed: true, configId: "saved" },
+    vpnProvenance: { vpnBoundSince: 0, policyRevision: 8 },
+  });
+  const { controller, backend } = await setupController({ brands });
+  t.after(() => controller.destroy());
+  const saves = [], wipes = [];
+  backend.saveBrand = (...args) => saves.push(args);
+  let failWipe = true;
+  backend.wipeBrandDataAndChangeRoute = (...args) => {
+    wipes.push(args);
+    if (failWipe) {
+      throw new Error("wipe incomplete");
+    }
+  };
+  for (const choice of ["cancel", "wipe-error", "wipe", "keep-data", "kill-switch"]) {
+    controller.dialogs.openEditor(controller.activeBrand);
+    const editor = controller.dialogs.dialog;
+    const direct = choice !== "kill-switch";
+    if (direct) {
+      const route = editorControl(editor, "route-type");
+      route.value = "direct";
+      route.dispatchEvent("change");
+    } else {
+      editorControl(editor, "fail-closed").checked = false;
+    }
+    const saveCount = saves.length, wipeCount = wipes.length;
+    submitEditor(editor);
+    const modal = findL10n(controller.document.body, "vpn-downgrade-title").parentElement;
+    assert.ok(modal.open);
+    const safe = findL10n(modal, "vpn-keep-protection");
+    assert.equal(controller.document.activeElement, safe);
+    const wipe = findL10n(modal, "vpn-wipe-switch");
+    assert.equal(Boolean(wipe), direct);
+    if (choice === "cancel") {
+      safe.click();
+    } else if (choice.startsWith("wipe")) {
+      failWipe = choice === "wipe-error";
+      wipe.click();
+    } else {
+      const name = editorControl(modal, "vpn-downgrade-name");
+      const accept = findL10n(modal, direct ? "vpn-expose-ip" : "vpn-disable-switch");
+      assert.equal(accept.disabled, true);
+      for (const wrong of ["alpha", "Alpha "]) {
+        name.value = wrong;
+        name.dispatchEvent("input");
+        assert.equal(accept.disabled, true);
+        accept.click();
+        assert.equal(modal.open, true);
+      }
+      name.value = "Alpha";
+      name.dispatchEvent("input");
+      assert.equal(accept.disabled, false);
+      accept.click();
+    }
+    await flushMicrotasks();
+    assert.equal(saves.length - saveCount, Number(["keep-data", "kill-switch"].includes(choice)));
+    assert.equal(wipes.length - wipeCount, Number(choice.startsWith("wipe")));
+    if (wipes.length > wipeCount) {
+      const [uuid, route, options] = wipes.at(-1);
+      assert.equal(uuid, brands[0].uuid);
+      assert.equal(route.type, "direct");
+      assert.deepEqual({ ...options }, { expectedRevision: 8 });
+    }
+    if (saves.length > saveCount) {
+      const [, uuid, options] = saves.at(-1);
+      assert.equal(uuid, brands[0].uuid);
+      assert.deepEqual({ ...options.vpnDowngradeConsent }, {
+        action: direct ? "keep_data_expose_ip" : "disable_kill_switch",
+        expectedRevision: 8, confirmedBrandName: "Alpha",
+      });
+    }
+    if (choice === "wipe-error") {
+      assert.equal(findL10n(editor, "vpn-wipe-error").hidden, false);
+    }
+    assert.equal(editor.open, choice === "cancel" || choice === "wipe-error");
+    editor.close();
+  }
+});
+
+test("renaming profiles with VPN provenance preserves their route and mixed privacy choices", async t => {
+  const brands = baseBrands();
+  Object.assign(brands[0], {
+    route: { type: "direct", failClosed: false },
+    vpnProvenance: { vpnBoundSince: 0, unprotectedMode: "direct_kept_data" },
+  });
+  Object.assign(brands[1], {
+    route: { type: "wireguard", configId: "saved", failClosed: false },
+    vpnProvenance: { vpnBoundSince: 0, unprotectedMode: "kill_switch_disabled" },
+    privacy: { resistFingerprinting: false, spoofTimezoneUtc: true },
+  });
+  const { controller, backend } = await setupController({ brands });
+  t.after(() => controller.destroy());
+  for (const brand of brands) {
+    controller.dialogs.openEditor(controller.brandsByUuid.get(brand.uuid));
+    const editor = controller.dialogs.dialog;
+    if (brand.privacy) {
+      assert.equal(editorControl(editor, "vpn-fingerprinting").indeterminate, true);
+    }
+    const name = brand.name + " renamed";
+    editorControl(editor, "name").value = name;
+    submitEditor(editor);
+    assert.equal(findL10n(controller.document.body, "vpn-downgrade-title"), null);
+    await flushMicrotasks();
+    assert.equal(editor.open, false);
+    const saved = backend.state.brands.find(item => item.uuid === brand.uuid);
+    assert.equal(saved.name, name);
+    assert.deepEqual({ ...saved.route }, brand.route);
+    if (brand.privacy) {
+      assert.equal(saved.privacy.resistFingerprinting, false);
+      assert.equal(saved.privacy.spoofTimezoneUtc, true);
+    }
+  }
+});
+
+test("VPN provenance warning persists on Direct and connected routes and clears on switch", async t => {
+  const brands = baseBrands();
+  const { controller } = await setupController({ brands, backendOverrides: {
+    getBrandStatus: () => ({ vpn: "connected" }),
+  } });
+  t.after(() => controller.destroy());
+  const icons = controller.document.getElementById("userContext-icons");
+  const locale = readFileSync(path.join(CONTENT_DIR, "../locales/en-US/brandbrowser.ftl"), "utf8");
+  const message = id => locale.split("brandbrowser-" + id + " =")[1].split(/\n(?=\S)/)[0];
+  const railStatus = new WeakMap();
+  const { l10n } = controller.document;
+  const { setAttributes } = l10n;
+  l10n.setAttributes = (element, id, args) => {
+    setAttributes(element, id, args);
+    if (id === "brandbrowser-rail-brand-status") {
+      railStatus.set(element, args);
+    }
+  };
+  for (const [mode, route, label] of [
+    ["direct_kept_data", "direct", "rail-route-unprotected-direct"],
+    ["kill_switch_disabled", "wireguard", "rail-route-killswitch-off"],
+  ]) {
+    const brand = controller.brandsByUuid.get("brand-a");
+    const title = message(label).match(/\.title = (.+)/)[1];
+    const reference = "{ brandbrowser-" + label + ".title }";
+    assert.ok(message("rail-brand-status").includes(`[${mode}] { " — " }${reference}`));
+    assert.ok(message("urlbar-unprotected").includes(`[${mode}] ${reference}`));
+    l10n.formatValue = async (id, args) =>
+      id === "brandbrowser-urlbar-unprotected" && args.mode === mode ? `${args.brand} — ${title}` : id;
+    brand.vpnProvenance = { unprotectedMode: mode };
+    brand.route = { type: route };
+    controller.switchBrand(brand.uuid);
+    controller.renderChrome();
+    controller.rail.updateStatus();
+    await flushMicrotasks();
+    const node = controller.rail.statusNodes.get(brand.uuid);
+    assert.equal(railStatus.get(node.parentElement).warning, mode);
+    assert.equal(icons.getAttribute("tooltiptext"), `${brand.name} — ${title}`);
+    assert.equal(findL10n(node, label).textContent, "⚠");
+    assert.equal(node.parentElement.getAttribute("data-vpn-unprotected"), "true");
+    assert.equal(icons.getAttribute("data-vpn-unprotected"), "true");
+    controller.switchBrand("brand-b");
+    assert.equal(icons.hasAttribute("data-vpn-unprotected"), false);
+    assert.equal(icons.getAttribute("tooltiptext"), controller.activeBrand.name);
+  }
+});
+
+function loadNetErrorActor(side, globals) {
+  const name = "BrandNetError" + side;
+  const file = path.join(CONTENT_DIR, "../actors", name + ".sys.mjs");
+  const source = readFileSync(file, "utf8").replace(/^import .+;$/gm, "").replace("export class", "class");
+  const Actor = vm.runInNewContext(source + "\n" + name, {
+    ["JSWindowActor" + side]: class {}, ...globals,
+  }, { filename: file });
+  return new Actor();
+}
+
+test("neterror child preserves the failed document and reloads only verified GETs", async () => {
+  class HttpChannel {
+    loadInfo = { redirectChainIncludingInternalRedirects: [] };
+  }
+  for (const [method, redirected] of [["GET", false], ["POST", false], [null, false], ["GET", true]]) {
+    const safe = method === "GET" && !redirected;
+    const actor = loadNetErrorActor("Child", { Ci: { nsIHttpChannel: HttpChannel } });
+    const doc = actor.document = new TestDocument();
+    doc.documentURI = "about:neterror?e=proxyConnectFailure";
+    const url = doc.URL = "https://example.invalid/attempt";
+    const stock = doc.createXULElement("div");
+    doc.body.append(stock);
+    doc.querySelector = () => null;
+    actor.browsingContext = {};
+    actor.docShell = { failedChannel: method ? Object.assign(new HttpChannel(), { requestMethod: method }) : null };
+    if (redirected) {
+      actor.docShell.failedChannel.loadInfo.redirectChainIncludingInternalRedirects.push({});
+    }
+    let reloads = 0;
+    actor.contentWindow = { location: { reload() { reloads++; } } };
+    const messages = [];
+    actor.sendAsyncMessage = message => messages.push(message);
+    const event = { type: "DOMContentLoaded", target: doc };
+    actor.sendQuery = () => null;
+    await actor.handleEvent(event);
+    assert.equal(doc.body.firstElementChild, stock);
+    let reason;
+    const setAttributes = doc.l10n.setAttributes;
+    doc.l10n.setAttributes = (node, id, args) => {
+      setAttributes(node, id, args);
+      if (id.endsWith("-reason")) {
+        reason = args.code;
+      }
+    };
+    actor.sendQuery = (message, data) => {
+      assert.equal(message, "BrandNetError:Query");
+      assert.equal(data.requestMethod, redirected ? null : method);
+      return { blocked: true, brandName: "<img>", routeType: "wireguard",
+        reasonCode: "wg_peer_unreachable", isSafeReload: method !== null };
+    };
+    await actor.handleEvent(event);
+    assert.ok(findL10n(doc.body, "neterror-title"));
+    assert.equal(reason, "wg_peer_unreachable");
+    assert.equal(doc.URL, url);
+    findL10n(doc.body, "neterror-reconnect").click();
+    findL10n(doc.body, "neterror-settings").click();
+    assert.deepEqual(messages, ["BrandNetError:Reconnect", "BrandNetError:OpenSettings"]);
+    const checkbox = findElement(doc.body, node => node.type === "checkbox");
+    assert.equal(checkbox.checked, safe);
+    assert.equal(checkbox.disabled, !safe);
+    const connected = { name: "BrandNetError:StatusUpdate", data: { status: "connected" } };
+    checkbox.checked = false;
+    actor.receiveMessage(connected);
+    assert.equal(reloads, 0);
+    checkbox.checked = true;
+    actor.receiveMessage(connected);
+    assert.equal(reloads, Number(safe));
+    findL10n(doc.body, "neterror-retry").click();
+    assert.equal(reloads, 1 + Number(safe));
+  }
+});
+
+test("neterror parent scopes actions and connected notifications to the failed profile", async () => {
+  class HttpChannel {
+    constructor(requestMethod, redirects = []) {
+      this.requestMethod = requestMethod;
+      this.loadInfo = { redirectChainIncludingInternalRedirects: redirects };
+    }
+  }
+  const brand = { uuid: "a", userContextId: 42 };
+  const calls = [];
+  let notify, details = null, status = "blocked";
+  const actor = loadNetErrorActor("Parent", {
+    Ci: { nsIHttpChannel: HttpChannel },
+    BrandTunnelManager: {
+      getBlockDetails(id) { assert.equal(id, 42); return details; },
+      getTunnelStatus(uuid) { assert.equal(uuid, brand.uuid); return status; },
+      reconnect(uuid) { calls.push(uuid); },
+    },
+    BrandCatalog: {
+      subscribe(fn) { notify = fn; return () => { notify = null; }; },
+      getCachedBrandByContextId: () => brand,
+    },
+    BrandBrowserGlue: { getWindowController(win) {
+      assert.equal(win, actor.browsingContext.topChromeWindow);
+      return Promise.resolve({ dialogs: { openEditor(profile) { calls.push(profile); } } });
+    } },
+  });
+  actor.manager = { documentURI: { spec: "about:neterror?e=proxyConnectFailure" } };
+  actor.browsingContext = { currentWindowGlobal: actor.manager, topChromeWindow: {}, originAttributes: { userContextId: 42 } };
+  actor.sendAsyncMessage = (name, data) => calls.push([name, data.status]);
+  const query = { name: "BrandNetError:Query", data: { requestMethod: "GET" } };
+  assert.equal(actor.receiveMessage(query), null);
+  assert.equal(notify, undefined);
+  details = { blocked: true, brandUuid: brand.uuid, status };
+  assert.equal(actor.receiveMessage(query).isSafeReload, true);
+  query.data.requestMethod = "POST";
+  assert.equal(actor.receiveMessage(query).isSafeReload, false);
+  // Parent WindowGlobalParent.failedChannel is authoritative under Fission.
+  actor.manager.failedChannel = new HttpChannel("GET");
+  assert.equal(actor.receiveMessage({ name: "BrandNetError:Query", data: { requestMethod: null } }).isSafeReload, true);
+  actor.manager.failedChannel = new HttpChannel("POST");
+  assert.equal(actor.receiveMessage({ name: "BrandNetError:Query", data: { requestMethod: "GET" } }).isSafeReload, false);
+  actor.manager.failedChannel = new HttpChannel("GET", [{}]);
+  assert.equal(actor.receiveMessage({ name: "BrandNetError:Query", data: { requestMethod: "GET" } }).isSafeReload, false);
+  actor.manager.failedChannel = null;
+  assert.equal(actor.receiveMessage({ name: "BrandNetError:Reconnect", data: { brandUuid: "other" } }), null);
+  actor.receiveMessage({ name: "BrandNetError:OpenSettings" });
+  await flushMicrotasks();
+  status = "connected";
+  notify("brands");
+  notify("status");
+  notify("status");
+  assert.deepEqual(calls, ["a", brand, ["BrandNetError:StatusUpdate", "connected"]]);
+  actor.didDestroy();
+  assert.equal(notify, null);
+});
+
+test("privacy settings show effective VPN locks and release them for Direct", async () => {
+  const doc = new TestDocument();
+  const brand = { name: "Alpha", uuid: "a", userContextId: 10, route: { type: "wireguard" } };
+  const stored = { blockWebRtc: false, blockPrivateNetwork: false, geoEnabled: true, geoUseNetwork: true };
+  const catalog = {
+    getCachedBrandByContextId: () => brand,
+    getBrandPrivacy: () => stored,
+  };
+  const file = path.join(CONTENT_DIR, "../BrandPreferences.sys.mjs");
+  const source = readFileSync(file, "utf8").replace(/^import .+;$/gm, "").replace("export const", "const");
+  const mount = vm.runInNewContext(source + "\nprivacyCard", {
+    BrandCatalog: catalog, ChromeUtils: { defineESModuleGetters() {} },
+  }, { filename: file });
+  const embedderElement = doc.createXULElement("browser");
+  embedderElement.setAttribute("usercontextid", "10");
+  const refresh = mount(doc.body, { browsingContext: { embedderElement } });
+  await flushMicrotasks();
+  assert.deepEqual(descendants(doc.body).filter(node => node.type === "checkbox").map(node => node.value), [
+    "resistFingerprinting", "letterboxing", "spoofTimezoneUtc", "allowDynamicTheme",
+    "strictFirstPartyIsolation", "mockBeaconApi", "blockWebRtc", "blockPrivateNetwork",
+    "geoEnabled", "geoUseNetwork", "wakeLock", "screenWakeLock", "videoWakeLock",
+  ]);
+  for (const routed of [true, false]) {
+    brand.route.type = routed ? "wireguard" : "direct";
+    await refresh();
+    const notice = findElement(doc.body, node => node.getAttribute("data-l10n-id") === "brand-settings-vpn-locked");
+    assert.equal(notice.hidden, !routed);
+    for (const [key, saved] of Object.entries(stored)) {
+      const control = findElement(doc.body, node => node.value === key);
+      assert.equal(control.disabled, routed, key);
+      assert.equal(control.checked, routed ? !saved : saved, key);
+    }
+  }
 });

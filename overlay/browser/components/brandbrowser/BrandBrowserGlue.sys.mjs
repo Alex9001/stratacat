@@ -65,6 +65,24 @@ const locks = {
   "network.trr.mode": 5,
   "network.http.http3.enable": false,
   "network.dns.disablePrefetch": true,
+  "network.webtransport.enabled": false,
+  "network.http.altsvc.enabled": false,
+  "network.http.altsvc.oe": false,
+  "network.early-hints.enabled": false,
+  "network.early-hints.preconnect.enabled": false,
+  "network.dns.disablePrefetchFromHTTPS": true,
+  "network.dns.native_https_query": false,
+  "network.dns.echconfig.enabled": false,
+  "network.http.happy_eyeballs_enabled": false,
+  "security.OCSP.enabled": 0,
+  "security.pki.crlite_mode": 2,
+  "dom.push.enabled": false,
+  "dom.push.connection.enabled": false,
+  "network.captive-portal-service.enabled": false,
+  "network.connectivity-service.enabled": false,
+  "browser.safebrowsing.downloads.remote.enabled": false,
+  "browser.places.speculativeConnect.enabled": false,
+  "browser.urlbar.speculativeConnect.enabled": false,
   "network.prefetch-next": false,
   "network.predictor.enabled": false,
   "network.http.speculative-parallel-limit": 0,
@@ -156,6 +174,20 @@ export const BrandBrowserGlue = {
       Services.prefs.lockPref(name);
     }
     BrandTunnelManager.registerFilter();
+    try {
+      ChromeUtils.registerWindowActor("BrandNetError", {
+        parent: { esModuleURI: "resource:///actors/BrandNetErrorParent.sys.mjs" },
+        child: {
+          esModuleURI: "resource:///actors/BrandNetErrorChild.sys.mjs",
+          events: { DOMContentLoaded: {} },
+        },
+        matches: ["about:neterror*"],
+        allFrames: false,
+      });
+      this._netErrorRegistered = true;
+    } catch (error) {
+      console.error("BrandBrowserGlue: BrandNetError registration failed", error);
+    }
     BrandCatalog.primeRetiredContexts();
     BrandFileGuard.init();
     Services.obs.addObserver(this, beforeShowTopic);
@@ -371,6 +403,14 @@ export const BrandBrowserGlue = {
     return (this._shutdownPromise ??= this._shutdown());
   },
   async _shutdown() {
+    if (this._netErrorRegistered) {
+      try {
+        ChromeUtils.unregisterWindowActor("BrandNetError");
+      } catch (error) {
+        console.error("BrandBrowserGlue: BrandNetError unregistration failed", error);
+      }
+      this._netErrorRegistered = false;
+    }
     Services.obs.removeObserver(this, beforeShowTopic);
     Services.obs.removeObserver(this, windowTopic);
     // Initialization can still be waiting for the browser's Places startup.

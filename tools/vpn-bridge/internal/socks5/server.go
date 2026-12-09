@@ -7,10 +7,10 @@ import (
 	"crypto/subtle"
 	"encoding/binary"
 	"errors"
-	"fmt"
 	"io"
 	"net"
 	"net/netip"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -45,8 +45,16 @@ type Dialer interface {
 }
 
 type Config struct {
-	Username string
-	Password string
+	StartTripped         bool
+	RequireCustomDialer  bool
+	DialContext          func(context.Context, string, string) (net.Conn, error)
+	Resolve              func(context.Context, string) ([]netip.Addr, error)
+	AllowDestination     func(netip.Addr) bool
+	AllowHost            func(string) bool
+	AllowIPv4, AllowIPv6 bool
+	OnUserActivity       func()
+	Username             string
+	Password             string
 	// RequireAuth forces RFC 1929 authentication even when Username and
 	// Password are empty. Normally non-empty credentials imply RequireAuth.
 	RequireAuth      bool
@@ -76,8 +84,27 @@ type session struct {
 }
 
 func NewServer(cfg Config) *Server {
-	if cfg.Dialer == nil {
-		cfg.Dialer = &net.Dialer{}
+	s, err := New(cfg)
+	if err != nil {
+		panic(err)
+	}
+	return s
+}
+
+func New(cfg Config) (*Server, error) {
+	if cfg.RequireCustomDialer && cfg.DialContext == nil {
+		return nil, errors.New("tunnel SOCKS requires a custom dialer")
+	}
+	if cfg.DialContext == nil {
+		if cfg.Dialer == nil {
+			cfg.Dialer = &net.Dialer{}
+		}
+		cfg.DialContext = cfg.Dialer.DialContext
+	}
+	if cfg.RequireCustomDialer || cfg.Resolve != nil || cfg.AllowHost != nil || cfg.AllowIPv4 || cfg.AllowIPv6 {
+		if cfg.AllowDestination == nil {
+			cfg.AllowDestination = func(addr netip.Addr) bool { return !IsBlockedDestinationAddr(addr) }
+		}
 	}
 	if cfg.HandshakeTimeout <= 0 {
 		cfg.HandshakeTimeout = 10 * time.Second
@@ -91,7 +118,7 @@ func NewServer(cfg Config) *Server {
 	if cfg.IdleTimeout <= 0 {
 		cfg.IdleTimeout = 5 * time.Minute
 	}
-	return &Server{cfg: cfg, active: make(map[*session]struct{})}
+	return &Server{cfg: cfg, killed: cfg.StartTripped, active: make(map[*session]struct{})}, nil
 }
 
 func (s *Server) authRequired() bool {
@@ -220,7 +247,7 @@ func (s *Server) handle(session *session) {
 	_ = conn.SetDeadline(time.Time{})
 	if target != nil {
 		defer target.Close()
-		Relay(conn, target, s.cfg.IdleTimeout)
+		relay(conn, target, s.cfg.IdleTimeout, s.cfg.OnUserActivity)
 	}
 }
 
@@ -331,14 +358,20 @@ func (s *Server) connect(session *session) (net.Conn, error) {
 		s.writeReply(client, repGeneralFailure, nil)
 		return nil, errors.New("invalid destination port")
 	}
-	address := net.JoinHostPort(host, fmt.Sprintf("%d", port))
-
 	ctx, cancel := context.WithTimeout(session.ctx, s.cfg.DialTimeout)
 	defer cancel()
+	host, network, code := s.destination(ctx, host, head[3])
+	if code != repSucceeded {
+		s.writeReply(client, code, nil)
+		return nil, errors.New("destination unavailable")
+	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	target, err := s.cfg.Dialer.DialContext(ctx, "tcp", address)
+	if s.cfg.OnUserActivity != nil {
+		s.cfg.OnUserActivity()
+	}
+	target, err := s.cfg.DialContext(ctx, network, net.JoinHostPort(host, strconv.Itoa(int(port))))
 	if err != nil {
 		if session.ctx.Err() != nil {
 			s.writeReply(client, repConnectionNotAllowed, nil)
@@ -363,6 +396,102 @@ func (s *Server) connect(session *session) (net.Conn, error) {
 	return target, nil
 }
 
+var blockedPrefixes = func() []netip.Prefix {
+	var prefixes []netip.Prefix
+	for _, s := range strings.Fields("0.0.0.0/8 10.0.0.0/8 100.64.0.0/10 127.0.0.0/8 169.254.0.0/16 172.16.0.0/12 192.0.0.0/24 192.0.2.0/24 192.168.0.0/16 198.18.0.0/15 224.0.0.0/4 240.0.0.0/4 ::/128 ::1/128 64:ff9b::/96 fc00::/7 fe80::/10 ff00::/8") {
+		prefixes = append(prefixes, netip.MustParsePrefix(s))
+	}
+	return prefixes
+}()
+
+func IsBlockedDestinationAddr(addr netip.Addr) bool {
+	if !addr.IsValid() || addr.Zone() != "" {
+		return true
+	}
+	addr = addr.Unmap()
+	for _, prefix := range blockedPrefixes {
+		if prefix.Contains(addr) {
+			return true
+		}
+	}
+	return false
+}
+
+func IsBlockedDestinationHost(host string) bool {
+	if !validSOCKSDomain(host) {
+		return true
+	}
+	host = strings.ToLower(strings.TrimSuffix(host, "."))
+	if !strings.Contains(host, ".") {
+		return true
+	}
+	for _, suffix := range []string{".localhost", ".local", ".internal", ".arpa"} {
+		if strings.HasSuffix(host, suffix) {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Server) destination(ctx context.Context, host string, atyp byte) (string, string, byte) {
+	cfg := &s.cfg
+	locked := cfg.AllowIPv4 || cfg.AllowIPv6
+	var addresses []netip.Addr
+	if atyp == atypDomain {
+		if IsBlockedDestinationHost(host) || (cfg.AllowHost != nil && !cfg.AllowHost(host)) {
+			return "", "", repConnectionNotAllowed
+		}
+		if cfg.Resolve == nil {
+			if cfg.RequireCustomDialer || cfg.AllowDestination != nil || locked {
+				return "", "", repNetworkUnreachable
+			}
+			return host, "tcp", repSucceeded
+		}
+		var err error
+		// A DNS blackhole is also user-initiated tunnel traffic.
+		if cfg.OnUserActivity != nil {
+			cfg.OnUserActivity()
+		}
+		addresses, err = cfg.Resolve(ctx, host)
+		if err != nil {
+			return "", "", repHostUnreachable
+		}
+	} else {
+		addresses = []netip.Addr{netip.MustParseAddr(host)}
+	}
+
+	var pinned netip.Addr
+	for _, addr := range addresses {
+		if !addr.IsValid() || addr.Zone() != "" {
+			return "", "", repConnectionNotAllowed
+		}
+		addr = addr.Unmap()
+		disabled := locked && (addr.Is4() && !cfg.AllowIPv4 || addr.Is6() && !cfg.AllowIPv6)
+		if atyp != atypDomain && disabled {
+			return "", "", repNetworkUnreachable
+		}
+		if cfg.AllowDestination != nil && !cfg.AllowDestination(addr) {
+			return "", "", repConnectionNotAllowed
+		}
+		if atyp == atypIPv6 && locked && !cfg.AllowIPv6 {
+			return "", "", repNetworkUnreachable
+		}
+		if disabled {
+			continue
+		}
+		if !pinned.IsValid() {
+			pinned = addr
+		}
+	}
+	if !pinned.IsValid() {
+		return "", "", repNetworkUnreachable
+	}
+	if pinned.Is4() {
+		return pinned.String(), "tcp4", repSucceeded
+	}
+	return pinned.String(), "tcp6", repSucceeded
+}
+
 func readAddress(r io.Reader, atyp byte) (string, error) {
 	switch atyp {
 	case atypIPv4:
@@ -384,7 +513,7 @@ func readAddress(r io.Reader, atyp byte) (string, error) {
 		}
 		length := int(lengthByte[0])
 		if length == 0 {
-			return "", errors.New("empty SOCKS domain name")
+			return "", nil
 		}
 		buf := make([]byte, length)
 		if _, err := io.ReadFull(r, buf); err != nil {
@@ -471,6 +600,10 @@ func (r activityReader) Read(p []byte) (int, error) {
 
 // Relay copies both directions until EOF or inactivity.
 func Relay(a, b net.Conn, idle time.Duration) {
+	relay(a, b, idle, nil)
+}
+
+func relay(a, b net.Conn, idle time.Duration, onWrite func()) {
 	touch := func() {
 		deadline := time.Now().Add(idle)
 		_ = a.SetDeadline(deadline)
@@ -485,7 +618,12 @@ func Relay(a, b net.Conn, idle time.Duration) {
 	}()
 	go func() {
 		defer wg.Done()
-		copyStream(b, a, touch)
+		copyStream(b, a, func() {
+			touch()
+			if onWrite != nil {
+				onWrite()
+			}
+		})
 	}()
 	wg.Wait()
 }

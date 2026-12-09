@@ -198,7 +198,14 @@ var BrandRail = class {
         if (this.statusSignatures.get(uuid) === signature) {
           continue;
         }
+        const warning = controller.unprotectedMode(brand);
+        if (warning) {
+          node.parentElement.setAttribute("data-vpn-unprotected", "true");
+        } else {
+          node.parentElement.removeAttribute("data-vpn-unprotected");
+        }
         controller.label(node.parentElement, "rail-brand-status", {
+          warning: warning ?? "none",
           brand: brand.name,
           audio: types.includes("audio") ? "on" : "off",
           capture: types.includes("capture") ? "on" : "off",

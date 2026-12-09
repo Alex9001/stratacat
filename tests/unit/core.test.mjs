@@ -10,6 +10,7 @@ import {
   BRAND_STATES,
   CATALOG_DDL,
   DEFAULT_BRAND_PRIVACY,
+  computeEffectiveBrandPrivacy,
   normalizeBrandPrivacy,
   serializeBrandPrivacyOverrides,
   MAX_USER_CONTEXT_ID,
@@ -66,6 +67,7 @@ test("catalog DDL defines every required catalog table", () => {
     "brands",
     "brand_items",
     "brand_privacy",
+    "brand_vpn_provenance",
     "brand_bookmark_roots",
     "windows",
     "window_brand",
@@ -85,11 +87,13 @@ test("Brand privacy defaults and normalized keys match the engine contract", () 
     resistFingerprinting: false, letterboxing: false, spoofTimezoneUtc: true,
     allowDynamicTheme: true, strictFirstPartyIsolation: false, mockBeaconApi: false,
     geoEnabled: false, geoUseNetwork: false, screenWakeLock: false, videoWakeLock: true,
+    vpnEnforced: false, blockWebRtc: false, blockPrivateNetwork: false,
   });
   assert.deepEqual(Object.keys(DEFAULT_BRAND_PRIVACY), [
     "resistFingerprinting", "letterboxing", "spoofTimezoneUtc",
     "allowDynamicTheme", "strictFirstPartyIsolation", "mockBeaconApi",
     "geoEnabled", "geoUseNetwork", "screenWakeLock", "videoWakeLock",
+    "vpnEnforced", "blockWebRtc", "blockPrivateNetwork",
   ]);
   assert.equal(Object.isFrozen(DEFAULT_BRAND_PRIVACY), true);
   for (const input of [undefined, null, false, {}, { unknown: true }]) {
@@ -109,6 +113,26 @@ test("Brand privacy defaults and normalized keys match the engine contract", () 
     Object.keys(normalizeBrandPrivacy({ videoWakeLock: 0 })),
     Object.keys(DEFAULT_BRAND_PRIVACY),
   );
+});
+
+test("effective privacy follows the committed route without overwriting operator settings", () => {
+  const privacy = Object.freeze({
+    ...DEFAULT_BRAND_PRIVACY, geoEnabled: true, geoUseNetwork: true,
+    blockPrivateNetwork: true, vpnEnforced: true,
+  });
+  for (const route of [null, undefined, {}, { type: "" }, { type: "direct" }]) {
+    assert.deepEqual(computeEffectiveBrandPrivacy(privacy, route, null), {
+      ...privacy, vpnEnforced: false,
+    });
+  }
+  for (const type of ["wireguard", "socks5", "http", "openvpn"]) {
+    for (const failClosed of [undefined, true, false]) {
+      assert.deepEqual(computeEffectiveBrandPrivacy(privacy, { type, failClosed }, {}), {
+        ...privacy, vpnEnforced: failClosed !== false, blockWebRtc: true,
+        blockPrivateNetwork: true, geoEnabled: false, geoUseNetwork: false,
+      });
+    }
+  }
 });
 
 test("Brand overrides serialize only valid context IDs in stable compact order", () => {
@@ -251,12 +275,17 @@ test("retirement scrubs closed windows per tab and propagates SessionStore failu
   });
   const retired = { userContextId: 6 };
   const survivor = { userContextId: 7 };
+  const closed = { closedId: 1, state: { attributes: retired } };
+  const survivorCookie = { originAttributes: survivor };
   const closedWindows = [
     {
       closedId: 1,
       tabs: [retired, survivor],
       selected: 2,
-      _closedTabs: [{ state: retired }, { state: survivor }],
+      _closedTabs: [closed, { state: survivor }],
+      closedTabs: [closed, { state: survivor }],
+      cookies: [null, { originAttributes: retired }, survivorCookie],
+      closedGroups: [null, {}, { tabs: [closed] }, { tabs: [retired, survivor] }],
     },
     { closedId: 2, tabs: [retired], selected: 1 },
   ];
@@ -291,6 +320,9 @@ test("retirement scrubs closed windows per tab and propagates SessionStore failu
   assert.deepEqual(closedWindows[0].tabs, [survivor]);
   assert.equal(closedWindows[0].selected, 1);
   assert.deepEqual(closedWindows[0]._closedTabs, [{ state: survivor }]);
+  assert.deepEqual(closedWindows[0].closedTabs, [{ state: survivor }]);
+  assert.deepEqual(closedWindows[0].cookies, [null, survivorCookie]);
+  assert.deepEqual(closedWindows[0].closedGroups, [{ tabs: [survivor] }]);
   assert.equal(saves, 1);
 });
 
@@ -365,6 +397,52 @@ test("catalog computes override parts within the engine limit", () => {
   assert.equal(parts({ length: 4097 }), 2);
   assert.equal(parts({ length: 4096 * 4096 }), 4096);
   assert.throws(() => parts({ length: 4096 * 4096 + 1 }), /4096-part limit/);
+});
+
+test("unchanged privacy refreshes preserve the signed chunk count and skip disk writes", () => {
+  const defaults = new Map();
+  const user = new Map();
+  const read = (key, fallback) => user.get(key) ?? defaults.get(key) ?? fallback;
+  let saves = 0;
+  const prefs = {
+    getDefaultBranch: () => ({ setStringPref: defaults.set.bind(defaults) }),
+    getStringPref: read, getIntPref: read, getBoolPref: read,
+    setStringPref: user.set.bind(user), setIntPref: user.set.bind(user),
+    setBoolPref: user.set.bind(user), clearUserPref: user.delete.bind(user),
+    prefIsLocked: () => false, prefHasUserValue: user.has.bind(user),
+    savePrefFile() { saves++; },
+  };
+  const { BrandCatalog } = loadService("BrandCatalog", ["BrandCatalog"], { Services: { prefs } });
+  const entries = Array.from({ length: 20 }, (_, index) => ({
+    userContextId: 6 + index, settings: { geoEnabled: true },
+  }));
+  const sync = () => BrandCatalog.syncPrivacyOverrides(entries, serializeBrandPrivacyOverrides(entries));
+  sync();
+  const countPref = "stratacat.privacy.overrideParts";
+  const count = read(countPref);
+  assert.ok(count > 1);
+  sync();
+  assert.equal(read(countPref), count);
+  assert.equal(saves, 1);
+
+  // A global exposure gate can change independently of the serialized settings.
+  prefs.setBoolPref("geo.enabled", false);
+  sync();
+  assert.equal(read("geo.enabled"), true);
+  assert.equal(read(countPref), count);
+  assert.equal(saves, 2);
+
+  entries[0].settings.mockBeaconApi = true;
+  sync();
+  assert.equal(read(countPref), -count);
+  sync();
+  assert.equal(saves, 3);
+  entries.length = 0;
+  sync();
+  assert.equal(user.has(countPref), false);
+  assert.equal(user.has(countPref + ".0"), false);
+  sync();
+  assert.equal(saves, 4);
 });
 
 test("catalog primes default override prefs beyond 256 parts up to the engine limit", () => {

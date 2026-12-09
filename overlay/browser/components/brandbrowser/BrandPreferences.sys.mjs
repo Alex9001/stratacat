@@ -21,8 +21,10 @@ const PRIVACY_ROWS = [
   { key: "allowDynamicTheme", label: "theme", description: true, parent: "resistFingerprinting" },
   { key: "strictFirstPartyIsolation", label: "fpi", description: true, pref: "privacy.firstparty.isolate" },
   { key: "mockBeaconApi", label: "beacon", description: true },
-  { key: "geoEnabled", label: "geo", description: true, pref: "geo.enabled" },
-  { key: "geoUseNetwork", label: "geo-network", parent: "geoEnabled", pref: "geo.provider.use_geoclue" },
+  { key: "blockWebRtc", label: "vpn-webrtc", vpnLock: true },
+  { key: "blockPrivateNetwork", label: "vpn-private-network", vpnLock: true },
+  { key: "geoEnabled", vpnLock: true, label: "geo", description: true, pref: "geo.enabled" },
+  { key: "geoUseNetwork", vpnLock: true, label: "geo-network", parent: "geoEnabled", pref: "geo.provider.use_geoclue" },
   { key: "wakeLock", label: "wake", description: true },
   { key: "screenWakeLock", label: "wake-screen", parent: "wakeLock", pref: "dom.screenwakelock.enabled" },
   { key: "videoWakeLock", label: "wake-video", parent: "wakeLock", pref: "media.video-wakelock" },
@@ -134,12 +136,18 @@ function privacyCard(host, win) {
   const fields = append(card, "fieldset");
   fields.disabled = true;
   const controls = new Map();
+  let safeguards, lockedNotice;
   const status = append(card, "small");
   status.setAttribute("role", "status");
   let uuid, revision = 0, saving = false;
 
-  for (const { key, label, description, parent, pref } of PRIVACY_ROWS) {
-    const row = append(fields, "label");
+  for (const { key, label, description, parent, pref, vpnLock } of PRIVACY_ROWS) {
+    if (vpnLock && !safeguards) {
+      safeguards = append(fields, "fieldset");
+      append(safeguards, "legend", "vpn-safeguards");
+      lockedNotice = append(safeguards, "small", "vpn-locked");
+    }
+    const row = append(vpnLock ? safeguards : fields, "label");
     row.className = "brandbrowser-pref-row";
     if (parent) {
       row.classList.add("brandbrowser-pref-sublist");
@@ -171,8 +179,15 @@ function privacyCard(host, win) {
       if (generation !== revision || !card.isConnected) {
         return;
       }
-      for (const { key, parent } of PRIVACY_ROWS) {
+      const routed = !!brand?.route?.type && brand.route.type !== "direct";
+      lockedNotice.hidden = !routed;
+      for (const { key, parent, vpnLock } of PRIVACY_ROWS) {
         const input = controls.get(key);
+        if (routed && vpnLock) {
+          input.checked = key === "blockWebRtc" || key === "blockPrivateNetwork";
+          input.disabled = true;
+          continue;
+        }
         if (key === "wakeLock") {
           input.checked = !!(privacy?.screenWakeLock && privacy?.videoWakeLock);
           input.indeterminate = !!privacy?.screenWakeLock !== !!privacy?.videoWakeLock;
@@ -191,7 +206,7 @@ function privacyCard(host, win) {
   }
 
   fields.addEventListener("change", async ({ target }) => {
-    if (saving || !uuid || activeBrand(win)?.uuid !== uuid || controls.get(target.value) !== target) {
+    if (saving || target.disabled || !uuid || activeBrand(win)?.uuid !== uuid || controls.get(target.value) !== target) {
       await refresh();
       return;
     }
@@ -319,6 +334,7 @@ export const BrandPreferences = {
     if (document.getElementById("brandbrowser-settings-brand-bar")) {
       return;
     }
+    document.l10n.addResourceIds(["browser/brandbrowser.ftl"]);
     const refreshBar = contextBar(window, document);
     const refresh = () => {
       refreshBar(activeBrand(window));

@@ -13,7 +13,12 @@ export const DEFAULT_BRAND_PRIVACY = Object.freeze({
   geoUseNetwork: false,
   screenWakeLock: false,
   videoWakeLock: true,
+  vpnEnforced: false,
+  blockWebRtc: false,
+  blockPrivateNetwork: false,
 });
+
+export const BRAND_PRIVACY_DEFAULTS = DEFAULT_BRAND_PRIVACY;
 
 export function normalizeBrandPrivacy(input) {
   const source = input && typeof input === "object" ? input : {};
@@ -23,6 +28,23 @@ export function normalizeBrandPrivacy(input) {
       Boolean(source[key] === undefined ? fallback : source[key]),
     ],
   ));
+}
+
+// Consent is checked when the catalog commits the route. Never honor a
+// caller-supplied vpnEnforced override independently of that decision.
+export function computeEffectiveBrandPrivacy(privacy, route, _provenance) {
+  const settings = normalizeBrandPrivacy(privacy);
+  if (route?.type && route.type !== "direct") {
+    return {
+      ...settings,
+      vpnEnforced: route.failClosed !== false,
+      blockWebRtc: true,
+      blockPrivateNetwork: true,
+      geoEnabled: false,
+      geoUseNetwork: false,
+    };
+  }
+  return { ...settings, vpnEnforced: false };
 }
 
 // Sorting before insertion keeps even non-array-index uint32 keys in numeric
@@ -86,6 +108,18 @@ CREATE TABLE IF NOT EXISTS brands (
   created_at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL,
   last_active_at INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS brand_vpn_provenance (
+  brand_id TEXT PRIMARY KEY REFERENCES brands(id) ON DELETE CASCADE,
+  vpn_bound_since INTEGER NOT NULL,
+  first_route_type TEXT NOT NULL,
+  last_vpn_route_type TEXT NOT NULL,
+  policy_revision INTEGER NOT NULL DEFAULT 1,
+  unprotected_mode TEXT NOT NULL DEFAULT 'none'
+    CHECK (unprotected_mode IN ('none', 'direct_kept_data', 'kill_switch_disabled')),
+  unprotected_ack_at INTEGER,
+  updated_at INTEGER NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS brand_privacy (

@@ -306,13 +306,15 @@ add_task(async function test_brand_scoped_settings_power_user_ui_and_privacy_con
         "allowDynamicTheme",
         "strictFirstPartyIsolation",
         "mockBeaconApi",
+        "blockWebRtc",
+        "blockPrivateNetwork",
         "geoEnabled",
         "geoUseNetwork",
         "wakeLock",
         "screenWakeLock",
         "videoWakeLock",
       ],
-      "All 11 Website Privacy Preferences controls render in the expected hierarchy",
+      "All 13 Website Privacy Preferences controls render in the expected hierarchy",
     );
     ok(
       privacySnapshot.beforeDisabled.letterbox &&

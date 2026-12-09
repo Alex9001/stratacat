@@ -3,282 +3,285 @@ package wireguard
 import (
 	"context"
 	"errors"
-	"fmt"
-	"io"
 	"net"
-	"os/exec"
-	"runtime"
 	"sync"
+	"sync/atomic"
 	"time"
 
-	"brandbrowser/tools/vpn-bridge/internal/childprocess"
 	"brandbrowser/tools/vpn-bridge/internal/socks5"
+	"golang.zx2c4.com/wireguard/device"
 )
 
-// Supervisor owns a wireproxy child process. It deliberately invokes the
-// binary directly (no shell) and never logs or exposes configuration content.
+type Options struct {
+	Backend                              Backend
+	HandshakeTimeout, StallTimeout, Tick time.Duration
+}
+
+type Status struct {
+	Endpoint, State, ReasonCode, LastError string
+	StartedAt                              time.Time
+}
+
+// Each Supervisor owns one device and its loopback listener until Stop.
 type Supervisor struct {
-	Binary         string
-	ConfigPath     string
-	backend        string
-	listener       net.Listener
-	publicEndpoint string
-
-	mu      sync.Mutex
-	cmd     *exec.Cmd
-	cancel  context.CancelFunc
-	done    chan struct{}
-	state   string
-	lastErr string
-	started time.Time
+	mu           sync.Mutex
+	opts         Options
+	backend      Backend
+	proxy        *socks5.Server
+	listener     net.Listener
+	status       Status
+	shutdown     chan struct{}
+	done         chan struct{}
+	deadline     time.Time
+	retryAt      time.Time
+	hasActivity  atomic.Bool
+	pendingSince time.Time
+	rxSnapshot   uint64
+	trippedAt    time.Time
+	trippedRx    uint64
+	verify       chan struct{}
+	baseline     PeerStats
 }
 
-func NewSupervisor(binary, configPath, backend string) *Supervisor {
-	if binary == "" {
-		binary = "wireproxy"
-	}
-	return &Supervisor{Binary: binary, ConfigPath: configPath, backend: backend, state: "stopped"}
+func Start(ctx context.Context, cfg *Config, username, password string, opts Options) (*Supervisor, error) {
+	return start(ctx, cfg, username, password, opts, net.Listen)
 }
 
-func (s *Supervisor) Start(ctx context.Context) error {
-	s.mu.Lock()
-	if err := s.startLocked(ctx); err != nil {
-		s.mu.Unlock()
-		return err
-	}
-	listener, cmd, done, cancel := s.listener, s.cmd, s.done, s.cancel
-	s.mu.Unlock()
-
-	wait, stop := context.WithTimeout(ctx, 5*time.Second)
-	defer stop()
-	err := s.waitReady(wait, cmd.Process.Pid, done)
-	s.mu.Lock()
-	if err == nil && wait.Err() == nil && s.done == done && s.state == "starting" {
-		s.publicEndpoint = listener.Addr().String()
-		s.state = "running"
-		s.started = time.Now()
-		s.mu.Unlock()
-		return nil
-	}
-	if err == nil {
-		err = errors.New("wireproxy stopped during startup")
-	}
-	if s.listener == listener {
-		listener.Close()
-		s.listener = nil
-		s.setFailed(err.Error())
-	}
-	s.mu.Unlock()
-	cancel()
-	<-done
-	return err
-}
-
-func (s *Supervisor) startLocked(ctx context.Context) error {
-	if s.cmd != nil || s.listener != nil {
-		return errors.New("wireproxy is already running")
-	}
-	s.started = time.Time{}
+func start(ctx context.Context, cfg *Config, username, password string, opts Options, listen func(string, string) (net.Listener, error)) (*Supervisor, error) {
 	if err := ctx.Err(); err != nil {
-		s.setFailed("wireproxy start was canceled")
-		return err
+		return nil, err
 	}
-	binary, err := FindBinary(s.Binary)
-	if err != nil {
-		s.setFailed(err.Error())
-		return err
+	if opts.HandshakeTimeout <= 0 {
+		opts.HandshakeTimeout = 10 * time.Second
 	}
-	listener, err := net.Listen("tcp4", "127.0.0.1:0")
-	if err == nil && listener.Addr().String() == s.backend {
-		reserved := listener
-		listener, err = net.Listen("tcp4", "127.0.0.1:0")
-		reserved.Close()
+	if opts.StallTimeout <= 0 {
+		opts.StallTimeout = 10 * time.Second
 	}
-	if err != nil {
-		s.setFailed("failed opening WireGuard listener")
-		return errors.New(s.lastErr)
+	if opts.Tick <= 0 {
+		opts.Tick = time.Second
 	}
-	// The process outlives its HTTP startup request.
-	runCtx, cancel := context.WithCancel(context.Background())
-	cmd := childprocess.Command(runCtx, binary, "-c", s.ConfigPath)
-	// With nil Stdout and Stderr, os/exec discards child output.
-	if err := cmd.Start(); err != nil {
-		cancel()
-		listener.Close()
-		s.setFailed("failed starting wireproxy")
-		return errors.New(s.lastErr)
-	}
-	s.cmd = cmd
-	s.cancel = cancel
-	done := make(chan struct{})
-	s.done = done
-	s.state = "starting"
-	s.listener = listener
-	s.publicEndpoint = ""
-	s.lastErr = ""
-	go s.serve(runCtx, listener, cmd.Process.Pid)
-
-	go func() {
-		_ = cmd.Wait()
-		cancel()
-		s.mu.Lock()
-		s.publicEndpoint = ""
-		s.cmd = nil
-		s.cancel = nil
-		s.done = nil
-		if s.state == "stopping" {
-			s.state = "stopped"
-		} else if s.state != "failed" {
-			s.setFailed("wireproxy exited unexpectedly")
+	b := opts.Backend
+	if b == nil {
+		setup, cancel := context.WithTimeout(ctx, opts.HandshakeTimeout)
+		defer cancel()
+		var err error
+		b, err = newBackend(setup, *cfg)
+		if err != nil {
+			return nil, err
 		}
-		close(done)
-		s.mu.Unlock()
-	}()
-	return nil
+	}
+	listener, err := listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		b.Close()
+		return nil, err
+	}
+	s := &Supervisor{
+		backend:  b,
+		opts:     opts,
+		listener: listener,
+		done:     make(chan struct{}),
+		shutdown: make(chan struct{}),
+		status:   Status{State: "starting", ReasonCode: "handshaking", Endpoint: listener.Addr().String()},
+		deadline: time.Now().Add(opts.HandshakeTimeout),
+	}
+	s.proxy, err = socks5.New(socks5.Config{
+		Username:            username,
+		Password:            password,
+		RequireAuth:         true,
+		StartTripped:        true,
+		RequireCustomDialer: true,
+		DialContext:         b.DialContext,
+		Resolve:             socks5.TunnelResolver(b.DialContext, cfg.Interface.DNS, cfg.HasIPv4(), cfg.HasIPv6()),
+		AllowIPv4:           cfg.HasIPv4(),
+		AllowIPv6:           cfg.HasIPv6(),
+		OnUserActivity:      s.activity,
+	})
+	if err != nil {
+		b.Close()
+		listener.Close()
+		return nil, err
+	}
+	go s.run()
+	return s, nil
 }
 
-// Keep the advertised port bound until retirement, even if wireproxy exits
-// between browser status polls. A stale proxy then only sees closed sessions.
-func (s *Supervisor) serve(ctx context.Context, listener net.Listener, pid int) {
-	slots := make(chan struct{}, 128)
+func (s *Supervisor) run() {
+	defer close(s.done)
+	exited := make(chan struct{})
+	go func() { defer close(exited); _ = s.proxy.Serve(s.listener) }()
+	ticker := time.NewTicker(s.opts.Tick)
+	defer ticker.Stop()
+	startup := time.NewTimer(s.opts.HandshakeTimeout)
+	defer startup.Stop()
+	poll := func() {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if s.status.State != "stopped" {
+			stats, err := s.backend.Stats()
+			s.observe(time.Now(), stats, err)
+		}
+	}
 	for {
-		client, err := listener.Accept()
-		if err != nil {
+		select {
+		case <-ticker.C:
+			poll()
+		case <-startup.C:
+			poll()
+		case <-s.shutdown:
+			s.listener.Close()
+			s.proxy.Close()
+			<-exited
+			s.backend.Close()
+			return
+		case <-exited:
+			s.mu.Lock()
+			if s.status.State != "stopped" {
+				s.status.State = "failed"
+				s.status.ReasonCode = "tunnel_unavailable"
+				s.finishVerify()
+			}
+			s.mu.Unlock()
+			s.backend.Close()
 			return
 		}
-		s.mu.Lock()
-		ready := s.listener == listener && s.state == "running"
-		s.mu.Unlock()
-		if !ready || ctx.Err() != nil {
-			client.Close()
-			continue
-		}
-		select {
-		case slots <- struct{}{}:
-		default:
-			client.Close()
-			continue
-		}
-		go func() {
-			defer func() { <-slots }()
-			defer client.Close()
-			dialer := net.Dialer{Timeout: time.Second}
-			backend, err := dialer.DialContext(ctx, "tcp4", s.backend)
-			if err != nil {
-				return
-			}
-			defer backend.Close()
-			// Check ownership after connect and before forwarding credentials.
-			if (runtime.GOOS == "linux" && !ownsListener(ctx, pid, s.backend)) || ctx.Err() != nil {
-				return
-			}
-			socks5.Relay(client, backend, 5*time.Minute)
-		}()
 	}
 }
 
-func (s *Supervisor) waitReady(ctx context.Context, pid int, done <-chan struct{}) error {
-	ticker := time.NewTicker(50 * time.Millisecond)
-	defer ticker.Stop()
-	for {
-		if s.probe(ctx, pid) {
+func (s *Supervisor) activity() {
+	s.hasActivity.Store(true)
+}
+
+// All gate transitions and their observations are serialized under mu.
+func (s *Supervisor) observe(now time.Time, stats PeerStats, err error) {
+	if err != nil {
+		s.block(now, stats, "wg_peer_unreachable")
+		return
+	}
+	activity := s.hasActivity.Swap(false)
+	previousRX := s.rxSnapshot
+	s.rxSnapshot = stats.RX
+	age := now.Sub(stats.Handshake)
+	switch s.status.State {
+	case "starting":
+		if s.verify != nil {
+			fresh := stats.Handshake.After(s.baseline.Handshake) || stats.RX > s.baseline.RX
+			if fresh && !stats.Handshake.IsZero() && age <= 185*time.Second {
+				s.running(now)
+			} else if !now.Before(s.deadline) {
+				s.block(now, stats, "wg_peer_unreachable")
+			} else if !now.Before(s.retryAt) {
+				// wireguard-go rate limits initial requests and retries alike.
+				s.retryAt = now.Add(device.RekeyTimeout)
+				if err := s.backend.RequestHandshake(); err != nil {
+					s.block(now, stats, "wg_peer_unreachable")
+				}
+			}
+		} else if !stats.Handshake.IsZero() && age > 185*time.Second {
+			s.block(now, stats, "wg_handshake_expired")
+		} else if !stats.Handshake.IsZero() {
+			s.running(now)
+		} else if !now.Before(s.deadline) {
+			s.block(now, stats, "wg_handshake_timeout")
+		}
+	case "running":
+		if stats.Handshake.IsZero() || age > 185*time.Second {
+			s.block(now, stats, "wg_handshake_expired")
+			return
+		}
+		if activity && s.pendingSince.IsZero() {
+			s.pendingSince = now
+		}
+		if !s.pendingSince.IsZero() {
+			// RX since the previous tick includes replies that arrived before
+			// the watchdog first observed the corresponding user activity.
+			if stats.RX > previousRX {
+				s.pendingSince = time.Time{}
+			} else if now.Sub(s.pendingSince) >= s.opts.StallTimeout {
+				s.block(now, stats, "wg_peer_unreachable")
+			}
+		}
+	case "blocked":
+		if !stats.Handshake.IsZero() && age <= 185*time.Second && (stats.Handshake.After(s.trippedAt) || age < 30*time.Second && stats.RX > s.trippedRx) {
+			s.running(now)
+		}
+	}
+}
+
+func (s *Supervisor) finishVerify() {
+	if s.verify != nil {
+		close(s.verify)
+		s.verify = nil
+	}
+}
+func (s *Supervisor) running(now time.Time) {
+	s.proxy.ResetKillSwitch()
+	s.pendingSince = time.Time{}
+	s.status.State, s.status.ReasonCode = "running", ""
+	if s.status.StartedAt.IsZero() {
+		s.status.StartedAt = now
+	}
+	s.finishVerify()
+}
+func (s *Supervisor) block(now time.Time, stats PeerStats, reason string) {
+	s.proxy.TripKillSwitch()
+	if s.status.State != "blocked" {
+		s.trippedAt, s.trippedRx = now, stats.RX
+	}
+	s.status.State, s.status.ReasonCode = "blocked", reason
+	s.pendingSince = time.Time{}
+	s.finishVerify()
+}
+
+func (s *Supervisor) Reverify(ctx context.Context) error {
+	s.mu.Lock()
+	if s.status.State == "failed" || s.status.State == "stopped" {
+		s.mu.Unlock()
+		return errors.New("WireGuard tunnel unavailable")
+	}
+	if s.verify == nil {
+		s.proxy.TripKillSwitch()
+		stats, err := s.backend.Stats()
+		if err != nil {
+			s.block(time.Now(), stats, "wg_peer_unreachable")
+			s.mu.Unlock()
 			return nil
 		}
-		select {
-		case <-ctx.Done():
-			return fmt.Errorf("wireproxy listener startup: %w", ctx.Err())
-		case <-done:
-			return errors.New("wireproxy exited during startup")
-		case <-ticker.C:
+		// Prompt an idle peer to produce fresh authenticated evidence.
+		if err := s.backend.RequestHandshake(); err != nil {
+			s.block(time.Now(), stats, "wg_peer_unreachable")
+			s.mu.Unlock()
+			return nil
 		}
+		s.baseline = stats
+		now := time.Now()
+		s.retryAt = now.Add(device.RekeyTimeout)
+		s.deadline = now.Add(s.opts.HandshakeTimeout)
+		s.status.State, s.status.ReasonCode = "starting", "handshaking"
+		s.verify = make(chan struct{})
 	}
+	wait := s.verify
+	s.mu.Unlock()
+	select {
+	case <-wait:
+	case <-ctx.Done():
+	}
+	return ctx.Err()
 }
-
-func (s *Supervisor) probe(ctx context.Context, pid int) bool {
-	if !ownsListener(ctx, pid, s.backend) {
-		return false
-	}
-	dialer := net.Dialer{Timeout: 200 * time.Millisecond}
-	conn, err := dialer.DialContext(ctx, "tcp4", s.backend)
-	if err != nil {
-		return false
-	}
-	defer conn.Close()
-	_ = conn.SetDeadline(time.Now().Add(200 * time.Millisecond))
-	if _, err := conn.Write([]byte{5, 1, 2}); err != nil {
-		return false
-	}
-	var reply [2]byte
-	_, err = io.ReadFull(conn, reply[:])
-	return err == nil && reply == [2]byte{5, 2}
-}
-
 func (s *Supervisor) Stop(ctx context.Context) error {
 	s.mu.Lock()
-	if s.listener != nil {
-		s.listener.Close()
-		s.listener = nil
+	if s.status.State != "stopped" {
+		s.status.State, s.status.ReasonCode = "stopped", ""
+		s.proxy.TripKillSwitch()
+		s.finishVerify()
+		close(s.shutdown)
 	}
-	s.publicEndpoint = ""
-	cmd := s.cmd
-	cancel := s.cancel
-	done := s.done
-	if cmd == nil || cmd.Process == nil || done == nil {
-		if s.state != "failed" {
-			s.state = "stopped"
-		}
-		s.mu.Unlock()
-		return nil
-	}
-	s.state = "stopping"
 	s.mu.Unlock()
-
-	if cancel != nil {
-		cancel()
-	}
-	_ = cmd.Process.Kill()
 	select {
-	case <-done:
+	case <-s.done:
 		return nil
 	case <-ctx.Done():
 		return ctx.Err()
 	}
 }
-
-type Status struct {
-	Endpoint  string    `json:"endpoint,omitempty"`
-	State     string    `json:"state"`
-	LastError string    `json:"last_error,omitempty"`
-	StartedAt time.Time `json:"started_at,omitempty"`
-}
-
-// Done returns nil if the child has already exited.
-func (s *Supervisor) Done() <-chan struct{} {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.done
-}
-
-func (s *Supervisor) Status() Status {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return Status{Endpoint: s.publicEndpoint, State: s.state, LastError: s.lastErr, StartedAt: s.started}
-}
-
-var ErrBinaryUnavailable = errors.New("wireproxy binary is unavailable")
-
-func FindBinary(binary string) (string, error) {
-	if binary == "" {
-		binary = "wireproxy"
-	}
-	path, err := exec.LookPath(binary)
-	if err != nil {
-		return "", ErrBinaryUnavailable
-	}
-	return path, nil
-}
-
-func (s *Supervisor) setFailed(message string) {
-	s.state = "failed"
-	s.lastErr = message
-}
+func (s *Supervisor) Status() Status        { s.mu.Lock(); defer s.mu.Unlock(); return s.status }
+func (s *Supervisor) Done() <-chan struct{} { return s.done }

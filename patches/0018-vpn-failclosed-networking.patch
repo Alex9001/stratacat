@@ -1,0 +1,747 @@
+diff --git a/browser/components/urlbar/UrlbarProviderSearchSuggestions.sys.mjs b/browser/components/urlbar/UrlbarProviderSearchSuggestions.sys.mjs
+index b0b14e1..2362171 100644
+--- a/browser/components/urlbar/UrlbarProviderSearchSuggestions.sys.mjs
++++ b/browser/components/urlbar/UrlbarProviderSearchSuggestions.sys.mjs
+@@ -15,6 +15,10 @@ import {
+ const lazy = {};
+ 
+ ChromeUtils.defineESModuleGetters(lazy, {
++  BrandCatalog: "resource:///modules/brandbrowser/BrandCatalog.sys.mjs",
++  BrandRouter: "resource:///modules/brandbrowser/BrandRouter.sys.mjs",
++  BrandTunnelManager:
++    "resource:///modules/brandbrowser/BrandTunnelManager.sys.mjs",
+   DEFAULT_FORM_HISTORY_PARAM:
+     "moz-src:///toolkit/components/search/SearchSuggestionController.sys.mjs",
+   FormHistory: "resource://gre/modules/FormHistory.sys.mjs",
+@@ -418,6 +422,35 @@ export class UrlbarProviderSearchSuggestions extends UrlbarProvider {
+     // Request maxResults + 1 remote suggestions for the same reason we request
+     // maxResults + 1 form history entries.
+     let allowRemote = this._allowRemoteSuggestions(queryContext, searchString);
++
++    let effectiveUci =
++      queryContext.userContextId > 0 ? Number(queryContext.userContextId) : 0;
++    try {
++      if (!effectiveUci && !queryContext.isPrivate) {
++        const active = lazy.BrandRouter.activeWindowUserContextId(win);
++        effectiveUci = Number(
++          active?.userContextId ?? active?.data ?? active ?? 0
++        );
++      }
++      if (!Number.isInteger(effectiveUci) || effectiveUci < 0) {
++        allowRemote = false;
++        effectiveUci = 0;
++      } else if (effectiveUci >= 6) {
++        const brand = lazy.BrandCatalog.getCachedBrandByContextId(effectiveUci);
++        if (
++          !brand ||
++          !brand.route ||
++          (brand.route.type !== "direct" &&
++            lazy.BrandTunnelManager.getTunnelStatus(brand.uuid) !== "connected")
++        ) {
++          allowRemote = false;
++        }
++      }
++    } catch {
++      // Keep form history available when the context or route is unavailable.
++      allowRemote = false;
++    }
++
+     let maxRemoteResults = allowRemote ? queryContext.maxResults + 1 : 0;
+ 
+     if (allowRemote && this.#shouldFetchTrending(queryContext)) {
+@@ -449,10 +482,11 @@ export class UrlbarProviderSearchSuggestions extends UrlbarProvider {
+       searchString,
+       inPrivateBrowsing: queryContext.isPrivate,
+       engine,
+-      userContextId: queryContext.userContextId,
++      userContextId: effectiveUci,
+       restrictToEngine,
+       dedupeRemoteAndLocal: false,
+-      fetchTrending: this.#shouldFetchTrending(queryContext),
++      fetchTrending:
++        maxRemoteResults > 0 && this.#shouldFetchTrending(queryContext),
+       maxLocalResults,
+       maxRemoteResults,
+     });
+diff --git a/caps/BrandPrivacyPolicy.cpp b/caps/BrandPrivacyPolicy.cpp
+index e456e0a..108fcc5 100644
+--- a/caps/BrandPrivacyPolicy.cpp
++++ b/caps/BrandPrivacyPolicy.cpp
+@@ -21,11 +21,13 @@
+ #include "nsDebug.h"
+ #include "nsTHashMap.h"
+ #include "nsThreadUtils.h"
++#include "prnetdb.h"
+ 
+ namespace mozilla {
+ namespace {
+ 
+ using PrivacyMap = nsTHashMap<uint32_t, BrandPrivacyFlags>;
++constexpr uint32_t kMinBrandContextId = 6;
+ constexpr char kOverrides[] = "stratacat.privacy.overrides";
+ constexpr char kParts[] = "stratacat.privacy.overrideParts";
+ static StaticDataMutex<Maybe<PrivacyMap>> sBrandSettings("BrandPrivacyPolicy");
+@@ -36,6 +38,7 @@ static Atomic<bool, Relaxed> sNativeScreenLockDisabled(false);
+ // Accessed exclusively on the main thread.
+ static bool sObservingBrandPrivacy = false;
+ static void (*sBrandChangeListener)() = nullptr;
++static void (*sWebRtcChangeListener)() = nullptr;
+ 
+ // Accept only the catalog's object-of-objects schema with unescaped ASCII keys
+ // and boolean values. A malformed write never partially replaces the live map.
+@@ -101,6 +104,8 @@ class BrandOverridesReader {
+   }
+ 
+   bool ReadFlags(BrandPrivacyFlags& aFlags) {
++    // Older catalogs omit vpnEnforced, including in empty entries.
++    aFlags.vpnEnforced = true;
+     if (!Take("{")) {
+       return false;
+     }
+@@ -121,6 +126,9 @@ class BrandOverridesReader {
+         {"geoUseNetwork", &BrandPrivacyFlags::geoUseNetwork},
+         {"screenWakeLock", &BrandPrivacyFlags::screenWakeLock},
+         {"videoWakeLock", &BrandPrivacyFlags::videoWakeLock},
++        {"vpnEnforced", &BrandPrivacyFlags::vpnEnforced},
++        {"blockWebRtc", &BrandPrivacyFlags::blockWebRtc},
++        {"blockPrivateNetwork", &BrandPrivacyFlags::blockPrivateNetwork},
+     };
+     do {
+       std::string_view key;
+@@ -190,6 +198,9 @@ void ReadBrandOverrides(const char*, void*) {
+   if (sBrandChangeListener) {
+     sBrandChangeListener();
+   }
++  if (sWebRtcChangeListener) {
++    sWebRtcChangeListener();
++  }
+ }
+ 
+ }  // namespace
+@@ -212,6 +223,11 @@ void BrandPrivacyPolicy::SetChangeListener(void (*aListener)()) {
+   sBrandChangeListener = aListener;
+ }
+ 
++void BrandPrivacyPolicy::SetWebRtcChangeListener(void (*aListener)()) {
++  MOZ_ASSERT(NS_IsMainThread());
++  sWebRtcChangeListener = aListener;
++}
++
+ Maybe<BrandPrivacyFlags> BrandPrivacyPolicy::GetFlags(uint32_t aUserContextId) {
+   if (!aUserContextId) {
+     return Nothing();
+@@ -236,6 +252,63 @@ Maybe<BrandPrivacyFlags> BrandPrivacyPolicy::GetFlags(uint32_t aUserContextId) {
+   return Nothing();
+ }
+ 
++static bool IsPrivateOrLocalIPv4(uint32_t aNetworkOrderIP) {
++  const uint32_t ip = PR_ntohl(aNetworkOrderIP);
++  const uint8_t first = ip >> 24;
++  const uint8_t second = (ip >> 16) & 0xff;
++  return first == 0 || first == 10 || first == 127 || first >= 224 ||
++         (first == 100 && second >= 64 && second <= 127) ||
++         (first == 169 && second == 254) ||
++         (first == 172 && second >= 16 && second <= 31) ||
++         (first == 192 && second == 168) ||
++         (ip >> 8) == 0xc00000 || (ip >> 8) == 0xc00002 ||  // 192.0.{0,2}/24
++         (first == 198 && (second == 18 || second == 19));
++}
++
++bool BrandPrivacyPolicy::IsPrivateOrLocalAddress(const PRNetAddr& aAddr) {
++  if (aAddr.raw.family == PR_AF_INET) {
++    return IsPrivateOrLocalIPv4(aAddr.inet.ip);
++  }
++  if (aAddr.raw.family != PR_AF_INET6) {
++    return true;
++  }
++  const PRIPv6Addr& ip = aAddr.ipv6.ip;
++  if (PR_IsNetAddrType(&aAddr, PR_IpAddrV4Mapped)) {
++    return IsPrivateOrLocalIPv4(ip.pr_s6_addr32[3]);
++  }
++  const bool nat64 = ip.pr_s6_addr32[0] == PR_htonl(0x0064ff9b) &&
++                     !ip.pr_s6_addr32[1] && !ip.pr_s6_addr32[2];
++  const uint32_t prefix = PR_ntohl(ip.pr_s6_addr32[0]) >> 16;
++  return PR_IsNetAddrType(&aAddr, PR_IpAddrAny) ||
++         PR_IsNetAddrType(&aAddr, PR_IpAddrLoopback) || nat64 ||
++         (prefix & 0xfe00) == 0xfc00 || (prefix & 0xffc0) == 0xfe80 ||
++         (prefix & 0xff00) == 0xff00;
++}
++
++bool BrandPrivacyPolicy::MustUseTunnel(uint32_t aUserContextId) {
++  if (aUserContextId < kMinBrandContextId) {
++    return false;
++  }
++  auto flags = GetFlags(aUserContextId);
++  return !flags || flags->vpnEnforced;
++}
++
++bool BrandPrivacyPolicy::ShouldBlockWebRtc(uint32_t aUserContextId) {
++  if (aUserContextId < kMinBrandContextId) {
++    return false;
++  }
++  auto flags = GetFlags(aUserContextId);
++  return !flags || flags->vpnEnforced || flags->blockWebRtc;
++}
++
++bool BrandPrivacyPolicy::ShouldBlockPrivateNetwork(uint32_t aUserContextId) {
++  if (aUserContextId < kMinBrandContextId) {
++    return false;
++  }
++  auto flags = GetFlags(aUserContextId);
++  return !flags || flags->vpnEnforced || flags->blockPrivateNetwork;
++}
++
+ bool BrandPrivacyPolicy::IsFirstPartyIsolated(uint32_t aUserContextId) {
+   auto flags = GetFlags(aUserContextId);
+   return flags ? flags->strictFirstPartyIsolation
+diff --git a/caps/BrandPrivacyPolicy.h b/caps/BrandPrivacyPolicy.h
+index d4917ac..52e99e3 100644
+--- a/caps/BrandPrivacyPolicy.h
++++ b/caps/BrandPrivacyPolicy.h
+@@ -9,6 +9,8 @@
+ 
+ #include "mozilla/Maybe.h"
+ 
++union PRNetAddr;
++
+ namespace mozilla {
+ 
+ struct BrandPrivacyFlags {
+@@ -22,6 +24,9 @@ struct BrandPrivacyFlags {
+   bool geoUseNetwork = false;
+   bool screenWakeLock = false;
+   bool videoWakeLock = true;
++  bool vpnEnforced = true;
++  bool blockWebRtc = false;
++  bool blockPrivateNetwork = false;
+ };
+ 
+ class BrandPrivacyPolicy final {
+@@ -30,6 +35,11 @@ class BrandPrivacyPolicy final {
+   // Notify documents only after publishing a complete replacement snapshot.
+   static void Init();
+   static void SetChangeListener(void (*aListener)());
++  static void SetWebRtcChangeListener(void (*aListener)());
++  static bool IsPrivateOrLocalAddress(const PRNetAddr& aAddr);
++  static bool MustUseTunnel(uint32_t aUserContextId);
++  static bool ShouldBlockWebRtc(uint32_t aUserContextId);
++  static bool ShouldBlockPrivateNetwork(uint32_t aUserContextId);
+   static Maybe<BrandPrivacyFlags> GetFlags(uint32_t aUserContextId);
+   static bool IsFirstPartyIsolated(uint32_t aUserContextId);
+   static bool ShouldMockBeacon(uint32_t aUserContextId);
+diff --git a/dom/media/webrtc/jsapi/PeerConnectionImpl.cpp b/dom/media/webrtc/jsapi/PeerConnectionImpl.cpp
+index 32530d6..e5e3295 100644
+--- a/dom/media/webrtc/jsapi/PeerConnectionImpl.cpp
++++ b/dom/media/webrtc/jsapi/PeerConnectionImpl.cpp
+@@ -8,6 +8,7 @@
+ #include <cstdlib>
+ #include <set>
+ #include <sstream>
++#include <utility>
+ #include <vector>
+ 
+ #include "IPeerConnection.h"
+@@ -28,10 +29,13 @@
+ #include "libwebrtcglue/VideoConduit.h"
+ #include "libwebrtcglue/WebrtcCallWrapper.h"
+ #include "libwebrtcglue/WebrtcEnvironmentWrapper.h"
++#include "mozilla/BrandPrivacyPolicy.h"
++#include "mozilla/ClearOnShutdown.h"
+ #include "mozilla/IceServerParser.h"
+ #include "mozilla/IntegerPrintfMacros.h"
+ #include "mozilla/Sprintf.h"
+ #include "mozilla/StaticPrefs_media.h"
++#include "mozilla/StaticPtr.h"
+ #include "mozilla/glean/DomMediaWebrtcMetrics.h"
+ #include "mozilla/media/MediaUtils.h"
+ #include "nsEffectiveTLDService.h"
+@@ -80,6 +84,7 @@
+ #include "mozilla/PublicSSL.h"
+ #include "mozilla/TimeStamp.h"
+ #include "mozilla/dom/BrowserChild.h"
++#include "mozilla/dom/BrowsingContext.h"
+ #include "mozilla/dom/Document.h"
+ #include "mozilla/dom/Event.h"
+ #include "mozilla/dom/Location.h"
+@@ -436,9 +441,68 @@ PeerConnectionImpl::PeerConnectionImpl(const GlobalObject* aGlobal)
+   mJsConfiguration.mPeerIdentityProvided = false;
+ }
+ 
++// Main-thread only. The registry must not keep a peer connection alive.
++struct LivePeerConnection {
++  PeerConnectionImpl* mPc;
++  uint32_t mUserContextId;
++};
++static StaticAutoPtr<nsTArray<LivePeerConnection>> sLivePeerConnections;
++static bool sLivePeerConnectionsShutdown = false;
++
++static void UntrackPeerConnection(PeerConnectionImpl* aPc) {
++  if (sLivePeerConnections) {
++    sLivePeerConnections->RemoveElementsBy(
++        [aPc](const auto& entry) { return entry.mPc == aPc; });
++  }
++}
++
++static uint32_t GetWindowUserContextId(nsGlobalWindowInner* aWindow) {
++  if (aWindow) {
++    if (Document* doc = aWindow->GetExtantDoc()) {
++      if (auto* principal = doc->NodePrincipal()) {
++        if (uint32_t id = principal->OriginAttributesRef().mUserContextId) {
++          return id;
++        }
++      }
++    }
++    if (auto* context = aWindow->GetBrowsingContext()) {
++      if (uint32_t id = context->OriginAttributesRef().mUserContextId) {
++        return id;
++      }
++    }
++    if (auto* principal = aWindow->GetPrincipal()) {
++      return principal->OriginAttributesRef().mUserContextId;
++    }
++  }
++  return 0;
++}
++
++static void CloseBlockedPeerConnections() {
++  MOZ_ASSERT(NS_IsMainThread());
++  if (!sLivePeerConnections) {
++    return;
++  }
++
++  // Close() mutates the registry. Hold each peer alive across callbacks.
++  using Peer = std::pair<RefPtr<PeerConnectionImpl>, uint32_t>;
++  nsTArray<Peer> peers;
++  for (const auto& entry : *sLivePeerConnections) {
++    peers.AppendElement(Peer{RefPtr{entry.mPc}, entry.mUserContextId});
++  }
++  for (const auto& [pc, capturedUci] : peers) {
++    auto* window = nsGlobalWindowInner::Cast(pc->GetParentObject());
++    if (BrandPrivacyPolicy::ShouldBlockWebRtc(capturedUci) ||
++        BrandPrivacyPolicy::ShouldBlockWebRtc(GetWindowUserContextId(window))) {
++      pc->Close();
++    }
++  }
++}
++
+ PeerConnectionImpl::~PeerConnectionImpl() {
+   MOZ_ASSERT(NS_IsMainThread());
+ 
++  UntrackPeerConnection(this);
++
+   MOZ_ASSERT(!mTransportHandler,
+              "PeerConnection should either be closed, or not initted in the "
+              "first place.");
+@@ -461,6 +525,11 @@ nsresult PeerConnectionImpl::Initialize(PeerConnectionObserver& aObserver,
+ 
+   MOZ_ASSERT(NS_IsMainThread());
+ 
++  const uint32_t uci = GetWindowUserContextId(aWindow);
++  if (BrandPrivacyPolicy::ShouldBlockWebRtc(uci)) {
++    return NS_ERROR_DOM_SECURITY_ERR;
++  }
++
+   mPCObserver = &aObserver;
+ 
+   // Find the STS thread
+@@ -581,6 +650,21 @@ nsresult PeerConnectionImpl::Initialize(PeerConnectionObserver& aObserver,
+   InitLocalAddrs();
+ 
+   PeerConnectionCtx::GetInstance()->AddPeerConnection(mHandle, this);
++  if (!sLivePeerConnectionsShutdown) {
++    if (!sLivePeerConnections) {
++      sLivePeerConnections = new nsTArray<LivePeerConnection>();
++      BrandPrivacyPolicy::SetWebRtcChangeListener(CloseBlockedPeerConnections);
++      RunOnShutdown([] {
++        sLivePeerConnectionsShutdown = true;
++        BrandPrivacyPolicy::SetWebRtcChangeListener(nullptr);
++        sLivePeerConnections = nullptr;
++      });
++    }
++    // RunOnShutdown can invoke the callback immediately during late shutdown.
++    if (sLivePeerConnections) {
++      sLivePeerConnections->AppendElement(LivePeerConnection{this, uci});
++    }
++  }
+ 
+   mGatheringStateChangeListener =
+       mTransportHandler->GetGatheringStateChange().Connect(
+@@ -2391,6 +2475,8 @@ PeerConnectionImpl::Close() {
+     return NS_OK;
+   }
+ 
++  UntrackPeerConnection(this);
++
+   STAMP_TIMECARD(mTimeCard, "Close");
+ 
+   // When ICE completes, we record some telemetry. We do this at the end of the
+@@ -4207,6 +4293,11 @@ void PeerConnectionImpl::InitLocalAddrs() {
+ }
+ 
+ bool PeerConnectionImpl::ShouldForceProxy() const {
++  if (BrandPrivacyPolicy::MustUseTunnel(
++          GetWindowUserContextId(nsGlobalWindowInner::Cast(mWindow)))) {
++    return true;
++  }
++
+   if (Preferences::GetBool("media.peerconnection.ice.proxy_only", false)) {
+     return true;
+   }
+diff --git a/netwerk/base/nsIOService.cpp b/netwerk/base/nsIOService.cpp
+index d605ce9..d44e448 100644
+--- a/netwerk/base/nsIOService.cpp
++++ b/netwerk/base/nsIOService.cpp
+@@ -38,6 +38,7 @@
+ #include "nsThreadUtils.h"
+ #include "WebTransportSessionProxy.h"
+ #include "mozilla/AppShutdown.h"
++#include "mozilla/BrandPrivacyPolicy.h"
+ #include "mozilla/Components.h"
+ #include "mozilla/LoadInfo.h"
+ #include "mozilla/net/NeckoCommon.h"
+@@ -238,6 +239,7 @@ static const char* gCallbackPrefs[] = {
+ };
+ 
+ static const char* gCallbackPrefsForSocketProcess[] = {
++    "stratacat.privacy.",
+     WEBRTC_PREF_PREFIX,
+     NETWORK_DNS_PREF,
+     "media.webrtc.enable_pq_hybrid_kex",
+@@ -299,6 +301,9 @@ nsresult nsIOService::Init() {
+   Preferences::RegisterPrefixCallbacks(nsIOService::PrefsChanged,
+                                        gCallbackPrefs, this);
+   PrefsChanged();
++  if (NS_IsMainThread()) {
++    mozilla::BrandPrivacyPolicy::Init();
++  }
+ 
+   mSocketProcessTopicBlockedList.Insert(
+       nsLiteralCString(NS_XPCOM_WILL_SHUTDOWN_OBSERVER_ID));
+@@ -2147,9 +2152,10 @@ IOServiceProxyCallback::OnProxyAvailable(nsICancelable* request,
+                                          nsresult status) {
+   // Checking proxy status for speculative connect
+   nsAutoCString type;
+-  if (NS_SUCCEEDED(status) && pi && NS_SUCCEEDED(pi->GetType(type)) &&
+-      !type.EqualsLiteral("direct")) {
+-    // proxies dont do speculative connect
++  if (NS_FAILED(status) ||
++      (pi && NS_SUCCEEDED(pi->GetType(type)) &&
++       !type.EqualsLiteral("direct"))) {
++    // Proxies and failed proxy checks skip speculative connect.
+     return NS_OK;
+   }
+ 
+diff --git a/netwerk/base/nsProtocolProxyService.cpp b/netwerk/base/nsProtocolProxyService.cpp
+index c2e989f..ed51b60 100644
+--- a/netwerk/base/nsProtocolProxyService.cpp
++++ b/netwerk/base/nsProtocolProxyService.cpp
+@@ -4,6 +4,7 @@
+ 
+ #include "SimpleChannel.h"
+ #include "mozilla/AutoRestore.h"
++#include "mozilla/BrandPrivacyPolicy.h"
+ 
+ #include "nsProtocolProxyService.h"
+ #include "nsProxyInfo.h"
+@@ -13,6 +14,8 @@
+ #include "nsIProtocolHandler.h"
+ #include "nsIProtocolProxyCallback.h"
+ #include "nsIChannel.h"
++#include "nsILoadInfo.h"
++#include "nsIPrincipal.h"
+ #include "nsICancelable.h"
+ #include "nsDNSService2.h"
+ #include "nsPIDNSService.h"
+@@ -23,6 +26,7 @@
+ #include "nsThreadUtils.h"
+ #include "nsQueryObject.h"
+ #include "nsSOCKSIOLayer.h"
++#include "nsReadableUtils.h"
+ #include "nsString.h"
+ #include "nsNetUtil.h"
+ #include "nsNetCID.h"
+@@ -113,8 +117,50 @@ nsProtocolProxyService::FilterLink::~FilterLink() {
+ 
+ //-----------------------------------------------------------------------------
+ 
+-// Calls onProxyAvailable after making sure we don't pass a nsIProxyInfo
+-// for loopback URLs or URLs that should not use a proxy.
++static void ExtractChannelUserContextId(nsIChannel* aChannel, uint32_t* aOutUci,
++                                        bool* aOutConflict) {
++  *aOutUci = 0;
++  *aOutConflict = false;
++  nsCOMPtr<nsILoadInfo> loadInfo = aChannel->LoadInfo();
++  if (!loadInfo) {
++    return;
++  }
++  *aOutUci = loadInfo->GetOriginAttributes().mUserContextId;
++  auto includePrincipal = [&](nsIPrincipal* aPrincipal) {
++    if (!aPrincipal || aPrincipal->IsSystemPrincipal()) {
++      return;
++    }
++    uint32_t id = aPrincipal->OriginAttributesRef().mUserContextId;
++    if (id) {
++      if (*aOutUci && id != *aOutUci) {
++        *aOutConflict = true;
++      } else {
++        *aOutUci = id;
++      }
++    }
++  };
++  includePrincipal(loadInfo->TriggeringPrincipal());
++  includePrincipal(loadInfo->GetLoadingPrincipal());
++}
++
++static bool IsPrivateOrLocalHost(const nsACString& aHost) {
++  nsAutoCString host(aHost);
++  host.Trim(".", false, true);  // Fully qualified names may end in a dot.
++  if (StringBeginsWith(host, "["_ns) && StringEndsWith(host, "]"_ns)) {
++    host.Cut(0, 1);
++    host.Truncate(host.Length() - 1);
++  }
++  PRNetAddr addr;
++  if (PR_StringToNetAddr(host.get(), &addr) != PR_SUCCESS) {
++    ToLowerCase(host);
++    return !host.Contains('.') || StringEndsWith(host, ".localhost"_ns) ||
++           StringEndsWith(host, ".local"_ns) ||
++           StringEndsWith(host, ".internal"_ns) ||
++           StringEndsWith(host, ".arpa"_ns);
++  }
++  return BrandPrivacyPolicy::IsPrivateOrLocalAddress(addr);
++}
++
+ // static
+ void nsProtocolProxyService::CallOnProxyAvailableCallback(
+     nsProtocolProxyService* aService, nsIProtocolProxyCallback* aCallback,
+@@ -126,9 +172,36 @@ void nsProtocolProxyService::CallOnProxyAvailableCallback(
+     aChannel->GetURI(getter_AddRefs(channelURI));
+   }
+ 
++  bool mustTunnel = false;
++  bool blockPrivate = false;
++  if (channelURI &&
++      (channelURI->SchemeIs("http") || channelURI->SchemeIs("https") ||
++       channelURI->SchemeIs("ws") || channelURI->SchemeIs("wss") ||
++       channelURI->SchemeIs("ftp"))) {
++    uint32_t uci;
++    bool conflict;
++    ExtractChannelUserContextId(aChannel, &uci, &conflict);
++    if (conflict) {
++      aCallback->OnProxyAvailable(aRequest, aChannel, nullptr,
++                                  NS_ERROR_PROXY_CONNECTION_REFUSED);
++      return;
++    }
++    mustTunnel = mozilla::BrandPrivacyPolicy::MustUseTunnel(uci);
++    blockPrivate = mozilla::BrandPrivacyPolicy::ShouldBlockPrivateNetwork(uci);
++    if (blockPrivate) {
++      nsAutoCString host;
++      if (NS_FAILED(channelURI->GetAsciiHost(host)) ||
++          IsPrivateOrLocalHost(host)) {
++        aCallback->OnProxyAvailable(aRequest, aChannel, nullptr,
++                                    NS_ERROR_PROXY_CONNECTION_REFUSED);
++        return;
++      }
++    }
++  }
++
+   // This check makes sure that we don't accidentally proxy loopback URLs if
+   // one of the proxy filters allows it.
+-  if (aProxyInfo && channelURI) {
++  if (!mustTunnel && !blockPrivate && aProxyInfo && channelURI) {
+     nsProtocolInfo info;
+     rv = aService->GetProtocolInfo(channelURI, &info);
+ 
+@@ -138,6 +211,22 @@ void nsProtocolProxyService::CallOnProxyAvailableCallback(
+     }
+   }
+ 
++  if (mustTunnel) {
++    nsCOMPtr<nsProxyInfo> head = do_QueryInterface(aProxyInfo);
++    bool usable = head && NS_SUCCEEDED(aStatus);
++    // GetFailoverForProxy can hand the channel the next entry without
++    // running this callback again.
++    for (nsProxyInfo* pi = head; usable && pi; pi = pi->mNext) {
++      usable = !pi->IsDirect() && !pi->Host().IsEmpty() &&
++               ((pi->Type() != kProxyType_SOCKS &&
++                 pi->Type() != kProxyType_SOCKS4) ||
++                (pi->Flags() & nsIProxyInfo::TRANSPARENT_PROXY_RESOLVES_HOST));
++    }
++    if (!usable) {
++      aProxyInfo = nullptr;
++      aStatus = NS_FAILED(aStatus) ? aStatus : NS_ERROR_PROXY_CONNECTION_REFUSED;
++    }
++  }
+   aCallback->OnProxyAvailable(aRequest, aChannel, aProxyInfo, aStatus);
+ }
+ 
+@@ -2528,24 +2617,7 @@ nsProtocolProxyService::NotifyProxyConfigChangedInternal() {
+ bool nsProtocolProxyService::IsEffectivelyDirect() {
+   MOZ_ASSERT(NS_IsMainThread());
+ 
+-  if (!StaticPrefs::network_proxy_fast_path_system_direct()) {
+-    return false;
+-  }
+-
+-  if (!mFilters.IsEmpty()) {
+-    return false;
+-  }
+-
+-  if (mProxyConfig == PROXYCONFIG_DIRECT) {
+-    return true;
+-  }
+-
+-  if (mProxyConfig == PROXYCONFIG_SYSTEM && mSystemProxySettings) {
+-    bool systemDirect = false;
+-    mSystemProxySettings->GetSystemProxyDirect(&systemDirect);
+-    return systemDirect;
+-  }
+-
++  // Channels need the per-container policy check even before filters register.
+   return false;
+ }
+ 
+diff --git a/netwerk/base/nsSocketTransport2.cpp b/netwerk/base/nsSocketTransport2.cpp
+index f2a8cc3..1df50cb 100644
+--- a/netwerk/base/nsSocketTransport2.cpp
++++ b/netwerk/base/nsSocketTransport2.cpp
+@@ -11,6 +11,7 @@
+ #include "NSSErrorsService.h"
+ #include "NetworkDataCountLayer.h"
+ #include "QuicSocketControl.h"
++#include "mozilla/BrandPrivacyPolicy.h"
+ #include "mozilla/StaticPrefs_network.h"
+ #include "mozilla/SyncRunnable.h"
+ #include "mozilla/glean/NetwerkMetrics.h"
+@@ -1070,10 +1071,17 @@ nsresult nsSocketTransport::ResolveHost() {
+     SOCKET_LOG(("nsSocketTransport %p origin %s doing dns for %s\n", this,
+                 mOriginHost.get(), SocketHost().get()));
+   }
+-  rv =
+-      dns->AsyncResolveNative(SocketHost(), nsIDNSService::RESOLVE_TYPE_DEFAULT,
+-                              dnsFlags, nullptr, this, mSocketTransportService,
+-                              mOriginAttributes, getter_AddRefs(mDNSRequest));
++  // Proxy bootstrap may use local DNS. SOCKS with local destination DNS
++  // also has a proxy host, so keep its destination lookup in the container.
++  nsCOMPtr<nsProxyInfo> proxyInfo = do_QueryInterface(mProxyInfo);
++  const bool resolvingProxy =
++      proxyInfo && !proxyInfo->IsDirect() && !mProxyTransparent &&
++      !mProxyHost.IsEmpty() && SocketHost().Equals(mProxyHost);
++  rv = dns->AsyncResolveNative(
++      SocketHost(), nsIDNSService::RESOLVE_TYPE_DEFAULT, dnsFlags, nullptr,
++      this, mSocketTransportService,
++      resolvingProxy ? OriginAttributes() : mOriginAttributes,
++      getter_AddRefs(mDNSRequest));
+ 
+   if (NS_SUCCEEDED(rv)) {
+     SOCKET_LOG(("  advancing to STATE_RESOLVING\n"));
+@@ -1291,6 +1299,24 @@ nsresult nsSocketTransport::InitiateSocket() {
+     return NS_ERROR_ABORT;
+   }
+ 
++  const uint32_t uci = mOriginAttributes.mUserContextId;
++  if (mozilla::BrandPrivacyPolicy::MustUseTunnel(uci)) {
++    nsAutoCString type;
++    if (!mProxyInfo || mProxyHost.IsEmpty() ||
++        NS_FAILED(mProxyInfo->GetType(type)) || type.EqualsLiteral("direct") ||
++        (mProxyTransparent && !mProxyTransparentResolvesHost) ||
++        (mProxyHost.EqualsLiteral("127.0.0.1") && mProxyPort == 1)) {
++      return NS_ERROR_PROXY_CONNECTION_REFUSED;
++    }
++  } else if ((!mProxyInfo || mProxyHost.IsEmpty()) &&
++             mozilla::BrandPrivacyPolicy::ShouldBlockPrivateNetwork(uci)) {
++    PRNetAddr addr;
++    NetAddrToPRNetAddr(&mNetAddr, &addr);
++    if (mozilla::BrandPrivacyPolicy::IsPrivateOrLocalAddress(addr)) {
++      return NS_ERROR_CONNECTION_REFUSED;
++    }
++  }
++
+   // Since https://github.com/whatwg/fetch/pull/1763,
+   // we need to disable access to 0.0.0.0 for non-test purposes
+   if (mNetAddr.IsIPAddrAny() && !mProxyTransparentResolvesHost) {
+diff --git a/netwerk/dns/nsDNSService2.cpp b/netwerk/dns/nsDNSService2.cpp
+index 2e62b2a..b92e095 100644
+--- a/netwerk/dns/nsDNSService2.cpp
++++ b/netwerk/dns/nsDNSService2.cpp
+@@ -34,6 +34,7 @@
+ #include "DNSAdditionalInfo.h"
+ #include "TRRService.h"
+ 
++#include "mozilla/BrandPrivacyPolicy.h"
+ #include "mozilla/ClearOnShutdown.h"
+ #include "mozilla/net/NeckoCommon.h"
+ #include "mozilla/net/ChildDNSService.h"
+@@ -1053,6 +1054,17 @@ nsresult nsDNSService::AsyncResolveInternal(
+     return NS_ERROR_INVALID_ARG;
+   }
+ 
++  const bool mustTunnel = mozilla::BrandPrivacyPolicy::MustUseTunnel(
++      aOriginAttributes.mUserContextId);
++  if (mustTunnel) {
++    PRNetAddr addr;
++    if (type != nsIDNSService::RESOLVE_TYPE_DEFAULT ||
++        PR_StringToNetAddr(PromiseFlatCString(aHostname).get(), &addr) !=
++            PR_SUCCESS) {
++      return NS_ERROR_UNKNOWN_PROXY_HOST;
++    }
++  }
++
+   if (DNSForbiddenByActiveProxy(aHostname, flags)) {
+     // nsHostResolver returns NS_ERROR_UNKNOWN_HOST for lots of reasons.
+     // We use a different error code to differentiate this failure and to make
+@@ -1066,6 +1078,12 @@ nsresult nsDNSService::AsyncResolveInternal(
+     return rv;
+   }
+ 
++  // A DNS override can rewrite an accepted literal to a hostname.
++  if (mustTunnel &&
++      !hostname.Equals(aHostname, nsCaseInsensitiveCStringComparator)) {
++    return NS_ERROR_UNKNOWN_PROXY_HOST;
++  }
++
+   if (GetOffline() && (!StaticPrefs::network_dns_offline_localhost() ||
+                        !hostname.LowerCaseEqualsASCII("localhost"))) {
+     flags |= RESOLVE_OFFLINE;
+@@ -1279,6 +1297,16 @@ nsresult nsDNSService::ResolveInternal(
+     flags |= RESOLVE_OFFLINE;
+   }
+ 
++  if (mozilla::BrandPrivacyPolicy::MustUseTunnel(
++          aOriginAttributes.mUserContextId)) {
++    PRNetAddr addr;
++    if (!hostname.Equals(aHostname, nsCaseInsensitiveCStringComparator) ||
++        PR_StringToNetAddr(PromiseFlatCString(aHostname).get(), &addr) !=
++            PR_SUCCESS) {
++      return NS_ERROR_UNKNOWN_PROXY_HOST;
++    }
++  }
++
+   if (DNSForbiddenByActiveProxy(aHostname, flags)) {
+     return NS_ERROR_UNKNOWN_PROXY_HOST;
+   }
+diff --git a/dom/media/PeerConnection.sys.mjs b/dom/media/PeerConnection.sys.mjs
+index 3c96498..435b5ad 100644
+--- a/dom/media/PeerConnection.sys.mjs
++++ b/dom/media/PeerConnection.sys.mjs
+@@ -570,7 +570,20 @@ export class RTCPeerConnection {
+     // Add a reference to the PeerConnection to global list (before init).
+     _globalPCList.addPC(this);
+ 
+-    this._pc.initialize(observer, this._win);
++    try {
++      this._pc.initialize(observer, this._win);
++    } catch (e) {
++      if (
++        e?.result === Cr.NS_ERROR_DOM_SECURITY_ERR ||
++        e?.name === "SecurityError"
++      ) {
++        throw new this._win.DOMException(
++          "WebRTC is disabled for this profile",
++          "SecurityError"
++        );
++      }
++      throw this._cloneExceptionInto(e, this._win);
++    }
+ 
+     this.setConfiguration(rtcConfig);
+ 

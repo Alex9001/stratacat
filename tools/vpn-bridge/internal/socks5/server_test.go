@@ -7,7 +7,9 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/netip"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -408,5 +410,90 @@ func TestSessionLimitAndRelayIdleTimeout(t *testing.T) {
 	_ = first.SetReadDeadline(time.Now().Add(2 * time.Second))
 	if _, err := first.Read(one[:]); !errors.Is(err, io.EOF) {
 		t.Fatalf("idle relay: %v", err)
+	}
+}
+
+func TestHardenedConnectPolicy(t *testing.T) {
+	if _, err := New(Config{RequireCustomDialer: true}); err == nil {
+		t.Fatal("accepted host dialer fallback")
+	}
+	for _, ip := range []string{"127.1.2.3", "::1", "::ffff:192.168.1.2", "100.67.5.2", "64:ff9b::a00:1", "fe80::1%tun0", "0.0.3.1", "ff01::1"} {
+		if !IsBlockedDestinationAddr(netip.MustParseAddr(ip)) {
+			t.Errorf("allowed %s", ip)
+		}
+	}
+	for _, host := range []string{"", "single", "x.local", "LOCALHOST.", "localhost..", "a.local..", "x.localhost", "x.INTERNAL.", "in-addr.arpa"} {
+		if !IsBlockedDestinationHost(host) {
+			t.Errorf("allowed %s", host)
+		}
+	}
+	for _, tt := range []struct {
+		host  string
+		ips   []string
+		reply byte
+	}{
+		{"name.example", []string{"1.1.1.1", "::ffff:10.1.2.3"}, repConnectionNotAllowed},
+		{"name.example", []string{"2606:4700::1111"}, repNetworkUnreachable},
+		{"name.example", nil, repNetworkUnreachable},
+		{"x.local", nil, repConnectionNotAllowed},
+		{"name.example", []string{"1.1.1.1"}, repSucceeded},
+	} {
+		dialer := &recordingDialer{}
+		calls := atomic.Int32{}
+		_, listener := startSOCKSServer(t, Config{RequireCustomDialer: true, AllowIPv4: true, DialContext: dialer.DialContext, Resolve: func(context.Context, string) ([]netip.Addr, error) {
+			if calls.Add(1) != 1 {
+				return []netip.Addr{netip.MustParseAddr("127.0.0.1")}, nil
+			}
+			var ret []netip.Addr
+			for _, s := range tt.ips {
+				ret = append(ret, netip.MustParseAddr(s))
+			}
+			return ret, nil
+		}})
+		c := listener.dial(t)
+		socksHandshake(t, c, "", "", false)
+		if got := socksConnectDomain(t, c, tt.host, 443)[1]; got != tt.reply {
+			t.Fatalf("%s %v: %d", tt.host, tt.ips, got)
+		}
+		if tt.reply == repSucceeded && (dialer.Address() != "1.1.1.1:443" || calls.Load() != 1) {
+			t.Fatal("destination was not pinned")
+		}
+		if tt.reply != repSucceeded && dialer.Address() != "" {
+			t.Fatal("rejected destination reached dialer")
+		}
+	}
+}
+
+func TestHardenedLiteralsAndActivity(t *testing.T) {
+	var calls atomic.Int32
+	_, listener := startSOCKSServer(t, Config{RequireCustomDialer: true, DialContext: echoDialer{}.DialContext, AllowIPv4: true, OnUserActivity: func() { calls.Add(1) }})
+	for _, ip := range []string{"127.0.0.1", "10.0.0.1", "::ffff:192.168.1.3", "2606:4700::1", "8.8.8.8"} {
+		c := listener.dial(t)
+		socksHandshake(t, c, "", "", false)
+		addr := netip.MustParseAddr(ip)
+		typ := byte(atypIPv4)
+		if addr.Is6() {
+			typ = atypIPv6
+		}
+		req := append([]byte{Version, cmdConnect, 0, typ}, addr.AsSlice()...)
+		writeAll(t, c, append(req, 0, 53))
+		got := readExactly(t, c, 10)[1]
+		want := byte(repConnectionNotAllowed)
+		if ip == "2606:4700::1" {
+			want = repNetworkUnreachable
+		}
+		if ip == "8.8.8.8" {
+			want = repSucceeded
+		}
+		if got != want {
+			t.Fatalf("%s reply %d, want %d", ip, got, want)
+		}
+		if got == repSucceeded {
+			writeAll(t, c, []byte("x"))
+			readExactly(t, c, 1)
+		}
+	}
+	if calls.Load() != 2 {
+		t.Fatalf("user activity calls = %d", calls.Load())
 	}
 }

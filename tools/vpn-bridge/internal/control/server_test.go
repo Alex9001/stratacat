@@ -194,6 +194,10 @@ func TestControlServerTunnelLifecycleEndpoints(t *testing.T) {
 	if status != http.StatusOK || !strings.Contains(string(body), "vpn1") {
 		t.Fatalf("status endpoint = %d %s", status, body)
 	}
+	status, body = doJSON(t, client, http.MethodPost, "/tunnels/vpn1/reverify", nil, testToken)
+	if status != http.StatusOK || !strings.Contains(string(body), `"id":"vpn1"`) {
+		t.Fatalf("reverify: %d %s", status, body)
+	}
 	status, body = doJSON(t, client, http.MethodPost, "/tunnels/vpn1/stop", nil, testToken)
 	if status != http.StatusOK || !strings.Contains(string(body), `"state":"stopped"`) {
 		t.Fatalf("stop status/body = %d %s", status, body)
@@ -543,4 +547,8 @@ func TestJSONEnvelopeLimit(t *testing.T) {
 			t.Errorf("%d byte envelope: HTTP %d, want %d", len(tc.body), response.Code, tc.want)
 		}
 	}
+}
+
+func (f *fakeController) ReverifyTunnel(ctx context.Context, id string) (Tunnel, error) {
+	return f.TunnelStatus(ctx, id)
 }

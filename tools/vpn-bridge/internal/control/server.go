@@ -22,6 +22,7 @@ const maxRequestBody = 2 << 20
 type Controller interface {
 	ListTunnels(ctx context.Context) []Tunnel
 	StartTunnel(ctx context.Context, req StartTunnelRequest) (Tunnel, error)
+	ReverifyTunnel(ctx context.Context, id string) (Tunnel, error)
 	RestartTunnel(ctx context.Context, id string) (Tunnel, error)
 	StopTunnel(ctx context.Context, id string) (Tunnel, error)
 	TunnelStatus(ctx context.Context, id string) (Tunnel, error)
@@ -72,7 +73,7 @@ func NewServer(cfg ServerConfig, controller Controller) (*Server, error) {
 		Handler:           mux,
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       10 * time.Second,
-		WriteTimeout:      10 * time.Second,
+		WriteTimeout:      20 * time.Second,
 		IdleTimeout:       30 * time.Second,
 		MaxHeaderBytes:    32 * 1024,
 	}
@@ -329,7 +330,7 @@ func (s *Server) handleStartTunnel(w http.ResponseWriter, r *http.Request) {
 	}
 	tunnel, err := s.controller.StartTunnel(r.Context(), req)
 	if err != nil {
-		writeError(w, statusForControllerError(err), safeError(err))
+		writeJSON(w, statusForControllerError(err), errorResponse{Error: safeError(err), ReasonCode: reasonCode(err)})
 		return
 	}
 	writeJSON(w, http.StatusOK, tunnel)
@@ -379,7 +380,7 @@ func (s *Server) handleTunnelByID(w http.ResponseWriter, r *http.Request) {
 				tunnel, err = s.controller.TunnelStatus(r.Context(), action.ID)
 			}
 			if err != nil {
-				writeError(w, statusForControllerError(err), safeError(err))
+				writeJSON(w, statusForControllerError(err), errorResponse{Error: safeError(err), ReasonCode: reasonCode(err)})
 				return
 			}
 			writeJSON(w, http.StatusOK, tunnel)
@@ -392,7 +393,7 @@ func (s *Server) handleTunnelByID(w http.ResponseWriter, r *http.Request) {
 	}
 	if r.Method == http.MethodDelete && len(parts) == 1 {
 		if err := s.controller.DeleteTunnel(r.Context(), id); err != nil {
-			writeError(w, statusForControllerError(err), safeError(err))
+			writeJSON(w, statusForControllerError(err), errorResponse{Error: safeError(err), ReasonCode: reasonCode(err)})
 			return
 		}
 		w.WriteHeader(http.StatusNoContent)
@@ -401,7 +402,7 @@ func (s *Server) handleTunnelByID(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodGet && (len(parts) == 1 || (len(parts) == 2 && parts[1] == "status")) {
 		tunnel, err := s.controller.TunnelStatus(r.Context(), id)
 		if err != nil {
-			writeError(w, statusForControllerError(err), safeError(err))
+			writeJSON(w, statusForControllerError(err), errorResponse{Error: safeError(err), ReasonCode: reasonCode(err)})
 			return
 		}
 		writeJSON(w, http.StatusOK, tunnel)
@@ -410,16 +411,20 @@ func (s *Server) handleTunnelByID(w http.ResponseWriter, r *http.Request) {
 	if len(parts) == 2 && parts[1] == "stop" && r.Method == http.MethodPost {
 		tunnel, err := s.controller.StopTunnel(r.Context(), id)
 		if err != nil {
-			writeError(w, statusForControllerError(err), safeError(err))
+			writeJSON(w, statusForControllerError(err), errorResponse{Error: safeError(err), ReasonCode: reasonCode(err)})
 			return
 		}
 		writeJSON(w, http.StatusOK, tunnel)
 		return
 	}
-	if len(parts) == 2 && parts[1] == "start" && r.Method == http.MethodPost {
-		tunnel, err := s.controller.RestartTunnel(r.Context(), id)
+	if len(parts) == 2 && (parts[1] == "start" || parts[1] == "reverify") && r.Method == http.MethodPost {
+		action := s.controller.RestartTunnel
+		if parts[1] == "reverify" {
+			action = s.controller.ReverifyTunnel
+		}
+		tunnel, err := action(r.Context(), id)
 		if err != nil {
-			writeError(w, statusForControllerError(err), safeError(err))
+			writeJSON(w, statusForControllerError(err), errorResponse{Error: safeError(err), ReasonCode: reasonCode(err)})
 			return
 		}
 		writeJSON(w, http.StatusOK, tunnel)
@@ -442,7 +447,7 @@ func (s *Server) handleValidate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := s.controller.ValidateTunnel(r.Context(), req); err != nil {
-		writeJSON(w, http.StatusOK, ValidateResponse{Valid: false, Error: safeError(err)})
+		writeJSON(w, http.StatusOK, ValidateResponse{Valid: false, Error: safeError(err), ReasonCode: reasonCode(err)})
 		return
 	}
 	writeJSON(w, http.StatusOK, ValidateResponse{Valid: true})

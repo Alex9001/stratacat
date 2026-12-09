@@ -35,8 +35,6 @@ func run(args []string, stdout, stderr io.Writer) int {
 	switch args[0] {
 	case "validate":
 		err = runValidate(args[1:], stdout)
-	case "generate-wireproxy":
-		err = runGenerateWireproxy(args[1:], stdout)
 	case "serve-control":
 		err = runServeControl(args[1:], stdout, stderr)
 	case "_netns-socks":
@@ -60,7 +58,6 @@ func usage(w io.Writer) {
 
 Usage:
   stratacat-vpn-bridge validate -type wireguard|openvpn -config PATH
-  stratacat-vpn-bridge generate-wireproxy -config PATH -output PATH [-print-credentials]
   stratacat-vpn-bridge serve-control [-addr 127.0.0.1:PORT | -socket PATH] -token-file PATH [-workdir DIR]
   stratacat-vpn-bridge version
 
@@ -104,7 +101,7 @@ func runValidate(args []string, stdout io.Writer) error {
 		return fmt.Errorf("read config: %w", err)
 	}
 	switch strings.ToLower(*typeName) {
-	case "wireguard", "wireproxy", "wg":
+	case "wireguard", "wg":
 		_, err = wireguard.Parse(data)
 	case "openvpn", "ovpn":
 		_, err = openvpn.ParseWithOptions(data, openvpn.ValidateOptions{AllowDangerous: allowDangerous})
@@ -117,44 +114,6 @@ func runValidate(args []string, stdout io.Writer) error {
 	return json.NewEncoder(stdout).Encode(map[string]any{"valid": true, "type": strings.ToLower(*typeName)})
 }
 
-func runGenerateWireproxy(args []string, stdout io.Writer) error {
-	fs := flag.NewFlagSet("generate-wireproxy", flag.ContinueOnError)
-	fs.SetOutput(io.Discard)
-	configPath := fs.String("config", "", "WireGuard configuration path")
-	outputPath := fs.String("output", "", "wireproxy output path")
-	printCredentials := fs.Bool("print-credentials", false, "print generated SOCKS5 credentials")
-	if err := fs.Parse(args); err != nil {
-		return err
-	}
-	if *configPath == "" || *outputPath == "" {
-		return errors.New("generate-wireproxy requires -config and -output")
-	}
-	data, err := os.ReadFile(*configPath)
-	if err != nil {
-		return fmt.Errorf("read config: %w", err)
-	}
-	cfg, err := wireguard.Parse(data)
-	if err != nil {
-		return err
-	}
-	generated, err := wireguard.Generate(cfg, wireguard.GenerateOptions{})
-	if err != nil {
-		return err
-	}
-	if err := wireguard.WriteFile(*outputPath, generated); err != nil {
-		return err
-	}
-	response := map[string]any{
-		"output":       *outputPath,
-		"bind_address": generated.BindAddress,
-	}
-	if *printCredentials {
-		response["username"] = generated.Username
-		response["password"] = generated.Password
-	}
-	return json.NewEncoder(stdout).Encode(response)
-}
-
 func runServeControl(args []string, stdout, stderr io.Writer) error {
 	fs := flag.NewFlagSet("serve-control", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
@@ -163,7 +122,6 @@ func runServeControl(args []string, stdout, stderr io.Writer) error {
 	token := fs.String("token", "", "bearer token (prefer -token-file or environment)")
 	tokenFile := fs.String("token-file", "", "file containing bearer token")
 	workdir := fs.String("workdir", "", "runtime work directory")
-	wireproxyPath := fs.String("wireproxy", "wireproxy", "wireproxy binary")
 	openvpnPath := fs.String("openvpn", "openvpn", "openvpn binary")
 	ipPath := fs.String("ip", "ip", "ip binary")
 	var openvpnAllowDangerous stringListFlag
@@ -193,7 +151,6 @@ func runServeControl(args []string, stdout, stderr io.Writer) error {
 	}
 	manager, err := control.NewManager(control.ManagerConfig{
 		WorkDir:               *workdir,
-		WireproxyPath:         *wireproxyPath,
 		OpenVPNPath:           *openvpnPath,
 		IPPath:                *ipPath,
 		OpenVPNAllowDangerous: openvpnAllowDangerous,

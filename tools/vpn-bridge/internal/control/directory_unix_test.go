@@ -3,14 +3,9 @@
 package control
 
 import (
-	"context"
-	"errors"
-	"net"
 	"os"
 	"path/filepath"
 	"runtime"
-	"strings"
-	"syscall"
 	"testing"
 )
 
@@ -57,41 +52,5 @@ func TestRejectUnsafeAncestor(t *testing.T) {
 			dir.file.Close()
 			t.Fatal("accepted a user-owned ancestor symlink")
 		}
-	}
-}
-
-func TestWireproxyChildReceivesCanonicalPath(t *testing.T) {
-	listener, err := net.Listen("tcp4", "127.0.0.1:0")
-	if errors.Is(err, syscall.EPERM) || errors.Is(err, syscall.EACCES) {
-		t.Skip(err)
-	}
-	if err != nil {
-		t.Fatal(err)
-	}
-	listener.Close()
-	dir := t.TempDir()
-	binary := filepath.Join(dir, "test-wireproxy")
-	capture := filepath.Join(dir, "argv")
-	t.Setenv("BRIDGE_TEST_CAPTURE", capture)
-	if err := os.WriteFile(binary, []byte("#!/bin/sh\ntest -r \"$2\" && printf '%s' \"$2\" > \"$BRIDGE_TEST_CAPTURE\"\n"), 0700); err != nil {
-		t.Fatal(err)
-	}
-	manager, err := NewManager(ManagerConfig{WorkDir: dir, WireproxyPath: binary})
-	if err != nil {
-		t.Fatal(err)
-	}
-	ctx := context.Background()
-	defer manager.Close(ctx)
-	_, err = manager.StartTunnel(ctx, StartTunnelRequest{ID: "wg", Type: "wireguard", Config: validWireGuardForManager()})
-	if err != nil {
-		t.Fatal(err)
-	}
-	path, err := os.ReadFile(capture)
-	if err != nil {
-		t.Fatal(err)
-	}
-	root, err := filepath.EvalSymlinks(dir)
-	if err != nil || string(path) != filepath.Join(root, "wg.wireproxy.conf") || strings.HasPrefix(string(path), "/proc/") {
-		t.Fatalf("unexpected child path %q (%v)", path, err)
 	}
 }

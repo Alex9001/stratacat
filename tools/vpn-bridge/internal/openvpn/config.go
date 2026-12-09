@@ -206,6 +206,8 @@ func parseStructure(data []byte) (*Config, error) {
 	return cfg, nil
 }
 
+var ErrSplitTunnel = errors.New("split tunneling is unsupported")
+
 func validate(cfg *Config, opts ValidateOptions) error {
 	allowed := make(map[string]struct{}, len(opts.AllowDangerous))
 	for _, name := range opts.AllowDangerous {
@@ -238,6 +240,18 @@ func validate(cfg *Config, opts ValidateOptions) error {
 		}
 
 		switch name {
+		case "route-nopull", "redirect-private":
+			return fmt.Errorf("line %d: %w", directive.Line, ErrSplitTunnel)
+		case "pull-filter":
+			if len(directive.Args) != 2 {
+				return fmt.Errorf("line %d: invalid pull-filter", directive.Line)
+			}
+			pattern := strings.ToLower(strings.TrimSpace(directive.Args[1]))
+			for _, target := range []string{"redirect-gateway", "route", "route-ipv6", "dhcp-option"} {
+				if strings.HasPrefix(target, pattern) || strings.HasPrefix(pattern, target) {
+					return fmt.Errorf("line %d: %w", directive.Line, ErrSplitTunnel)
+				}
+			}
 		case "client", "tls-client":
 			if len(directive.Args) != 0 {
 				return fmt.Errorf("line %d: client mode takes no arguments", directive.Line)
@@ -262,6 +276,18 @@ func validate(cfg *Config, opts ValidateOptions) error {
 				return err
 			}
 			remotes = true
+		case "dhcp-option":
+			if len(directive.Args) > 0 && strings.EqualFold(directive.Args[0], "DNS") {
+				if len(directive.Args) != 2 {
+					return fmt.Errorf("line %d: dhcp-option DNS requires one address", directive.Line)
+				}
+				ip, err := netip.ParseAddr(directive.Args[1])
+				if err != nil || !validTunnelIP(ip) {
+					return fmt.Errorf("line %d: invalid DNS server address", directive.Line)
+				}
+				directive.Args[0] = "DNS"
+				directive.Args[1] = ip.Unmap().String()
+			}
 		case "auth-user-pass":
 			if len(directive.Args) != 0 {
 				return fmt.Errorf("line %d: external credential files are forbidden", directive.Line)
@@ -289,6 +315,14 @@ func validate(cfg *Config, opts ValidateOptions) error {
 		return errors.New("openvpn config is missing CA or PKCS#12 TLS material")
 	}
 	return nil
+}
+
+func validTunnelIP(ip netip.Addr) bool {
+	if ip.Zone() != "" {
+		return false
+	}
+	ip = ip.Unmap()
+	return ip.IsGlobalUnicast() && !(ip.Is4() && ip.As4()[0] == 0)
 }
 
 func validateRemote(d Directive) error {
@@ -450,6 +484,9 @@ func Sanitize(cfg *Config) ([]byte, error) {
 	for _, entry := range cfg.entries {
 		if entry.directive {
 			directive := cfg.Directives[entry.index]
+			if directive.Name == "persist-tun" {
+				continue
+			}
 			out.WriteString(formatDirective(directive))
 			out.WriteByte('\n')
 		} else {
@@ -547,4 +584,20 @@ func IsDangerousDirective(name string) bool {
 	}
 	_, ok := dangerousDirectives[name]
 	return ok
+}
+
+// WriteManaged leaves ping supervision to the command line.
+func WriteManaged(path string, cfg *Config) error {
+	profile := *cfg
+	profile.entries = nil
+	for _, entry := range cfg.entries {
+		if entry.directive {
+			switch cfg.Directives[entry.index].Name {
+			case "ping", "ping-restart", "ping-exit", "keepalive", "remote-random-hostname":
+				continue
+			}
+		}
+		profile.entries = append(profile.entries, entry)
+	}
+	return WriteSanitized(path, &profile)
 }
