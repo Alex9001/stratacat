@@ -23,3 +23,10 @@ else
     MOZ_BUILD_DATE="${MOZ_BUILD_DATE:-$(date +%Y%m%d%H%M%S)}" run_mach build
     rm -f -- "$browser_dir/.purgecaches"
 fi
+
+pointer=$(latest_build_pointer)
+mkdir -p -- "$(dirname -- "$pointer")"
+tmp_pointer=$(mktemp "$pointer.XXXXXXXX")
+trap 'rm -f -- "$tmp_pointer"' EXIT
+printf '%s\n' "$obj_dir" > "$tmp_pointer"
+mv -fT -- "$tmp_pointer" "$pointer"

@@ -122,7 +122,7 @@ function compactTree(root) {
     }
     const name = node.name || node.text;
     const line = [node.ref, `[${node.role}]`, name && JSON.stringify(name)];
-    if (node.value != null) {
+    if (node.value != null && !node.value_redacted && node.input_type !== "password") {
       line.push("val=" + JSON.stringify(node.value));
     }
     for (const flag of ["checked", "disabled", "selected", "expanded"]) {

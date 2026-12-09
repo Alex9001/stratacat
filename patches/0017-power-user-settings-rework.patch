@@ -405,7 +405,15 @@ index 8d04127..023e6dc 100644
                },
              ],
            },
-@@ -1310,135 +1433,6 @@ SettingGroupManager.registerGroups({
+@@ -1275,7 +1398,6 @@ SettingGroupManager.registerGroups({
+     ],
+   },
+   etpReset: {
+-    inProgress: true,
+     headingLevel: 2,
+     l10nId: "preferences-etp-reset",
+     items: [
+@@ -1310,135 +1432,6 @@ SettingGroupManager.registerGroups({
        },
      ],
    },
@@ -541,7 +549,7 @@ index 8d04127..023e6dc 100644
    connectionLink: {
      subcategory: "netsettings",
      l10nId: "preferences-connection-link-section",
-@@ -1453,6 +1447,7 @@ SettingGroupManager.registerGroups({
+@@ -1453,6 +1446,7 @@ SettingGroupManager.registerGroups({
      ],
    },
    ipprotection: {
@@ -549,7 +557,7 @@ index 8d04127..023e6dc 100644
      subcategory: "vpn",
      l10nId: "ip-protection-description-1",
      headingLevel: 2,
-@@ -3657,14 +3652,6 @@ Preferences.addSetting({
+@@ -3657,14 +3651,6 @@ Preferences.addSetting({
    },
  });
  
@@ -1225,7 +1233,7 @@ index ede330c..4b70a9f 100644
      module: "chrome://browser/content/preferences/config/aiFeatures.mjs",
    },
    passwordsAutofill: {
-@@ -386,15 +358,16 @@ const CONFIG_PANES = Object.freeze({
+@@ -386,15 +358,17 @@ const CONFIG_PANES = Object.freeze({
      l10nId: "pane-privacy-section",
      iconSrc: "chrome://browser/skin/preferences/category-privacy-security.svg",
      groupIds: [
@@ -1237,6 +1245,7 @@ index ede330c..4b70a9f 100644
 -      "history2",
 +      "brandWebsitePrivacy",
 +      "etpAdvanced",
++      "etpReset",
        "nonTechnicalPrivacy2",
 -      "dnsOverHttps",
 -      "connectionLink",
@@ -1250,7 +1259,7 @@ index ede330c..4b70a9f 100644
      ],
      module: "chrome://browser/content/preferences/config/privacy.mjs",
      replaces: "privacy",
-@@ -406,6 +379,7 @@ const CONFIG_PANES = Object.freeze({
+@@ -406,6 +380,7 @@ const CONFIG_PANES = Object.freeze({
        "searchShortcuts",
        "searchSuggestions",
        "firefoxSuggest",
@@ -1258,7 +1267,7 @@ index ede330c..4b70a9f 100644
      ],
      iconSrc: "chrome://browser/skin/preferences/category-search.svg",
      module: "chrome://browser/content/preferences/config/search.mjs",
-@@ -414,21 +388,17 @@ const CONFIG_PANES = Object.freeze({
+@@ -414,21 +389,17 @@ const CONFIG_PANES = Object.freeze({
    sync: {
      l10nId: "account-sync-section",
      iconSrc: "chrome://browser/skin/fxa/avatar-empty.svg",
@@ -1284,7 +1293,7 @@ index ede330c..4b70a9f 100644
      replaces: "moreFromMozilla",
    },
    tabsBrowsing: {
-@@ -513,6 +483,15 @@ function init_all() {
+@@ -513,6 +484,15 @@ function init_all() {
      /** @type {HTMLElement} */ (document.querySelector(".main-content"))
    );
  
@@ -1300,7 +1309,7 @@ index ede330c..4b70a9f 100644
    let redesignEnabled = srdSectionPrefs.all;
  
    if (!redesignEnabled) {
-@@ -536,47 +515,51 @@ function init_all() {
+@@ -536,47 +516,51 @@ function init_all() {
        );
    }
  
@@ -1379,7 +1388,7 @@ index ede330c..4b70a9f 100644
    }
  
    gSearchResultsPane.init();
-@@ -652,9 +635,9 @@ async function gotoPref(
+@@ -652,9 +636,9 @@ async function gotoPref(
    let redesignEnabled = srdSectionPrefs.all;
    let categories = document.getElementById("categories");
    const kDefaultCategoryInternalName = redesignEnabled
@@ -1391,7 +1400,7 @@ index ede330c..4b70a9f 100644
    let hash = document.location.hash;
    let category = aCategory || hash.substring(1) || kDefaultCategoryInternalName;
  
-@@ -677,6 +660,25 @@ async function gotoPref(
+@@ -677,6 +661,25 @@ async function gotoPref(
    }
  
    category = friendlyPrefCategoryNameToInternalName(category);
@@ -1417,7 +1426,7 @@ index ede330c..4b70a9f 100644
    if (category != "paneSearchResults") {
      gSearchResultsPane.query = null;
      gSearchResultsPane.searchInput.value = "";
-@@ -929,7 +931,7 @@ function spotlight(subcategory, category) {
+@@ -929,7 +932,7 @@ function spotlight(subcategory, category) {
  
  function scrollAndHighlight(subcategory) {
    let elements = document.querySelectorAll(

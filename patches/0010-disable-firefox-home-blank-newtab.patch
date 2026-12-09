@@ -43,80 +43,82 @@
        //
 --- a/browser/extensions/newtab/lib/AboutPreferences.sys.mjs
 +++ b/browser/extensions/newtab/lib/AboutPreferences.sys.mjs
-@@ -481,6 +481,9 @@
+@@ -481,6 +481,17 @@
    /** @param {Window} window */
    _setupHomepageGroup(window) {
      const { Preferences } = window;
-+    const firefoxHomeDisabled =
++    const firefoxHomeDisabled = () =>
 +      Services.prefs.prefIsLocked("browser.newtabpage.enabled") &&
 +      !Services.prefs.getBoolPref("browser.newtabpage.enabled", true);
++    const builtinOptionsByConfig = new WeakMap();
++    function getBuiltinOptions(config, isBuiltin) {
++      if (!builtinOptionsByConfig.has(config)) {
++        builtinOptionsByConfig.set(config, config.options.filter(isBuiltin));
++      }
++      const disabled = firefoxHomeDisabled();
++      return builtinOptionsByConfig.get(config).filter(o => !disabled || o.value !== "home");
++    }
  
      // Set up `browser.startup.homepage` to show homepage options for Homepage / New Windows
      let homepageExtOptions = [];
-@@ -548,7 +551,7 @@
+@@ -548,7 +559,7 @@
            }
            switch (prefVal) {
              case DEFAULT_HOMEPAGE_URL:
 -              return "home";
-+              return firefoxHomeDisabled ? "blank" : "home";
++              return firefoxHomeDisabled() ? "blank" : "home";
              case BLANK_HOMEPAGE_URL:
                return "blank";
              // Custom value can be any string so leaving it as default value to catch
-@@ -586,7 +589,9 @@
+@@ -586,7 +597,9 @@
  
            switch (inputVal) {
              case "home":
 -              return DEFAULT_HOMEPAGE_URL;
-+              return firefoxHomeDisabled
++              return firefoxHomeDisabled()
 +                ? BLANK_HOMEPAGE_URL
 +                : DEFAULT_HOMEPAGE_URL;
              case "blank":
                return BLANK_HOMEPAGE_URL;
              case "custom":
-@@ -606,7 +611,11 @@
+@@ -606,7 +619,7 @@
          getControlConfig(config) {
            // `config` is retained across renders, so filter back to the
            // static builtins before reattaching the current extension entries.
--          let builtinValues = new Set(["home", "blank", "custom"]);
-+          let builtinValues = new Set(
-+            firefoxHomeDisabled
-+              ? ["blank", "custom"]
-+              : ["home", "blank", "custom"]
-+          );
-           let builtinOptions = config.options.filter(o =>
+           let builtinValues = new Set(["home", "blank", "custom"]);
+-          let builtinOptions = config.options.filter(o =>
++          let builtinOptions = getBuiltinOptions(config, o =>
              builtinValues.has(o.value)
            );
-@@ -763,7 +772,7 @@
+@@ -763,7 +776,7 @@
                console.error("Failed to deselect new tab extension", e);
              }
            }
 -          return inputVal === "home";
-+          return inputVal === "home" && !firefoxHomeDisabled;
++          return inputVal === "home" && !firefoxHomeDisabled();
          }
          try {
            lazy.ExtensionSettingsStore.select(
-@@ -774,12 +783,14 @@
+@@ -774,12 +787,12 @@
          } catch (e) {
            console.error("Failed to select new tab extension", e);
          }
 -        return true;
-+        return !firefoxHomeDisabled;
++        return !firefoxHomeDisabled();
        },
        getControlConfig(config) {
          // `config` is retained across renders, so filter back to the
          // static builtins before reattaching the current extension entries.
--        let builtinValues = new Set(["home", "blank"]);
-+        let builtinValues = new Set(
-+          firefoxHomeDisabled ? ["blank"] : ["home", "blank"]
-+        );
-         let builtinOptions = config.options.filter(o =>
+         let builtinValues = new Set(["home", "blank"]);
+-        let builtinOptions = config.options.filter(o =>
++        let builtinOptions = getBuiltinOptions(config, o =>
            builtinValues.has(o.value)
          );
-@@ -796,16 +807,18 @@
+@@ -796,16 +809,18 @@
        pref: "pref.browser.homepage.disable_button.restore_default",
        deps: ["homepageNewWindows", "homepageNewTabs"],
        disabled: ({ homepageNewWindows, homepageNewTabs }) => {
-+        const defaultChoice = firefoxHomeDisabled ? "blank" : "home";
++        const defaultChoice = firefoxHomeDisabled() ? "blank" : "home";
          return (
 -          homepageNewWindows.value === "home" &&
 -          homepageNewTabs.value === "home"
@@ -129,7 +131,7 @@
  
 -        homepageNewWindows.value = "home";
 -        homepageNewTabs.value = "home";
-+        const defaultChoice = firefoxHomeDisabled ? "blank" : "home";
++        const defaultChoice = firefoxHomeDisabled() ? "blank" : "home";
 +        homepageNewWindows.value = defaultChoice;
 +        homepageNewTabs.value = defaultChoice;
        },

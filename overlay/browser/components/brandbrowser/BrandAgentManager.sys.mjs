@@ -21,6 +21,8 @@ const DEFAULT_VIEWPORT = Object.freeze({ width: 1280, height: 800 });
 const DEFAULT_SESSION_TTL_MS = 30 * 60 * 1000;
 const MAX_SESSION_TTL_MS = 8 * 60 * 60 * 1000;
 const MAX_DIRECT_UPLOAD_BYTES = 64 * 1024 * 1024;
+const MAX_STAGED_FILES = 64;
+const MAX_STAGED_BYTES = 512 * 1024 * 1024;
 const WAIT_POLL_MS = 100;
 
 const lazy = {};
@@ -84,6 +86,14 @@ function tabUserContextId(tab) {
       tab?.userContextId ??
       tab?.getAttribute?.("usercontextid"),
   );
+}
+
+function originsForTab(session, record) {
+  if (record?.sharedByUser && record.sharedOrigin && record.sharedContextId &&
+      record.sharedContextId === record.browser.browsingContext?.id) {
+    return [...session.allowedOrigins, record.sharedOrigin];
+  }
+  return session.allowedOrigins;
 }
 
 function tabJobOwnerId(tab) {
@@ -152,7 +162,7 @@ export const BrandAgentManager = {
     await BrandCatalog.init();
     this._registerActor();
     this._registerNavigationPolicy();
-    BrandAgentFileBroker.init();
+    await BrandAgentFileBroker.init();
     BrandAgentFileBroker.setLeaseValidator((jobOwnerId, leaseEpoch) =>
       this.isLeaseCurrent(jobOwnerId, leaseEpoch),
     );
@@ -322,7 +332,11 @@ export const BrandAgentManager = {
       return true;
     }
     const session = this._jobOwnerIds.get(owner);
-    return !!session && this.isLeaseCurrent(owner) && isOriginAllowed(uri?.spec, session.allowedOrigins);
+    if (!session || !this.isLeaseCurrent(owner)) {
+      return false;
+    }
+    const record = [...session.tabs.values()].find(tab => tab.browser.browsingContext === context.top);
+    return isOriginAllowed(uri?.spec, originsForTab(session, record));
   },
 
   shouldLoad(uri, info) {
@@ -357,12 +371,14 @@ export const BrandAgentManager = {
     }
     const principal = global.documentPrincipal;
     const url = global.documentURI?.spec;
-    return [...session.tabs.values()].some(record => record.browser.browsingContext === context.top) &&
+    const record = [...session.tabs.values()].find(tab => tab.browser.browsingContext === context.top);
+    const origins = originsForTab(session, record);
+    return !!record &&
       !!principal && !principal.isSystemPrincipal && !principal.originAttributes.privateBrowsingId &&
       principal.originAttributes.userContextId === session.userContextId &&
-      isOriginAllowed(url, session.allowedOrigins) &&
+      isOriginAllowed(url, origins) &&
       ((url === "about:blank" && principal.isNullPrincipal) ||
-       isOriginAllowed(principal.originNoSuffix, session.allowedOrigins));
+       isOriginAllowed(principal.originNoSuffix, origins));
   },
 
   _allocateJobOwnerId() {
@@ -444,8 +460,13 @@ export const BrandAgentManager = {
           this.closeTab(session, params.tab_id),
         );
       case "tab.release":
-        return mutate(session =>
-          this._releaseTab(session, this._tab(session, params.tab_id)), false);
+        return mutate(session => {
+          const record = this._tab(session, params.tab_id);
+          if (record.sharedByUser !== true) {
+            throw agentError("tab_not_shared", "Only user-shared tabs can be released");
+          }
+          return this._releaseTab(session, record);
+        }, false);
       case "tab.navigate":
         return mutate(session =>
           this.navigateTab(session, params),
@@ -459,6 +480,7 @@ export const BrandAgentManager = {
         return mutate(session =>
           this._readPage(session, method, params), false);
       case "input.batch":
+        params.deadline_ms = Math.min(params.deadline_ms ?? Infinity, Date.now() + (params.timeout_ms ?? 60000));
         return mutate(session =>
           this._inputBatch(session, params), false);
       case "page.screenshot":
@@ -548,26 +570,13 @@ export const BrandAgentManager = {
       id, tab, browser, window: tab.ownerGlobal, viewport, url,
       sessionId: session.id, jobOwnerId: session.jobOwnerId, leaseEpoch: session.leaseEpoch,
       openedAt: Date.now(), snapshotGen: 0, sharedByUser: true, sharedOrigin: origin,
+      sharedContextId: browser.browsingContext.id,
     });
-    this._syncSessionAllowedOrigins(session);
-  },
-
-  _syncSessionAllowedOrigins(session) {
-    const origins = new Set(session.policyOrigins);
-    for (const record of session.tabs.values()) {
-      if (record.sharedByUser && record.sharedOrigin) {
-        origins.add(record.sharedOrigin);
-      }
-    }
-    session.allowedOrigins = [...origins];
   },
 
   _removeSessionTab(session, record) {
     if (!session.tabs.delete(record.id)) {
       return;
-    }
-    if (record.sharedByUser) {
-      this._syncSessionAllowedOrigins(session);
     }
     if (record.sharedByUser || record.blockMedia) {
       this._publishContentPolicies();
@@ -772,6 +781,10 @@ export const BrandAgentManager = {
       if (this.isLeaseCurrent(session.jobOwnerId)) {
         policies.set(session.jobOwnerId, {
           origins: session.allowedOrigins,
+          sharedOrigins: new Map(Array.from(session.tabs.values())
+            .filter(record => record.sharedByUser && record.sharedOrigin && record.sharedContextId &&
+              record.sharedContextId === record.browser.browsingContext?.id)
+            .map(record => [record.sharedContextId, record.sharedOrigin])),
           expiresAt: session.expiresAt,
           blockMediaBrowsers: new Set(Array.from(session.tabs.values())
             .filter(record => record.blockMedia)
@@ -935,7 +948,7 @@ export const BrandAgentManager = {
       }
     }));
     session.tabs.clear();
-    await BrandAgentFileBroker.cleanupSession(session.id).catch(() => {});
+    await BrandAgentFileBroker.cleanupSession(session.id).catch(console.error);
     this._sessions.delete(session.id);
     this._jobOwnerIds.delete(session.jobOwnerId);
     for (const waiter of Array.from(session.handoffWaiters)) {
@@ -960,8 +973,8 @@ export const BrandAgentManager = {
     }
   },
 
-  _validateNavigation(session, url) {
-    if (!isOriginAllowed(url, session.allowedOrigins)) {
+  _validateNavigation(session, url, record = null) {
+    if (!isOriginAllowed(url, originsForTab(session, record))) {
       throw agentError("origin_not_allowed", `Navigation is outside the session allowlist: ${url}`);
     }
   },
@@ -1201,7 +1214,7 @@ export const BrandAgentManager = {
     const operation = action ?? "goto";
     this._verifyRouteReady(BrandCatalog.getCachedBrand(session.brandUuid));
     if (operation == "goto") {
-      this._validateNavigation(session, url);
+      this._validateNavigation(session, url, record);
       const principal = Services.scriptSecurityManager.createNullPrincipal({
         userContextId: session.userContextId,
       });
@@ -1213,14 +1226,14 @@ export const BrandAgentManager = {
         return { ...this._summarizeTab(record), action: operation, outcome: "history_boundary" };
       }
       const entry = history.getEntryAtIndex(index);
-      this._validateNavigation(session, entry?.URI?.spec);
+      this._validateNavigation(session, entry?.URI?.spec, record);
       if (operation === "back") {
         browser.goBack();
       } else {
         browser.goForward();
       }
     } else if (operation == "reload") {
-      this._validateNavigation(session, browser.currentURI?.spec);
+      this._validateNavigation(session, browser.currentURI?.spec, record);
       browser.reload();
     } else {
       throw agentError("invalid_params", `Unsupported navigation action: ${operation}`, { rpcCode: -32602 });
@@ -1257,7 +1270,7 @@ export const BrandAgentManager = {
     const record = this._tab(session, params.tab_id);
     const context = this._actorContext(session);
     if (method === "page.fetch") {
-      if (!isOriginAllowed(params.url, session.allowedOrigins)) {
+      if (!isOriginAllowed(params.url, originsForTab(session, record))) {
         return { outcome: "origin_not_allowed" };
       }
       this._verifyRouteReady(BrandCatalog.getCachedBrand(session.brandUuid));
@@ -1273,7 +1286,7 @@ export const BrandAgentManager = {
     let result;
     try {
       result = await actor.fetchPage({ ...params, url: new URL(params.url).href }, {
-        ...context, allowedOrigins: session.allowedOrigins, expiresAt: session.expiresAt,
+        ...context, allowedOrigins: originsForTab(session, record), expiresAt: session.expiresAt,
         userContextId: session.userContextId,
       });
     } finally {
@@ -1282,11 +1295,11 @@ export const BrandAgentManager = {
     if (!session.tabs.has(record.id) || !this.isLeaseCurrent(session.jobOwnerId, context.leaseEpoch)) {
       return { outcome: "lease_revoked" };
     }
-    if (!isOriginAllowed(params.url, session.allowedOrigins)) {
+    if (!isOriginAllowed(params.url, originsForTab(session, record))) {
       return { outcome: "origin_not_allowed" };
     }
     if ((result.outcome === "done" || result.url != null) &&
-        (!/^https?:\/\//iu.test(result.url) || !isOriginAllowed(result.url, session.allowedOrigins))) {
+        (!/^https?:\/\//iu.test(result.url) || !isOriginAllowed(result.url, originsForTab(session, record)))) {
       return { outcome: "origin_not_allowed" };
     }
     return result;
@@ -1294,12 +1307,21 @@ export const BrandAgentManager = {
 
   async _inputBatch(session, params) {
     const results = [];
+    const deadline = params.deadline_ms ?? Date.now() + (params.timeout_ms ?? 60000);
     let failure;
     for (const { action, ...fields } of params.steps) {
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) {
+        failure ??= "timeout";
+        break;
+      }
       this._assertSessionMutable(session);
       this._tab(session, params.tab_id);
       const args = Object.fromEntries(Object.entries(fields.params ?? fields).filter(([, value]) => value != null));
       args.tab_id = params.tab_id;
+      if (action === "wait_for") {
+        args.timeout_ms = Math.min(remaining, Number(args.timeout_ms) || 10000);
+      }
       const result = action === "wait_for"
         ? await this.waitFor(session, args)
         : await this.performInput(session, action, args);
@@ -1317,6 +1339,10 @@ export const BrandAgentManager = {
       total_steps: params.steps.length, results,
     };
     if (params.snapshot_after) {
+      if (Date.now() >= deadline) {
+        response.outcome = failure ?? "timeout";
+        return response;
+      }
       this._assertSessionMutable(session);
       response.snapshot = await this.capturePageSnapshot(session, {
         tab_id: params.tab_id, interactive_only: params.interactive_only,
@@ -1484,7 +1510,16 @@ export const BrandAgentManager = {
   },
 
   async stageFile(session, path) {
-    const asset = await BrandAgentFileBroker.stageFile(session, path);
+    const usedBytes = [...session.stagedAssets.values()].reduce((sum, asset) => sum + asset.size, 0);
+    const remaining = MAX_STAGED_BYTES - usedBytes;
+    if (session.stagedAssets.size >= MAX_STAGED_FILES || remaining <= 0) {
+      throw agentError("staging_quota", "Session staging quota exhausted");
+    }
+    const asset = await BrandAgentFileBroker.stageFile(session, path, remaining);
+    if (asset.size > remaining) {
+      await BrandAgentFileBroker.removeAsset(session.id, asset);
+      throw agentError("staging_quota", "Session staging quota exceeded");
+    }
     session.stagedAssets.set(asset.asset_id, asset);
     return {
       asset_id: asset.asset_id,
@@ -1512,11 +1547,8 @@ export const BrandAgentManager = {
   async uploadFiles(session, params) {
     const record = this._tab(session, params.tab_id);
     const assetIds = new Set(Array.isArray(params.asset_ids) ? params.asset_ids.map(String) : []);
-    for (const path of Array.isArray(params.paths) ? params.paths : []) {
-      const staged = await this.stageFile(session, path);
-      assetIds.add(staged.asset_id);
-    }
-    if (!assetIds.size) {
+    const paths = params.paths ?? [];
+    if (!assetIds.size && !paths.length) {
       throw agentError("invalid_params", "file.upload requires asset_ids or paths", { rpcCode: -32602 });
     }
     const assets = [];
@@ -1538,13 +1570,52 @@ export const BrandAgentManager = {
     if (inspected?.outcome !== "ready") {
       return inspected ?? { outcome: "stale_ref" };
     }
-    const files = assets.map(({ asset_id, name, size, sha256 }) => ({ asset_id, name, size, sha256 }));
-    if (inspected.is_file_input && !inspected.multiple && assets.length > 1) {
+    if (inspected.is_file_input && !inspected.multiple && assets.length + paths.length > 1) {
       return { outcome: "multiple_not_allowed" };
     }
+    const added = [];
+    let completed = false;
+    let uploadThrew = false;
+    try {
+      for (const path of paths) {
+        this._assertSessionMutable(session);
+        this._tab(session, params.tab_id);
+        const { asset_id } = await this.stageFile(session, path);
+        const asset = session.stagedAssets.get(asset_id);
+        added.push(asset);
+        assets.push(asset);
+      }
+      this._tab(session, params.tab_id);
+      const result = await this._uploadStagedFiles(session, record, actor, inspected, params, assets);
+      completed = result?.outcome === "done";
+      return result;
+    } catch (ex) {
+      uploadThrew = true;
+      throw ex;
+    } finally {
+      if (!completed) {
+        const cleanups = await Promise.allSettled(added.map(async asset => {
+          await BrandAgentFileBroker.removeAsset(session.id, asset);
+          session.stagedAssets.delete(asset.asset_id);
+        }));
+        for (const cleanup of cleanups) {
+          if (cleanup.status === "rejected") {
+            if (!uploadThrew) {
+              throw cleanup.reason;
+            }
+            console.error("Failed to remove staged upload", cleanup.reason);
+          }
+        }
+      }
+    }
+  },
+
+  async _uploadStagedFiles(session, record, actor, inspected, params, assets) {
+    const files = assets.map(({ asset_id, name, size, sha256 }) => ({ asset_id, name, size, sha256 }));
     if (inspected.is_file_input && assets.reduce((total, asset) => total + asset.size, 0) <= MAX_DIRECT_UPLOAD_BYTES) {
       const payloads = await Promise.all(assets.map(asset => this._assetPayload(asset)));
       this._assertSessionMutable(session);
+      this._tab(session, params.tab_id);
       const direct = await actor.directUpload({ ref: params.ref, assets: payloads }, {
         ...this._actorContext(session),
         snapshotGen: record.snapshotGen,
@@ -1843,8 +1914,9 @@ export const BrandAgentManager = {
       return null;
     }
     const session = this._jobOwnerIds.get(owner);
-    if (session && [...session.tabs.values()].some(record => record.tab === tab)) {
-      return null;
+    const existing = session && [...session.tabs.values()].find(record => record.tab === tab);
+    if (existing) {
+      return existing;
     }
     try {
       if (!session || !this.isLeaseCurrent(owner) || session.userContextId !== tabUserContextId(tab)) {
@@ -2077,7 +2149,7 @@ export const BrandAgentManager = {
       for (const waiter of session.handoffWaiters) {
         waiter.resolve({ ok: revealed, reason: revealed ? "" : "tab_unavailable" });
       }
-      await BrandAgentFileBroker.cleanupSession(session.id);
+      await BrandAgentFileBroker.cleanupSession(session.id).catch(console.error);
       BrandCatalog.notifyListeners("status");
     }
     if (!revealed) {

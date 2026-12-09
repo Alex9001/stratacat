@@ -33,10 +33,11 @@ type ManagerConfig struct {
 }
 
 type managedTunnel struct {
-	info       Tunnel
-	request    StartTunnelRequest
-	wireproxy  *wireguard.Supervisor
-	openvpnSup *openvpn.Supervisor
+	runtimeFile string
+	info        Tunnel
+	request     StartTunnelRequest
+	wireproxy   *wireguard.Supervisor
+	openvpnSup  *openvpn.Supervisor
 }
 
 // Manager is the local tunnel controller used by the sidecar. Runtime state
@@ -44,6 +45,7 @@ type managedTunnel struct {
 // WorkDir using 0600 permissions.
 type Manager struct {
 	cfg ManagerConfig
+	dir *controlDir
 
 	mu      sync.Mutex
 	tunnels map[string]*managedTunnel
@@ -58,14 +60,16 @@ func NewManager(cfg ManagerConfig) (*Manager, error) {
 	if err != nil {
 		return nil, errors.New("resolve manager work directory")
 	}
-	cfg.WorkDir = path
-	if err := os.MkdirAll(cfg.WorkDir, 0o700); err != nil {
-		return nil, fmt.Errorf("create manager work directory: %w", err)
+	dir, err := openDirectory(path, true)
+	if err != nil {
+		return nil, err
 	}
-	if err := os.Chmod(cfg.WorkDir, 0o700); err != nil {
-		return nil, fmt.Errorf("secure manager work directory: %w", err)
+	if err := dir.chmodPrivate(); err != nil {
+		dir.file.Close()
+		return nil, err
 	}
-	return &Manager{cfg: cfg, tunnels: make(map[string]*managedTunnel)}, nil
+	cfg.WorkDir = dir.path
+	return &Manager{dir: dir, cfg: cfg, tunnels: make(map[string]*managedTunnel)}, nil
 }
 
 func (m *Manager) ValidateTunnel(_ context.Context, req ValidateRequest) error {
@@ -76,10 +80,8 @@ func (m *Manager) ValidateTunnel(_ context.Context, req ValidateRequest) error {
 		}
 		return nil
 	case "openvpn":
-		if _, err := openvpn.ParseWithOptions([]byte(req.Config), openvpn.ValidateOptions{AllowDangerous: req.AllowDangerous}); err != nil {
-			return fmt.Errorf("%w: %v", ErrInvalidRequest, err)
-		}
-		return nil
+		_, err := m.parseOpenVPN(req.Config, req.AllowDangerous)
+		return err
 	default:
 		return fmt.Errorf("%w: unsupported tunnel type", ErrInvalidRequest)
 	}
@@ -132,15 +134,73 @@ func (m *Manager) StopTunnel(ctx context.Context, id string) (Tunnel, error) {
 	return redactIfStopped(managed.info), nil
 }
 
+func (m *Manager) DeleteTunnel(ctx context.Context, id string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.closed {
+		return errors.New("tunnel manager is closed")
+	}
+	if _, ok := m.tunnels[id]; !ok {
+		// After a bridge crash the browser can still retire an ID whose
+		// restart request was lost but whose runtime file survived.
+		if !validTunnelID(id) {
+			return ErrInvalidRequest
+		}
+		found := false
+		for _, suffix := range []string{".wireproxy.conf", ".ovpn"} {
+			err := os.Remove(filepath.Join(m.cfg.WorkDir, id+suffix))
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			if err != nil {
+				return err
+			}
+			found = true
+		}
+		if !found {
+			return ErrNotFound
+		}
+		return nil
+	}
+	return m.deleteLocked(ctx, id)
+}
+
+func (m *Manager) deleteLocked(ctx context.Context, id string) error {
+	managed, ok := m.tunnels[id]
+	if !ok {
+		return ErrNotFound
+	}
+	if err := m.stopManagedLocked(ctx, managed); err != nil {
+		return err
+	}
+	delete(m.tunnels, id)
+	return nil
+}
+
+func (t *managedTunnel) removeRuntimeFile() error {
+	if t.runtimeFile == "" {
+		return nil
+	}
+	if err := os.Remove(t.runtimeFile); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	t.runtimeFile = ""
+	return nil
+}
+
 func (m *Manager) Close(ctx context.Context) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.closed = true
 	var errs []error
-	for _, managed := range m.tunnels {
-		if err := m.stopManagedLocked(ctx, managed); err != nil {
+	for id := range m.tunnels {
+		if err := m.deleteLocked(ctx, id); err != nil {
 			errs = append(errs, err)
 		}
+	}
+	if len(m.tunnels) == 0 && m.dir != nil {
+		errs = append(errs, m.dir.file.Close())
+		m.dir = nil
 	}
 	return errors.Join(errs...)
 }
@@ -190,10 +250,14 @@ func (m *Manager) startLocked(ctx context.Context, req StartTunnelRequest, creat
 		startErr = errors.New("unsupported tunnel type")
 	}
 	if startErr != nil {
+		if err := managed.removeRuntimeFile(); err != nil {
+			return Tunnel{}, errors.Join(startErr, err)
+		}
 		if errors.Is(startErr, ErrInvalidRequest) {
 			delete(m.tunnels, req.ID)
 			return Tunnel{}, startErr
 		}
+		managed.info.Permanent = errors.Is(startErr, openvpn.ErrPrerequisite) || errors.Is(startErr, wireguard.ErrBinaryUnavailable)
 		managed.info.State = "failed"
 		managed.info.Error = startErr.Error()
 		managed.info.UpdatedAt = time.Now()
@@ -203,6 +267,24 @@ func (m *Manager) startLocked(ctx context.Context, req StartTunnelRequest, creat
 		// rather than being hidden behind a generic control-plane failure.
 		return redactIfStopped(managed.info), nil
 	}
+	var done <-chan struct{}
+	if managed.wireproxy != nil {
+		done = managed.wireproxy.Done()
+	} else {
+		done = managed.openvpnSup.Done()
+	}
+	go func() {
+		if done != nil {
+			<-done
+		}
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		if m.tunnels[req.ID] == managed {
+			if err := managed.removeRuntimeFile(); err != nil {
+				managed.info.Error = "failed removing runtime configuration"
+			}
+		}
+	}()
 	m.refreshLocked(managed)
 	return redactIfStopped(managed.info), nil
 }
@@ -224,23 +306,36 @@ func (m *Manager) startWireGuardLocked(ctx context.Context, req StartTunnelReque
 	if err := wireguard.WriteFile(path, generated); err != nil {
 		return err
 	}
-	supervisor := wireguard.NewSupervisor(binary, path)
+	managed.runtimeFile = path
+	if _, err := m.dir.check(); err != nil {
+		return err
+	}
+	childPath := filepath.Join(m.dir.realPath, filepath.Base(path))
+	supervisor := wireguard.NewSupervisor(binary, childPath, generated.BindAddress)
 	managed.wireproxy = supervisor
-	managed.info.Endpoint = generated.BindAddress
+
 	managed.info.Username = generated.Username
 	managed.info.Password = generated.Password
 	return supervisor.Start(ctx)
 }
 
-func (m *Manager) startOpenVPNLocked(ctx context.Context, req StartTunnelRequest, managed *managedTunnel) error {
-	for _, directive := range req.AllowDangerous {
+func (m *Manager) parseOpenVPN(config string, allowDangerous []string) (*openvpn.Config, error) {
+	for _, directive := range allowDangerous {
 		if !slices.Contains(m.cfg.OpenVPNAllowDangerous, directive) {
-			return fmt.Errorf("%w: requested OpenVPN directive is outside the sidecar allowlist", ErrInvalidRequest)
+			return nil, fmt.Errorf("%w: requested OpenVPN directive is outside the sidecar allowlist", ErrInvalidRequest)
 		}
 	}
-	cfg, err := openvpn.ParseWithOptions([]byte(req.Config), openvpn.ValidateOptions{AllowDangerous: req.AllowDangerous})
+	cfg, err := openvpn.ParseWithOptions([]byte(config), openvpn.ValidateOptions{AllowDangerous: allowDangerous})
 	if err != nil {
-		return fmt.Errorf("%w: %v", ErrInvalidRequest, err)
+		return nil, fmt.Errorf("%w: %v", ErrInvalidRequest, err)
+	}
+	return cfg, nil
+}
+
+func (m *Manager) startOpenVPNLocked(ctx context.Context, req StartTunnelRequest, managed *managedTunnel) error {
+	cfg, err := m.parseOpenVPN(req.Config, req.AllowDangerous)
+	if err != nil {
+		return err
 	}
 	path := filepath.Join(m.cfg.WorkDir, req.ID+".ovpn")
 	var entropy [42]byte
@@ -279,7 +374,8 @@ func (m *Manager) startOpenVPNLocked(ctx context.Context, req StartTunnelRequest
 	if req.Namespace == "" && req.HostInterface != "" {
 		req.Namespace = fmt.Sprintf("bbvpn-%x", entropy[:6])
 	}
-	plan, err := openvpn.BuildNetnsPlan(path, openvpn.NetnsOptions{
+	childPath := filepath.Join(m.dir.realPath, filepath.Base(path))
+	plan, err := openvpn.BuildNetnsPlan(childPath, openvpn.NetnsOptions{
 		Namespace:                req.Namespace,
 		HostInterface:            req.HostInterface,
 		IPBinary:                 m.cfg.IPPath,
@@ -313,11 +409,17 @@ func (m *Manager) startOpenVPNLocked(ctx context.Context, req StartTunnelRequest
 	if err != nil {
 		return err
 	}
-	managed.openvpnSup = supervisor
+	if err := supervisor.Preflight(); err != nil {
+		return fmt.Errorf("%w: %w", openvpn.ErrPrerequisite, err)
+	}
 	if err := openvpn.WriteSanitized(path, cfg); err != nil {
-		managed.openvpnSup = nil
 		return err
 	}
+	managed.runtimeFile = path
+	if _, err := m.dir.check(); err != nil {
+		return err
+	}
+	managed.openvpnSup = supervisor
 	ctx, cancel := context.WithTimeout(ctx, 6*time.Second)
 	defer cancel()
 	return supervisor.Start(ctx)
@@ -342,12 +444,13 @@ func (m *Manager) stopManagedLocked(ctx context.Context, managed *managedTunnel)
 	managed.info.Username = ""
 	managed.info.Password = ""
 	managed.info.UpdatedAt = time.Now()
-	return nil
+	return managed.removeRuntimeFile()
 }
 
 func (m *Manager) refreshLocked(managed *managedTunnel) {
 	if managed.wireproxy != nil {
 		status := managed.wireproxy.Status()
+		managed.info.Endpoint = status.Endpoint
 		managed.info.State = status.State
 		managed.info.Error = status.LastError
 		managed.info.StartedAt = status.StartedAt

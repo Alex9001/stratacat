@@ -116,21 +116,6 @@ diff --git a/browser/components/preferences/config/about-firefox.mjs b/browser/c
 diff --git a/browser/locales/en-US/browser/preferences/preferences.ftl b/browser/locales/en-US/browser/preferences/preferences.ftl
 --- a/browser/locales/en-US/browser/preferences/preferences.ftl
 +++ b/browser/locales/en-US/browser/preferences/preferences.ftl
-@@ -45,12 +45,12 @@
-     .style = width: 15.4em
-     .placeholder = Find in Settings
- 
--managed-notice = Your browser is being managed by your organization.
-+managed-notice = Configured with Stratacat privacy and isolation policies.
- managed-notice-info-icon =
-     .alt = Information
- 
- managed-notice-nav =
--    .label = Your browser is being managed by your organization.
-+    .label = Configured with Stratacat privacy and isolation policies.
- 
- category-list =
-     .aria-label = Categories
 @@ -108,8 +108,8 @@
    .label = Restore Defaults
    .accesskey = R
@@ -150,15 +135,6 @@ diff --git a/browser/locales/en-US/browser/preferences/preferences.ftl b/browser
  
  ## Firefox updates
  
-@@ -761,7 +762,7 @@
-     .label = Notifications
- 
- update-application-updates-managed-by-os =
--    .message = Updates are managed by your operating system
-+    .message = Releases and updates are published by CYBER FRACTURE at cyberfracture.com.
- 
- # Variables:
- # $version (string) - Firefox version
 @@ -816,14 +817,14 @@
  ## Firefox support
  

@@ -114,6 +114,11 @@ export const BrandImageSearch = {
     return this.getServices().filter(service => service.enabled);
   },
 
+  canSearchImageUrl(imageUrl, config = this.getServices()) {
+    const services = Array.isArray(config) ? config : normalizeImageSearchConfig(config);
+    return services.some(service => service.enabled && buildImageSearchUrl(service, imageUrl));
+  },
+
   setServiceEnabled(id, enabled) {
     const services = this.getServices();
     const service = services.find(candidate => candidate.id === id);

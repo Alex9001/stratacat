@@ -265,6 +265,13 @@ test("batch validates every step and keeps all actions bound to the outer tab", 
   for (const flag of ["snapshot_after", "continue_on_error", "interactive_only"]) {
     assert.equal(valid([click], { [flag]: 1 }), false);
   }
+  for (const timeout_ms of [0, -1, 120001, 1.5, "500"]) {
+    assert.equal(valid([click], { timeout_ms }), false);
+  }
+  for (const deadline_ms of [0, -1, "500", Number.MAX_SAFE_INTEGER + 1]) {
+    assert.equal(valid([click], { deadline_ms }), false);
+  }
+  assert.ok(valid([click], { timeout_ms: 120000, deadline_ms: Date.now() + 120000 }));
   assert.ok(valid(Array(20).fill(click)));
   assert.ok(valid([{ action: "click", params: { x: 1, y: 2 } }, { action: "wait_for", state: "complete" }]));
 });

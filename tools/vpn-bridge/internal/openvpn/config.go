@@ -80,10 +80,10 @@ var clientDirectives = strings.Fields(`
 	bind resolv-retry connect-retry connect-retry-max connect-timeout
 	remote-random remote-random-hostname explicit-exit-notify float
 	persist-key persist-tun ping ping-restart ping-exit keepalive inactive
-	ca capath cert key pkcs12 extra-certs auth-user-pass auth-nocache
-	auth-retry tls-auth tls-crypt tls-crypt-v2 key-direction
+	auth-user-pass auth-nocache
+	auth-retry key-direction
 	remote-cert-tls remote-cert-ku remote-cert-eku verify-x509-name
-	peer-fingerprint crl-verify tls-version-min tls-version-max tls-cipher
+	peer-fingerprint tls-version-min tls-version-max tls-cipher
 	tls-ciphersuites tls-timeout tls-exit reneg-sec auth cipher
 	data-ciphers data-ciphers-fallback allow-compression compress comp-lzo
 	disable-dco tun-mtu tun-mtu-extra mssfix fragment sndbuf rcvbuf fast-io
@@ -93,7 +93,7 @@ var clientDirectives = strings.Fields(`
 `)
 
 var inlineBlockNames = map[string]struct{}{
-	"ca": {}, "cert": {}, "key": {}, "pkcs12": {}, "extra-certs": {},
+	"dh": {}, "crl-verify": {}, "secret": {}, "ca": {}, "cert": {}, "key": {}, "pkcs12": {}, "extra-certs": {},
 	"tls-auth": {}, "tls-crypt": {}, "tls-crypt-v2": {}, "auth-user-pass": {},
 }
 
@@ -215,6 +215,9 @@ func validate(cfg *Config, opts ValidateOptions) error {
 	var tlsMaterial bool
 	for _, directive := range cfg.Directives {
 		name := directive.Name
+		if name == "auth-gen-token-secret" {
+			return fmt.Errorf("line %d: external token secrets are forbidden", directive.Line)
+		}
 		if IsDangerousDirective(name) && name != "script-security" {
 			if _, ok := allowed[name]; !ok {
 				return fmt.Errorf("line %d: dangerous OpenVPN directive %q is not allowed", directive.Line, name)
@@ -259,11 +262,10 @@ func validate(cfg *Config, opts ValidateOptions) error {
 				return err
 			}
 			remotes = true
-		case "ca", "pkcs12":
-			if len(directive.Args) != 1 || strings.TrimSpace(directive.Args[0]) == "" {
-				return fmt.Errorf("line %d: %s requires one file argument", directive.Line, name)
+		case "auth-user-pass":
+			if len(directive.Args) != 0 {
+				return fmt.Errorf("line %d: external credential files are forbidden", directive.Line)
 			}
-			tlsMaterial = true
 		}
 	}
 	for _, block := range cfg.InlineBlocks {

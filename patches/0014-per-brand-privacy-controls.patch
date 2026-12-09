@@ -3,7 +3,7 @@ new file mode 100644
 index 0000000..21b463e
 --- /dev/null
 +++ b/caps/BrandPrivacyPolicy.cpp
-@@ -0,0 +1,269 @@
+@@ -0,0 +1,272 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
 + * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -24,6 +24,7 @@ index 0000000..21b463e
 +#include "mozilla/StaticPrefs_geo.h"
 +#include "mozilla/StaticPrefs_media.h"
 +#include "mozilla/StaticPrefs_privacy.h"
++#include "nsDebug.h"
 +#include "nsTHashMap.h"
 +#include "nsThreadUtils.h"
 +
@@ -164,7 +165,9 @@ index 0000000..21b463e
 +    // Gecko omits individual strings over 4 KiB from child pref updates.
 +    // A signed count commits a complete set of chunks even at the same size.
 +    const int64_t count = parts < 0 ? -int64_t(parts) : parts;
-+    if (count > 256) {
++    constexpr int64_t kMaxParts = 4096;
++    if (count > kMaxParts) {
++      NS_WARNING("Brand privacy override chunk count exceeds the limit");
 +      return;
 +    }
 +    for (int64_t i = 0; i < count; ++i) {

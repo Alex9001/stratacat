@@ -152,8 +152,7 @@ var BrandDialogs = class {
     name.autofocus = true;
     name.addEventListener("input", () => name.setCustomValidity(""));
     const group = this.input("text", brand?.group, 60);
-    const rawIcon = String(brand?.icon ?? "").trim();
-    const initialIcon = Array.from(rawIcon).length <= 2 ? rawIcon : "";
+    const initialIcon = controller.profileBadgeText(brand, "");
     const icon = this.select([
       ["icon-monogram", ""], [null, "★", "★"], [null, "◆", "◆"],
       [null, "✿", "✿"], [null, "✦", "✦"], [null, "●", "●"],
@@ -455,7 +454,7 @@ var BrandDialogs = class {
     }));
     config.append(importConfig, configName);
     const failClosed = this.input("checkbox");
-    failClosed.checked = existing.failClosed ?? true;
+    failClosed.checked = type.value === "direct" || existing.failClosed !== false;
     const failClosedField = this.field("fail-closed", failClosed);
     failClosedField.classList.add("brandbrowser-checkbox");
 

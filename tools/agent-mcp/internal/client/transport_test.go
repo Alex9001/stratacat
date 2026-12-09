@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"strings"
 	"testing"
 	"time"
 
@@ -27,6 +28,12 @@ func TestTransportAuthenticationAndConcurrentCalls(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer conn.Close()
+
+	// A rejected request must not put even a partial frame on the socket.
+	if err := conn.Call(ctx, "oversized", strings.Repeat("a", protocol.MaxRequestBytes), nil); err == nil ||
+		!strings.Contains(err.Error(), "size limit") {
+		t.Fatalf("oversized request = %v", err)
+	}
 
 	// The first call stays in flight while the second gets a response.
 	waitCtx, cancelWait := context.WithTimeout(ctx, 250*time.Millisecond)

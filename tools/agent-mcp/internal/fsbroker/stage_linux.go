@@ -44,16 +44,27 @@ func StageFileWithLimit(rootDir, path, destDir string, maxSize int64) (*StagedAs
 	if err != nil {
 		return nil, err
 	}
-	rootFD, err := syscall.Open(root, dirFlags, 0)
+	slash, err := syscall.Open("/", dirFlags, 0)
+	if err != nil {
+		return nil, err
+	}
+	defer syscall.Close(slash)
+	rootPath, err := filepath.Rel("/", root)
+	if err != nil {
+		return nil, err
+	}
+	rootFD, err := openBeneath(slash, rootPath, dirFlags)
 	if err != nil {
 		return nil, fmt.Errorf("open upload root: %w", err)
 	}
 	defer syscall.Close(rootFD)
 
-	src, err := openSource(rootFD, rel)
+	// O_NONBLOCK lets Fstat reject FIFOs without waiting for a writer.
+	srcFD, err := openBeneath(rootFD, rel, syscall.O_RDONLY|syscall.O_CLOEXEC|syscall.O_NONBLOCK)
 	if err != nil {
 		return nil, err
 	}
+	src := os.NewFile(uintptr(srcFD), rel)
 	defer src.Close()
 
 	var info syscall.Stat_t
@@ -62,6 +73,9 @@ func StageFileWithLimit(rootDir, path, destDir string, maxSize int64) (*StagedAs
 	}
 	if info.Mode&syscall.S_IFMT != syscall.S_IFREG {
 		return nil, errors.New("upload source must be a regular file")
+	}
+	if info.Nlink != 1 {
+		return nil, errors.New("upload source must have exactly one hard link")
 	}
 	if info.Size > maxSize {
 		return nil, fmt.Errorf("upload exceeds %d bytes", maxSize)
@@ -128,22 +142,21 @@ func StageFileWithLimit(rootDir, path, destDir string, maxSize int64) (*StagedAs
 	}, nil
 }
 
-func openSource(rootFD int, path string) (*os.File, error) {
+func openBeneath(rootFD int, path string, flags int) (int, error) {
 	name, err := syscall.BytePtrFromString(path)
 	if err != nil {
-		return nil, err
+		return -1, err
 	}
-	// A FIFO must not block before Fstat can reject it.
 	how := openHow{
-		Flags:   syscall.O_RDONLY | syscall.O_CLOEXEC | syscall.O_NONBLOCK,
+		Flags:   uint64(flags),
 		Resolve: resolveBeneath | resolveNoSymlinks,
 	}
 	fd, _, errno := syscall.Syscall6(sysOpenat2, uintptr(rootFD), uintptr(unsafe.Pointer(name)),
 		uintptr(unsafe.Pointer(&how)), unsafe.Sizeof(how), 0, 0)
 	if errno != 0 {
-		return nil, fmt.Errorf("open upload with openat2: %w", errno)
+		return -1, fmt.Errorf("open upload with openat2: %w", errno)
 	}
-	return os.NewFile(fd, path), nil
+	return int(fd), nil
 }
 
 func openDestination(path string) (int, error) {

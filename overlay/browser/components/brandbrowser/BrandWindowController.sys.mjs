@@ -33,6 +33,19 @@ function validatedAccent(accent) {
   return /^#[\da-f]{6}$/i.test(accent) ? accent : DEFAULT_ACCENT;
 }
 
+function applyAccent(root, accent) {
+  const [red, green, blue] = accent.slice(1).match(/../g).map(hex => {
+    const channel = parseInt(hex, 16) / 255;
+    return channel <= 0.04045 ? channel / 12.92 : ((channel + 0.055) / 1.055) ** 2.4;
+  });
+  const luminance = 0.2126 * red + 0.7152 * green + 0.0722 * blue;
+  root.style.setProperty("--brandbrowser-accent", accent);
+  // Switch the chip background and ink together while the chrome accent animates.
+  root.style.setProperty("--brandbrowser-monogram-accent", accent);
+  root.style.setProperty("--brandbrowser-accent-ink",
+    1.05 / (luminance + 0.05) >= 4.5 ? "#ffffff" : "#000000");
+}
+
 function updateChromeTint(root) {
   let themeId = "";
   try {
@@ -57,7 +70,7 @@ export function hydrateChromeBeforeShow(window) {
     accent = DEFAULT_ACCENT;
   }
   root.setAttribute("brandbrowser-active", "");
-  root.style.setProperty("--brandbrowser-accent", validatedAccent(accent));
+  applyAccent(root, validatedAccent(accent));
   updateChromeTint(root);
 }
 
@@ -67,6 +80,7 @@ const BADGES = {
   upload: ["↑", "badge-upload"],
   connected: ["✓", "vpn-connected"],
   blocked: ["!", "vpn-blocked"],
+  fallback: ["↪", "rail-route-fallback"],
   disconnected: ["–", "vpn-disconnected"],
   pending: ["…", "vpn-pending"],
   agentActive: ["✦", "badge-agent-active"],
@@ -93,7 +107,7 @@ const BADGES = {
  * downloadDir }. Entries have title and url or (for downloads) name, plus
  * an optional timestamp in milliseconds. clearBrandHistory(uuid) clears only
  * that brand's history. getBrandStatus(uuid) optionally returns a synchronous
- * { audio, capture, upload, vpn } snapshot (vpn: connected, blocked, disconnected).
+ * { audio, capture, upload, vpn } snapshot (vpn: connected, blocked, fallback, disconnected).
  * subscribe(listener) returns an unsubscribe function. Notify after changes
  * with "brands", "status" or "library". avatarURL(path) optionally resolves a
  * hashed avatar to a trusted local URL. getTabAgentState(tab) optionally
@@ -140,6 +154,7 @@ export class BrandWindowController {
     this.brandsByUuid = new Map();
     this.contexts = new Map();
     this.selectedTabs = new Map();
+    this.navigatedDefaultTabs = new WeakSet();
     this.abort = new window.AbortController();
     this.createdNodes = [];
     this.chromeReady = false;
@@ -198,25 +213,25 @@ export class BrandWindowController {
     }
     this.listen(browser, "TabSwitchDone", () => this.checkCurtain());
     this.progressListener = {
-      onLocationChange: (targetBrowser, webProgress, _request, location) => {
-        if (!webProgress?.isTopLevel || this.destroyed) {
+      onLocationChange: (targetBrowser, webProgress, request, location) => {
+        if (!webProgress?.isTopLevel || !location?.spec || this.destroyed) {
           return;
         }
         const tab = this.browser.getTabForBrowser?.(targetBrowser);
         if (!tab || tab.closing || Number(tab.getAttribute("usercontextid")) > 0) {
           return;
         }
-        const scheme = location?.scheme ?? "";
-        const spec = location?.spec ?? "";
-        if (scheme === "moz-extension") {
-          tab.setAttribute(EXTENSION_TAB, "true");
-          tab.removeAttribute(HIDDEN);
-        } else if (spec && spec !== "about:blank" && tab.getAttribute(EXTENSION_TAB) === "true") {
-          tab.removeAttribute(EXTENSION_TAB);
-          this.applyTabFilter();
-          if (tab === this.browser.selectedTab) {
-            this.ensureSelectedTab();
-          }
+        const isExtLocation =
+          location.scheme === "moz-extension" ||
+          location.spec.startsWith("moz-extension:");
+        if (isExtLocation) {
+          this.navigatedDefaultTabs.delete(tab);
+        } else if (location.spec !== "about:blank" || (request && !tab.hasAttribute("pending"))) {
+          // Ignore the initial blank document of a still-pending restore or new extension tab.
+          this.navigatedDefaultTabs.add(tab);
+        }
+        if (!this.filterTab(tab, location) && tab === this.browser.selectedTab) {
+          this.ensureSelectedTab();
         }
       },
     };
@@ -235,7 +250,8 @@ export class BrandWindowController {
     const startupPlaceholder = browser.tabs.length === 1 &&
       Number(selectedTab?.getAttribute("usercontextid")) === 0 &&
       ["about:blank", "about:newtab", "about:home", "chrome://browser/content/blanktab.html"]
-        .includes(selectedTab?.linkedBrowser?.currentURI?.spec)
+        .includes(selectedTab?.linkedBrowser?.currentURI?.spec) &&
+      !this.isExtensionTab(selectedTab)
       ? selectedTab : null;
     this.chromeReady = true;
     const switched = this.switchBrand(targetUuid, {
@@ -603,42 +619,53 @@ export class BrandWindowController {
     return this.contexts.get(Number(tab?.getAttribute("usercontextid"))) ?? null;
   }
 
-  isExtensionTab(tab) {
+  isExtensionTab(tab, uri = tab?.linkedBrowser?.currentURI) {
     if (!tab || tab.closing || Number(tab.getAttribute("usercontextid")) > 0) {
       return false;
     }
-    if (tab.getAttribute(EXTENSION_TAB) === "true") {
-      return true;
-    }
-    const browser = tab.linkedBrowser;
-    if (browser?.currentURI?.scheme === "moz-extension") {
-      return true;
-    }
-    const ssData = browser?.__SS_data;
-    if (ssData?.entries?.length) {
-      const idx = Math.max(0, (ssData.index || 1) - 1);
-      if (ssData.entries[idx]?.url?.startsWith?.("moz-extension:")) {
-        return true;
+    let extension = uri?.scheme === "moz-extension" || Boolean(uri?.spec?.startsWith("moz-extension:"));
+    if (!extension && !this.navigatedDefaultTabs.has(tab) &&
+        (!uri?.spec || uri.spec === "about:blank")) {
+      if (tab.getAttribute(EXTENSION_TAB) === "true") {
+        extension = true;
+      } else {
+        const ssData = tab.linkedBrowser?.__SS_data;
+        if (ssData?.entries?.length) {
+          const idx = Math.max(0, (ssData.index || 1) - 1);
+          extension = Boolean(ssData.entries[idx]?.url?.startsWith?.("moz-extension:"));
+        }
       }
     }
-    return false;
+    if (extension && tab.getAttribute(EXTENSION_TAB) !== "true") {
+      tab.setAttribute(EXTENSION_TAB, "true");
+    } else if (!extension) {
+      tab.removeAttribute(EXTENSION_TAB);
+    }
+    return extension;
   }
 
   belongsTo(tab, uuid) {
     return tab && !tab.closing && this.brandOfTab(tab) === uuid;
   }
 
-  isVisibleInBrand(tab, uuid = this.active_brand_uuid) {
-    return this.belongsTo(tab, uuid) || (uuid !== null && this.isExtensionTab(tab));
+  isVisibleInBrand(tab, uuid = this.active_brand_uuid, uri) {
+    const extension = this.isExtensionTab(tab, uri);
+    return this.belongsTo(tab, uuid) || (uuid !== null && extension);
+  }
+
+  filterTab(tab, uri) {
+    const visible = this.isVisibleInBrand(tab, this.active_brand_uuid, uri);
+    if (visible) {
+      tab.removeAttribute(HIDDEN);
+    } else {
+      tab.setAttribute(HIDDEN, "true");
+    }
+    return visible;
   }
 
   applyTabFilter() {
     for (const tab of this.browser.tabs) {
-      if (this.isVisibleInBrand(tab, this.active_brand_uuid)) {
-        tab.removeAttribute(HIDDEN);
-      } else {
-        tab.setAttribute(HIDDEN, "true");
-      }
+      this.filterTab(tab);
     }
   }
 
@@ -820,14 +847,9 @@ export class BrandWindowController {
       case "SSTabRestoring":
         this.updateTabAgentState(tab);
         this.updateAgentShareControls();
-        if (!this.isVisibleInBrand(tab, this.active_brand_uuid)) {
-          tab.setAttribute(HIDDEN, "true");
-          if (tab === this.browser.selectedTab) {
-            this.curtain.hidden = false;
-            this.run(() => this.ensureSelectedTab());
-          }
-        } else {
-          tab.removeAttribute(HIDDEN);
+        if (!this.filterTab(tab) && tab === this.browser.selectedTab) {
+          this.curtain.hidden = false;
+          this.run(() => this.ensureSelectedTab());
         }
         break;
       case "TabClose":
@@ -998,7 +1020,7 @@ export class BrandWindowController {
     const root = this.document.documentElement;
     const accent = this.accent(brand);
     root.toggleAttribute("brandbrowser-active", Boolean(brand));
-    root.style.setProperty("--brandbrowser-accent", accent);
+    applyAccent(root, accent);
     const prefs = Services.prefs;
     try {
       if (brand && prefs?.getStringPref?.(LAST_ACCENT_PREF, "") !== accent) {
@@ -1115,10 +1137,10 @@ export class BrandWindowController {
     this.clearUserContextLogo(indicator);
   }
 
-  profileBadgeText(brand) {
+  profileBadgeText(brand, fallback = this.monogram(brand?.name) || "?") {
     const icon = String(brand?.icon ?? "").trim();
-    const customSymbol = Array.from(icon).length <= 2 ? icon : "";
-    return customSymbol || this.monogram(brand?.name) || "?";
+    // Legacy container icon names fall back to the profile monogram.
+    return icon && Array.from(icon).length <= 2 ? icon : fallback;
   }
 
   syncUserContextIndicator() {
@@ -1203,11 +1225,7 @@ export class BrandWindowController {
     const avatar = this.element("span", "brandbrowser-avatar");
     avatar.setAttribute("aria-hidden", "true");
     avatar.style.setProperty("--brandbrowser-avatar-accent", this.accent(brand));
-    const initials = this.monogram(brand.name);
-    const icon = String(brand.icon ?? "").trim();
-    // Legacy container icon names such as "circle" fall back to initials.
-    const customSymbol = Array.from(icon).length <= 2 ? icon : "";
-    avatar.textContent = customSymbol || initials || "?";
+    avatar.textContent = this.profileBadgeText(brand);
     const url = this.avatarURL(brand.avatar);
     if (url) {
       const image = this.element("img");
@@ -1307,7 +1325,8 @@ export class BrandWindowController {
     }
     if (brand.route?.type && brand.route.type !== "direct") {
       const reported = status.vpn;
-      types.push(["connected", "blocked", "disconnected"].includes(reported) ? reported : "pending");
+      types.push(["connected", "blocked", "fallback", "disconnected"].includes(reported) ?
+        reported : "pending");
     }
     return types;
   }
@@ -1436,6 +1455,7 @@ export class BrandWindowController {
     }
     for (const tab of this.browser.tabs) {
       tab.removeAttribute(HIDDEN);
+      tab.removeAttribute(EXTENSION_TAB);
       tab.removeAttribute(AGENT_STATE);
     }
     const root = this.document.documentElement;
@@ -1443,6 +1463,8 @@ export class BrandWindowController {
     root.removeAttribute("brandbrowser-active");
     root.removeAttribute("brandbrowser-tint-chrome");
     root.style.removeProperty("--brandbrowser-accent");
+    root.style.removeProperty("--brandbrowser-monogram-accent");
+    root.style.removeProperty("--brandbrowser-accent-ink");
     if (this.document.title === this.renderedTitle) {
       this.document.title = this.baseTitle;
     }

@@ -1,12 +1,28 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { mkdtempSync, mkdirSync, copyFileSync, cpSync, writeFileSync, readFileSync, existsSync, readlinkSync, readdirSync, rmSync, symlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { execFileSync, spawnSync } from 'node:child_process';
+import { execFile, execFileSync, spawnSync } from 'node:child_process';
+import { promisify } from 'node:util';
 
 const repository = resolve(import.meta.dirname, '../..');
 const sizes = [16, 22, 24, 32, 48, 64, 128, 256];
+
+function copyLauncher(repo) {
+  mkdirSync(join(repo, 'scripts'), { recursive: true });
+  for (const file of ['stratacat.sh', 'brandbrowser.sh', 'scripts/common.sh']) {
+    copyFileSync(join(repository, file), join(repo, file));
+  }
+}
+
+function launchEnv(root, bin) {
+  return {
+    HOME: join(root, 'home'), XDG_CONFIG_HOME: join(root, 'config'),
+    XDG_DATA_HOME: join(root, 'data'), XDG_CACHE_HOME: join(root, 'cache'), PATH: bin,
+  };
+}
 
 function linkCommands(bin, commands) {
   for (const command of commands) {
@@ -44,7 +60,7 @@ test('installs and refreshes desktop integration in an isolated environment', (t
   const bin = join(root, 'bin');
   const log = join(root, 'calls');
   for (const dir of [repo, home, data, cache, bin, join(repo, 'packaging'), join(repo, 'overlay/browser/branding')]) mkdirSync(dir, { recursive: true });
-  copyFileSync(join(repository, 'stratacat.sh'), join(repo, 'stratacat.sh'));
+  copyLauncher(repo);
   copyFileSync(join(repository, 'packaging/stratacat.desktop'), join(repo, 'packaging/stratacat.desktop'));
   const overlay = join(repo, 'overlay/browser/branding/stratacat');
   seedBranding(overlay);
@@ -52,10 +68,12 @@ test('installs and refreshes desktop integration in an isolated environment', (t
   for (const command of ['gtk-update-icon-cache', 'update-desktop-database', 'kbuildsycoca6', 'dbus-send']) {
     writeFileSync(join(bin, command), `#!/bin/bash\nprintf '%s\\n' '${command} '"$*" >> "$TEST_LOG"\n`, { mode: 0o755 });
   }
-  const env = { HOME: home, XDG_DATA_HOME: data, XDG_CACHE_HOME: cache, XDG_CONFIG_HOME: join(root, 'config'), PATH: bin, TEST_LOG: log, DBUS_SESSION_BUS_ADDRESS: 'test:address' };
+  const env = { ...launchEnv(root, bin), CDPATH: '.', TEST_LOG: log, DBUS_SESSION_BUS_ADDRESS: 'test:address' };
   const run = (...args) => {
-    const result = spawnSync(join(bin, 'bash'), [join(repo, 'stratacat.sh'), ...args], { env, encoding: 'utf8' });
+    const result = spawnSync(join(bin, 'bash'), ['repo/brandbrowser.sh', ...args], { cwd: root, env, encoding: 'utf8' });
     assert.equal(result.status, 0, result.stderr);
+    assert.equal(result.stdout, '');
+    assert.equal(result.stderr, '');
   };
   const staleCache = join(cache, 'icon-cache.kcache');
   writeFileSync(staleCache, 'stale');
@@ -78,15 +96,34 @@ test('installs and refreshes desktop integration in an isolated environment', (t
   assert.ok(calls.includes('kbuildsycoca6 --noincremental'));
   for (let group = 0; group < 6; group++) assert.ok(calls.includes(`dbus-send --session --type=signal /KIconLoader org.kde.KIconLoader.iconChanged int32:${group}`));
 
-  const browser = join(repo, 'build/obj-stratacat/dist/bin/stratacat');
-  mkdirSync(join(repo, 'build/obj-stratacat/dist/bin'), { recursive: true });
+  const obj = join(repo, 'build/cached-source/obj-brand-browser');
+  const browser = join(obj, 'dist/bin/stratacat');
+  mkdirSync(join(obj, 'dist/bin'), { recursive: true });
+  writeFileSync(join(repo, 'build/latest-obj-dir'), obj + '\n');
   writeFileSync(browser, '#!/bin/bash\nexit 0\n', { mode: 0o755 });
   writeFileSync(join(icons, '48x48/apps/stratacat.png'), 'outdated');
   run();
   assert.deepEqual(readFileSync(join(icons, '48x48/apps/stratacat.png')), readFileSync(join(overlay, 'default48.png')));
+
+  const desktop = join(data, 'applications/stratacat.desktop');
+  writeFileSync(desktop, expected.replaceAll(join(repo, 'stratacat.sh'), '/old/checkout/stratacat.sh'));
+  run();
+  assert.equal(readFileSync(desktop, 'utf8'), expected);
+
+  rmSync(join(bin, 'cmp'));
+  run();
+
+  rmSync(desktop);
+  mkdirSync(desktop);
+  const legacyDesktop = join(data, 'applications/brand-browser.desktop');
+  writeFileSync(legacyDesktop, 'keep until publication succeeds');
+  const failed = spawnSync(join(bin, 'bash'), ['repo/stratacat.sh', '--install-desktop'], { cwd: root, env, encoding: 'utf8' });
+  assert.notEqual(failed.status, 0);
+  assert.match(failed.stderr, /Could not publish the desktop entry/);
+  assert.equal(readFileSync(legacyDesktop, 'utf8'), 'keep until publication succeeds');
 });
 
-test('launcher marks the Gecko cache for purging on each fresh extraction', (t) => {
+test('concurrent launches share a verified extraction and keep prior digest directories', async (t) => {
   const root = mkdtempSync(join(tmpdir(), 'stratacat-extraction-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const repo = join(root, 'repo');
@@ -96,12 +133,13 @@ test('launcher marks the Gecko cache for purging on each fresh extraction', (t) 
   for (const dir of [bin, dist, join(payload, 'stratacat', 'browser')]) {
     mkdirSync(dir, { recursive: true });
   }
-  copyFileSync(join(repository, 'stratacat.sh'), join(repo, 'stratacat.sh'));
-  linkCommands(bin, ['bash', 'dirname', 'mkdir', 'mktemp', 'mv', 'rm', 'touch', 'uname', 'tar', 'xz', 'sha256sum', 'awk', 'cat']);
+  copyLauncher(repo);
+  linkCommands(bin, ['bash', 'cp', 'dirname', 'flock', 'ln', 'mkdir', 'mktemp', 'mv', 'rm', 'touch', 'uname', 'tar', 'xz', 'sha256sum']);
 
-  const env = { HOME: '', PATH: bin };
+  const env = launchEnv(root, bin);
   const arch = execFileSync(join(bin, 'uname'), ['-m'], { env, encoding: 'utf8' }).trim();
   const tarball = join(dist, `stratacat-1.0-linux-${arch}.tar.xz`);
+  const sums = join(dist, 'SHA256SUMS');
   const marker = join(dist, 'app', 'stratacat', 'browser', '.purgecaches');
   const pack = version => {
     writeFileSync(join(payload, 'stratacat', 'stratacat'), `#!/bin/bash\nprintf '%s\\n' '${version}'\n`, { mode: 0o755 });
@@ -109,20 +147,32 @@ test('launcher marks the Gecko cache for purging on each fresh extraction', (t) 
   };
   const launch = () => execFileSync(join(bin, 'bash'), [join(repo, 'stratacat.sh')], { env, encoding: 'utf8' }).trim();
 
-  const wrapper = readFileSync(join(repository, 'brandbrowser.sh'), 'utf8');
-  assert.match(wrapper, /exec "\$\(cd -- "\$\(dirname -- "\$\{BASH_SOURCE\[0\]\}"\)" && pwd\)\/stratacat\.sh" "\$@"/);
-
   pack('first');
-  assert.equal(launch(), 'first');
+  const checksum = () => createHash('sha256').update(readFileSync(tarball)).digest('hex');
+  const firstTree = join(dist, `app-${checksum()}`);
+  writeFileSync(sums, `${checksum()}  ${tarball.split('/').at(-1)}\n`);
+  const launchAsync = () => promisify(execFile)(join(bin, 'bash'), [join(repo, 'stratacat.sh')], { env, encoding: 'utf8' });
+  const launched = await Promise.all([launchAsync(), launchAsync()]);
+  assert.deepEqual(launched.map(({ stdout }) => stdout.trim()), ['first', 'first']);
   assert.ok(existsSync(marker));
 
   rmSync(marker);
+  rmSync(sums);
   assert.equal(launch(), 'first');
   assert.equal(existsSync(marker), false);
 
   pack('updated');
+  writeFileSync(sums, `${'0'.repeat(64)}  ${tarball.split('/').at(-1)}\n`);
+  const rejected = spawnSync(join(bin, 'bash'), [join(repo, 'stratacat.sh')], { env, encoding: 'utf8' });
+  assert.notEqual(rejected.status, 0);
+  assert.match(rejected.stderr, /SHA-256 mismatch/);
+  assert.equal(rejected.stdout, '');
+  assert.equal(existsSync(join(dist, `app-${checksum()}`)), false);
+
+  writeFileSync(sums, `${checksum()}  ${tarball.split('/').at(-1)}\n`);
   assert.equal(launch(), 'updated');
   assert.ok(existsSync(marker));
+  assert.ok(existsSync(join(firstTree, 'stratacat/stratacat')));
 });
 
 test('stratacat.sh auto-migrates a legacy brandbrowser profile once', (t) => {
@@ -144,13 +194,22 @@ test('stratacat.sh auto-migrates a legacy brandbrowser profile once', (t) => {
   mkdirSync(join(legacy, 'startupCache'));
   writeFileSync(join(legacy, 'startupCache/cache.txt'), 'stale-cache');
   writeFileSync(join(legacy, 'prefs.js'), 'user_pref("ok", true);\n');
-  copyFileSync(join(repository, 'stratacat.sh'), join(repo, 'stratacat.sh'));
+  copyLauncher(repo);
   const browser = join(repo, 'build/obj-stratacat/dist/bin/stratacat');
   writeFileSync(browser, "#!/bin/bash\nprintf '%s\\n' migrated\n", { mode: 0o755 });
-  linkCommands(bin, ['bash', 'dirname', 'mkdir', 'install', 'mktemp', 'chmod', 'mv', 'rm', 'touch', 'cmp', 'uname', 'cp', 'find', 'flock']);
+  linkCommands(bin, ['bash', 'dirname', 'mkdir', 'mktemp', 'mv', 'rm', 'rmdir', 'uname', 'cp', 'flock', 'realpath', 'stat']);
 
-  const env = { HOME: home, XDG_CONFIG_HOME: config, XDG_DATA_HOME: join(root, 'data'), PATH: bin };
+  const env = { ...launchEnv(root, bin), XDG_CONFIG_HOME: config };
   const launch = (...args) => execFileSync(join(bin, 'bash'), [join(repo, 'stratacat.sh'), ...args], { env, encoding: 'utf8' }).trim();
+  rmSync(join(bin, 'realpath'));
+  const missingTool = spawnSync(join(bin, 'bash'), [join(repo, 'stratacat.sh')], { env, encoding: 'utf8' });
+  assert.equal(missingTool.status, 0, missingTool.stderr);
+  assert.match(missingTool.stderr, /automatic profile migration skipped.*realpath/);
+  assert.equal(existsSync(migrated), false);
+  const explicit = spawnSync(join(bin, 'bash'), [join(repo, 'stratacat.sh'), '--migrate-legacy'], { env, encoding: 'utf8' });
+  assert.notEqual(explicit.status, 0);
+  assert.match(explicit.stderr, /Install realpath before running --migrate-legacy/);
+  linkCommands(bin, ['realpath']);
   assert.equal(launch(), 'migrated');
   assert.equal(readFileSync(join(migrated, 'prefs.js'), 'utf8'), 'user_pref("ok", true);\n');
   assert.equal(existsSync(join(migrated, 'compatibility.ini')), false);
@@ -178,7 +237,7 @@ test('stratacat.sh auto-migrates a legacy brandbrowser profile once', (t) => {
   assert.equal(readFileSync(join(mozLegacy, 'prefs.js'), 'utf8'), 'legacy-home');
 });
 
-test('stratacat.sh replaces a nonempty stub, strips profile locks, and rebinds the default profile', (t) => {
+test('stratacat.sh replaces a harmless stub, strips profile locks, and rebinds the default profile', (t) => {
   const root = mkdtempSync(join(tmpdir(), 'stratacat-rebind-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const repo = join(root, 'repo');
@@ -199,16 +258,36 @@ test('stratacat.sh replaces a nonempty stub, strips profile locks, and rebinds t
   );
   writeFileSync(join(prof1, 'compatibility.ini'), '[Compatibility]\nLastVersion=153.8.0\nLastPlatformDir=/old/brand-browser\n');
   writeFileSync(join(prof1, 'prefs.js'), 'user_pref("keep", true);\n');
-  symlinkSync('127.0.1.1:+27234', join(legacyRoot, 'lock'));
-  symlinkSync('127.0.1.1:+27234', join(prof1, 'lock'));
+  mkdirSync(join(prof1, 'nested/startupCache'), { recursive: true });
+  writeFileSync(join(prof1, 'nested/startupCache/cache.txt'), 'nested data');
+  writeFileSync(join(prof1, 'nested/lock'), 'nested data');
+  const staleLock = '127.0.1.1:+999999999';
+  symlinkSync(staleLock, join(legacyRoot, 'lock'));
+  symlinkSync(staleLock, join(prof1, 'lock'));
   writeFileSync(join(prof1, '.parentlock'), '');
-  copyFileSync(join(repository, 'stratacat.sh'), join(repo, 'stratacat.sh'));
+  copyLauncher(repo);
   const browser = join(repo, 'build/obj-stratacat/dist/bin/stratacat');
   writeFileSync(browser, "#!/bin/bash\nprintf '%s\\n' rebound\n", { mode: 0o755 });
-  linkCommands(bin, ['bash', 'dirname', 'mkdir', 'install', 'mktemp', 'chmod', 'mv', 'rm', 'touch', 'cmp', 'uname', 'cp', 'find', 'flock', 'realpath']);
+  linkCommands(bin, ['bash', 'dirname', 'mkdir', 'mktemp', 'mv', 'rm', 'rmdir', 'uname', 'cp', 'flock', 'realpath', 'readlink', 'stat']);
 
-  const env = { HOME: home, XDG_CONFIG_HOME: config, XDG_DATA_HOME: join(root, 'data'), PATH: bin };
-  const out = execFileSync(join(bin, 'bash'), [join(repo, 'stratacat.sh')], { env, encoding: 'utf8' }).trim();
+  const env = { ...launchEnv(root, bin), XDG_CONFIG_HOME: config };
+  const launch = () => spawnSync(join(bin, 'bash'), [join(repo, 'stratacat.sh')], { env, encoding: 'utf8' });
+  writeFileSync(join(destRoot, 'user-data'), 'keep the existing profile directory');
+  const nonempty = launch();
+  assert.equal(nonempty.status, 0, nonempty.stderr);
+  assert.match(nonempty.stderr, /skipping automatic migration.*--migrate-legacy/);
+  assert.equal(readFileSync(join(destRoot, 'user-data'), 'utf8'), 'keep the existing profile directory');
+  assert.equal(existsSync(join(destRoot, 'profiles.ini')), false);
+  rmSync(join(destRoot, 'user-data'));
+
+  const locked = spawnSync(join(bin, 'flock'), ['-x', join(prof1, '.parentlock'), join(bin, 'bash'), join(repo, 'stratacat.sh')], { env, encoding: 'utf8' });
+  assert.equal(locked.status, 0, locked.stderr);
+  assert.match(locked.stderr, /Profile is locked/);
+  assert.equal(existsSync(join(destRoot, 'profiles.ini')), false);
+
+  const { status, stdout, stderr } = launch();
+  assert.equal(status, 0, stderr);
+  const out = stdout.trim();
   assert.equal(out, 'rebound');
 
   assert.equal(existsSync(join(destRoot, 'installs.ini')), false, 'stale installs.ini is dropped');
@@ -221,12 +300,44 @@ test('stratacat.sh replaces a nonempty stub, strips profile locks, and rebinds t
   assert.equal(compat, '[Compatibility]\nLastVersion=0\n');
   assert.equal(readFileSync(join(destRoot, 'bbbb.default-esr/prefs.js'), 'utf8'), 'user_pref("keep", true);\n');
   assert.ok(!readdirSync(destRoot).includes('lock'), 'the dangling root lock is removed');
-  assert.deepEqual(readdirSync(join(destRoot, 'bbbb.default-esr')).sort(), ['compatibility.ini', 'prefs.js']);
-  assert.equal(readlinkSync(join(legacyRoot, 'lock')), '127.0.1.1:+27234');
-  assert.equal(readlinkSync(join(prof1, 'lock')), '127.0.1.1:+27234');
+  assert.deepEqual(readdirSync(join(destRoot, 'bbbb.default-esr')).sort(), ['compatibility.ini', 'nested', 'prefs.js']);
+  assert.equal(readFileSync(join(destRoot, 'bbbb.default-esr/nested/startupCache/cache.txt'), 'utf8'), 'nested data');
+  assert.equal(readFileSync(join(destRoot, 'bbbb.default-esr/nested/lock'), 'utf8'), 'nested data');
+  assert.equal(readlinkSync(join(legacyRoot, 'lock')), staleLock);
+  assert.equal(readlinkSync(join(prof1, 'lock')), staleLock);
   assert.ok(existsSync(join(prof1, '.parentlock')));
   assert.equal(existsSync(join(destRoot, 'firefox-mpris')), false);
   assert.deepEqual(readdirSync(join(config, 'mozilla')).sort(), ['brandbrowser', 'stratacat']);
+
+  const secondLaunch = launch();
+  assert.equal(secondLaunch.status, 0, secondLaunch.stderr);
+  assert.equal(secondLaunch.stdout.trim(), 'rebound');
+  assert.equal(secondLaunch.stderr, '');
+
+  rmSync(destRoot, { recursive: true });
+  symlinkSync(legacyRoot, destRoot);
+  const linkedDest = launch();
+  assert.equal(linkedDest.status, 0, linkedDest.stderr);
+  assert.match(linkedDest.stderr, /skipping automatic migration.*--migrate-legacy/);
+  assert.equal(readlinkSync(destRoot), legacyRoot);
+  rmSync(destRoot);
+
+  writeFileSync(join(legacyRoot, 'installs.ini'), '[OLDHASH1234]\nDefault=missing\n');
+  const legacyIni = readFileSync(join(legacyRoot, 'profiles.ini'), 'utf8');
+  writeFileSync(join(legacyRoot, 'profiles.ini'), legacyIni.replace('Default=bbbb.default-esr', 'Default=missing'));
+  const fallback = launch();
+  assert.equal(fallback.status, 0, fallback.stderr);
+  const [profile0, profile1] = readFileSync(join(destRoot, 'profiles.ini'), 'utf8').split('[Profile1]');
+  assert.match(profile0, /Path=aaaa\.default\nDefault=1/);
+  assert.doesNotMatch(profile1, /Default=1/);
+
+  rmSync(destRoot, { recursive: true });
+  symlinkSync(home, join(legacyRoot, 'external-profile'));
+  writeFileSync(join(legacyRoot, 'profiles.ini'), '[Profile0]\nIsRelative=1\nPath=external-profile\n');
+  const external = launch();
+  assert.equal(external.status, 0, external.stderr);
+  assert.match(external.stderr, /Cannot migrate external profile path/);
+  assert.equal(existsSync(destRoot), false);
 });
 
 test('stratacat.sh --migrate-legacy backs up and reimports without launching', (t) => {
@@ -249,10 +360,10 @@ test('stratacat.sh --migrate-legacy backs up and reimports without launching', (
   writeFileSync(join(dest, 'profiles.ini'), '# Current profiles\n');
   writeFileSync(join(dest, 'profile/prefs.js'), 'current prefs');
   writeFileSync(join(browserDir, 'stratacat'), '#!/bin/bash\nexit 99\n', { mode: 0o755 });
-  copyFileSync(join(repository, 'stratacat.sh'), join(repo, 'stratacat.sh'));
-  linkCommands(bin, ['bash', 'cp', 'date', 'dirname', 'find', 'flock', 'mkdir', 'mktemp', 'mv', 'realpath', 'rm']);
+  copyLauncher(repo);
+  linkCommands(bin, ['bash', 'cp', 'date', 'dirname', 'flock', 'mkdir', 'mktemp', 'mv', 'realpath', 'rm', 'stat']);
 
-  const env = { HOME: home, XDG_CONFIG_HOME: config, PATH: bin };
+  const env = { ...launchEnv(root, bin), XDG_CONFIG_HOME: config };
   const output = execFileSync(join(bin, 'bash'), [join(repo, 'stratacat.sh'), '--migrate-legacy'], { env, encoding: 'utf8' });
   const backups = readdirSync(mozilla).filter(name => name.startsWith('stratacat.backup.'));
   assert.equal(backups.length, 1);

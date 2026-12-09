@@ -14,7 +14,7 @@ import (
 )
 
 // Generated contains a wireproxy configuration and the loopback endpoint it
-// exposes. Credentials are random for every generation call.
+// uses internally. The supervisor advertises a separate, bridge-owned listener. Credentials are random for every generation call.
 type Generated struct {
 	Contents    []byte
 	BindAddress string

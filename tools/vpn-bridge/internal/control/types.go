@@ -3,6 +3,7 @@ package control
 import "time"
 
 type Tunnel struct {
+	Permanent bool      `json:"permanent,omitempty"`
 	ID        string    `json:"id"`
 	Type      string    `json:"type"`
 	State     string    `json:"state"`

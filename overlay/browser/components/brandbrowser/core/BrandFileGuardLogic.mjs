@@ -1,6 +1,6 @@
 export function slugifyBrandName(name, options = {}) {
-  const fallback = options.fallback ?? "brand";
-  const maxLength = Number.isSafeInteger(options.maxLength) && options.maxLength > 0
+  const fallback = options?.fallback ?? "brand";
+  const maxLength = Number.isSafeInteger(options?.maxLength) && options.maxLength > 0
     ? options.maxLength
     : 80;
   if (typeof name !== "string") {
@@ -24,30 +24,31 @@ export function slugifyBrandName(name, options = {}) {
   return slug || fallback;
 }
 
-function isWindowsLikePath(path) {
-  return /^[a-zA-Z]:[\\/]/.test(path) || /^\\\\/.test(path) || /^\/\/[^/]/.test(path);
+function isWindows(options) {
+  return options?.win32 ?? options?.windows ?? false;
 }
 
-function hasParentSegment(path) {
-  return /(?:^|[\\/])\.\.(?:$|[\\/])/.test(path);
+function withPlatformSeparators(path, options) {
+  return isWindows(options) ? path.replace(/\\/g, "/") : path;
+}
+
+function hasParentSegment(path, options) {
+  return withPlatformSeparators(path, options).split("/").includes("..");
 }
 
 export function normalizePathString(path, options = {}) {
   if (typeof path !== "string") {
     return "";
   }
-  let value = path.trim();
+  let value = withPlatformSeparators(path, options);
   if (value === "") {
     return "";
   }
 
-  const windows = options.windows ?? isWindowsLikePath(value);
-  value = value.replace(/\\/g, "/");
-
   let prefix = "";
   let rest = value;
   const driveMatch = /^([a-zA-Z]:)(?:\/(.*))?$/.exec(value);
-  if (windows && driveMatch) {
+  if (isWindows(options) && driveMatch) {
     prefix = driveMatch[1].toLowerCase();
     rest = driveMatch[2] ?? "";
   } else if (value.startsWith("/")) {
@@ -82,11 +83,12 @@ export function normalizePathString(path, options = {}) {
   return body === "" ? `${prefix}/` : `${prefix}/${body}`;
 }
 
-export function isAbsolutePathString(path) {
+export function isAbsolutePathString(path, options = {}) {
   if (typeof path !== "string" || path.trim() === "") {
     return false;
   }
-  return path.startsWith("/") || /^[a-zA-Z]:[\\/]/.test(path) || /^\\\\[^\\]/.test(path);
+  return path.startsWith("/") ||
+    (isWindows(options) && (/^[a-zA-Z]:[\\/]/.test(path) || /^\\\\[^\\]/.test(path)));
 }
 
 function comparisonKey(path, caseSensitive) {
@@ -94,10 +96,9 @@ function comparisonKey(path, caseSensitive) {
 }
 
 export function isPathInside(path, root, options = {}) {
-  const windows = options.windows ?? (isWindowsLikePath(path) || isWindowsLikePath(root));
-  const caseSensitive = options.caseSensitive ?? !windows;
-  const normalizedPath = normalizePathString(path, { ...options, windows });
-  const normalizedRoot = normalizePathString(root, { ...options, windows });
+  const caseSensitive = options?.caseSensitive ?? !isWindows(options);
+  const normalizedPath = normalizePathString(path, options);
+  const normalizedRoot = normalizePathString(root, options);
   if (!normalizedPath || !normalizedRoot) {
     return false;
   }
@@ -123,7 +124,7 @@ function brandId(brand) {
   return value == null ? null : String(value);
 }
 
-function brandRoots(brand) {
+function brandRoots(brand, options) {
   if (!brand || typeof brand !== "object") {
     return [];
   }
@@ -138,8 +139,8 @@ function brandRoots(brand) {
     if (typeof value !== "string" || value.trim() === "") {
       continue;
     }
-    const normalized = normalizePathString(value);
-    const key = hasParentSegment(value) ? value : normalized;
+    const normalized = normalizePathString(value, options);
+    const key = hasParentSegment(value, options) ? value : normalized;
     if (seen.has(key)) {
       continue;
     }
@@ -149,13 +150,13 @@ function brandRoots(brand) {
   return result;
 }
 
-function splitPath(path) {
+function splitPath(path, options) {
   if (path.startsWith("/")) {
     const rest = path.slice(1);
     return { root: "/", segments: rest === "" ? [] : rest.split("/") };
   }
   const driveMatch = /^([a-zA-Z]:\/)(.*)$/.exec(path);
-  if (driveMatch) {
+  if (isWindows(options) && driveMatch) {
     return {
       root: driveMatch[1],
       segments: driveMatch[2] === "" ? [] : driveMatch[2].split("/"),
@@ -184,26 +185,27 @@ function attemptRealpath(realpathFn, path) {
   }
 }
 
-function canonicalPath(path, realpathFn) {
+function canonicalPath(path, options) {
+  const { realpathFn } = options;
   if (typeof realpathFn !== "function") {
-    return normalizePathString(path);
+    return normalizePathString(path, options);
   }
 
   const direct = attemptRealpath(realpathFn, path);
   if (direct !== null && direct !== path) {
-    return normalizePathString(direct);
+    return normalizePathString(direct, options);
   }
 
   // Probe unresolved parents for paths whose final component does not exist yet.
-  const { root, segments } = splitPath(path.trim().replace(/[\\/]+/g, "/"));
+  const { root, segments } = splitPath(withPlatformSeparators(path, options).replace(/\/+/g, "/"), options);
   for (let length = segments.length - 1; length >= 0; length -= 1) {
     const ancestor = joinPath(root, segments.slice(0, length));
     const resolvedAncestor = attemptRealpath(realpathFn, ancestor);
     if (resolvedAncestor !== null && resolvedAncestor !== ancestor) {
-      return normalizePathString(`${resolvedAncestor}/${segments.slice(length).join("/")}`);
+      return normalizePathString(`${resolvedAncestor}/${segments.slice(length).join("/")}`, options);
     }
   }
-  return normalizePathString(path);
+  return normalizePathString(path, options);
 }
 
 function pathExists(path, existsFn) {
@@ -229,19 +231,19 @@ function sameBrand(a, b) {
   return aId !== null && bId !== null && aId === bId;
 }
 
-function otherBrandRootDescriptors(currentBrand, brands, realpathFn) {
+function otherBrandRootDescriptors(currentBrand, brands, options) {
   const descriptors = [];
   for (const other of Array.isArray(brands) ? brands : []) {
     if (!other || sameBrand(other, currentBrand)) {
       continue;
     }
-    for (const root of brandRoots(other)) {
+    for (const root of brandRoots(other, options)) {
       descriptors.push({
         brand: other,
         brandId: brandId(other),
         field: root.field,
         root: root.normalized,
-        canonicalRoot: canonicalPath(root.path, realpathFn),
+        canonicalRoot: canonicalPath(root.path, options),
       });
     }
   }
@@ -273,31 +275,30 @@ function candidateKindOrder(purpose) {
   return ["uploadRoot", "downloadRoot", "base"];
 }
 
-function rootForKind(brand, kind) {
-  return brandRoots(brand).find((root) => root.field === kind);
+function rootForKind(brand, kind, options) {
+  return brandRoots(brand, options).find((root) => root.field === kind);
 }
 
 export function resolvePickerDirectoryDetailed(brand, optionsInput = {}) {
   const options = normalizeResolveOptions(optionsInput);
   const existsFn = options.existsFn;
-  const realpathFn = options.realpathFn;
   const brands = options.brands ?? options.allBrands ?? options.otherBrands ?? [];
   const purpose = String(options.purpose ?? options.kind ?? options.type ?? "").toLowerCase();
   const rejected = [];
-  const otherRoots = otherBrandRootDescriptors(brand, brands, realpathFn);
+  const otherRoots = otherBrandRootDescriptors(brand, brands, options);
 
   const evaluate = (candidate, source) => {
     if (typeof candidate !== "string" || candidate.trim() === "") {
       rejected.push({ source, candidate: null, reason: "missing" });
       return null;
     }
-    if (!isAbsolutePathString(candidate)) {
+    if (!isAbsolutePathString(candidate, options)) {
       rejected.push({ source, candidate, reason: "not-absolute" });
       return null;
     }
-    const resolved = canonicalPath(candidate, realpathFn);
-    const normalized = normalizePathString(candidate);
-    const directory = hasParentSegment(candidate) ? resolved : normalized;
+    const resolved = canonicalPath(candidate, options);
+    const normalized = normalizePathString(candidate, options);
+    const directory = hasParentSegment(candidate, options) ? resolved : normalized;
     if (!pathExists(directory, existsFn)) {
       rejected.push({ source, candidate: directory, reason: "missing" });
       return null;
@@ -325,7 +326,7 @@ export function resolvePickerDirectoryDetailed(brand, optionsInput = {}) {
   }
 
   for (const kind of candidateKindOrder(purpose)) {
-    const root = rootForKind(brand, kind);
+    const root = rootForKind(brand, kind, options);
     const resolved = evaluate(root?.path, kind);
     if (resolved) {
       return { ...resolved, rejected };
@@ -360,9 +361,8 @@ export function detectCrossBrandFile(filePathInput, currentBrandInput = null, op
     return [];
   }
 
-  const realpathFn = options.realpathFn;
-  const canonicalTarget = canonicalPath(filePath, realpathFn);
-  const lexicalPath = normalizePathString(filePath);
+  const canonicalTarget = canonicalPath(filePath, options);
+  const lexicalPath = normalizePathString(filePath, options);
   const currentBrandId = brandId(currentBrand);
   const brands = options.brands ?? options.allBrands ?? options.otherBrands ?? [];
   const conflicts = [];
@@ -377,8 +377,8 @@ export function detectCrossBrandFile(filePathInput, currentBrandInput = null, op
     }
 
     const matches = [];
-    for (const root of brandRoots(candidateBrand)) {
-      const canonicalRoot = canonicalPath(root.path, realpathFn);
+    for (const root of brandRoots(candidateBrand, options)) {
+      const canonicalRoot = canonicalPath(root.path, options);
       const lexicalMatch = isPathInside(lexicalPath, root.normalized, options);
       const canonicalMatch = isPathInside(canonicalTarget, canonicalRoot, options);
       if (lexicalMatch || canonicalMatch) {

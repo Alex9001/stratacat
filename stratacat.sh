@@ -1,9 +1,13 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-repo_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
-app_root="$repo_dir/dist/app"
+repo_dir=$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
+# shellcheck source=scripts/common.sh
+stratacat_launcher_only=1 source "$repo_dir/scripts/common.sh"
+dist_dir="$repo_dir/dist"
+app_root="$dist_dir/app"
 overlay_branding="$repo_dir/overlay/browser/branding/stratacat"
+desktop_template="$repo_dir/packaging/stratacat.desktop"
 
 desktop_exec_quote() {
     local value=$1
@@ -28,7 +32,9 @@ refresh_desktop_caches() {
     if command -v update-desktop-database >/dev/null 2>&1; then
         update-desktop-database "$data_home/applications" >/dev/null 2>&1 || true
     fi
-    rm -f -- "${XDG_CACHE_HOME:-$HOME/.cache}/icon-cache.kcache" >/dev/null 2>&1 || true
+    if [[ -n "${XDG_CACHE_HOME:-${HOME:-}}" ]]; then
+        rm -f -- "${XDG_CACHE_HOME:-$HOME/.cache}/icon-cache.kcache" >/dev/null 2>&1 || true
+    fi
     if command -v kbuildsycoca6 >/dev/null 2>&1; then
         kbuildsycoca6 --noincremental >/dev/null 2>&1 || true
     elif command -v kbuildsycoca5 >/dev/null 2>&1; then
@@ -46,7 +52,7 @@ desktop_icons_need_refresh() {
     local icons_root="${XDG_DATA_HOME:-$HOME/.local/share}/icons/hicolor"
     local bundled_icons="$app_root/stratacat/icons/hicolor"
     local size source target
-    for size in 16 22 24 32 48 64 128 256; do
+    for size in "${desktop_icon_sizes[@]}"; do
         source="$bundled_icons/${size}x${size}/apps/stratacat.png"
         [[ -f "$source" ]] || source="$overlay_branding/default${size}.png"
         target="$icons_root/${size}x${size}/apps/stratacat.png"
@@ -63,21 +69,37 @@ desktop_icons_need_refresh() {
     return 1
 }
 
+render_desktop_entry() {
+    local quoted_exec line
+    quoted_exec=$(desktop_exec_quote "$repo_dir/stratacat.sh")
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        case "$line" in
+            Exec=stratacat*) printf 'Exec=%s%s\n' "$quoted_exec" "${line#Exec=stratacat}" || return 1 ;;
+            *) printf '%s\n' "$line" || return 1 ;;
+        esac
+    done < "$desktop_template"
+}
+
 install_desktop_integration() {
-    [[ -n "${HOME:-}" && -d "$HOME" && -w "$HOME" ]] || return 0
+    [[ -n "${XDG_DATA_HOME:-${HOME:-}}" ]] || die "Set HOME or XDG_DATA_HOME to install desktop integration."
 
     local data_home="${XDG_DATA_HOME:-$HOME/.local/share}"
     local icons_root="$data_home/icons/hicolor"
     local applications_dir="$data_home/applications"
     local bundled_icons="$app_root/stratacat/icons/hicolor"
-    local template="$repo_dir/packaging/stratacat.desktop"
     local desktop_file="$applications_dir/stratacat.desktop"
-    local size source target quoted_exec tmp line rest
+    local size source target tmp
 
-    mkdir -p -- "$applications_dir" 2>/dev/null || return 0
+    mkdir -p -- "$applications_dir" || return 1
+    tmp=$(mktemp "$applications_dir/.stratacat.desktop.XXXXXXXX") || return 1
+    if ! render_desktop_entry > "$tmp" || ! chmod 0644 -- "$tmp" || ! mv -fT -- "$tmp" "$desktop_file"; then
+        rm -f -- "$tmp"
+        printf 'Could not publish the desktop entry at %s.\n' "$desktop_file" >&2
+        return 1
+    fi
     rm -f -- "$applications_dir/brand-browser.desktop" >/dev/null 2>&1 || true
 
-    for size in 16 22 24 32 48 64 128 256; do
+    for size in "${desktop_icon_sizes[@]}"; do
         source="$bundled_icons/${size}x${size}/apps/stratacat.png"
         [[ -f "$source" ]] || source="$overlay_branding/default${size}.png"
         [[ -f "$source" ]] || continue
@@ -91,217 +113,281 @@ install_desktop_integration() {
         install -Dm644 -- "$source" "$icons_root/scalable/apps/stratacat.svg" >/dev/null 2>&1 || true
     fi
 
-    if [[ -f "$template" ]]; then
-        quoted_exec=$(desktop_exec_quote "$repo_dir/stratacat.sh")
-        if tmp=$(mktemp "$applications_dir/.stratacat.desktop.XXXXXXXX" 2>/dev/null); then
-            while IFS= read -r line || [[ -n "$line" ]]; do
-                case "$line" in
-                    Exec=stratacat*)
-                        rest=${line#Exec=stratacat}
-                        printf 'Exec=%s%s\n' "$quoted_exec" "$rest"
-                        ;;
-                    *)
-                        printf '%s\n' "$line"
-                        ;;
-                esac
-            done < "$template" > "$tmp"
-            chmod 0644 -- "$tmp" 2>/dev/null || true
-            if ! mv -fT -- "$tmp" "$desktop_file" 2>/dev/null; then
-                rm -f -- "$tmp" 2>/dev/null || true
-            fi
-        fi
-    fi
-
     refresh_desktop_caches "$data_home"
     return 0
 }
 
-# Rebind a copied legacy profiles.ini/installs.ini so Stratacat claims the
-# previously active default profile on first launch instead of creating an
-# empty dedicated profile for the new installation directory.
-rebind_migrated_profiles_ini() {
-    local root=$1
-    local profiles_ini="$root/profiles.ini"
-    local installs_ini="$root/installs.ini"
-    [[ -f "$profiles_ini" ]] || return 0
-
-    local default_path= section= line key val
-    if [[ -f "$installs_ini" ]]; then
-        while IFS= read -r line || [[ -n "$line" ]]; do
-            line=${line%$'\r'}
-            case "$line" in
-                Default=*)
-                    val=${line#Default=}
-                    if [[ -n "$val" ]]; then
-                        default_path=$val
-                        break
-                    fi
-                    ;;
-            esac
-        done < "$installs_ini"
+# Fill the profile arrays from the registry before consulting install defaults.
+read_profile_paths() {
+    local root=$1 ini="$1/profiles.ini"
+    local section= path= relative=1 is_default=0 line dir
+    local -a lines=()
+    profile_paths=()
+    profile_dirs=()
+    preferred_profile=
+    if [[ -L "$ini" || ( -e "$ini" && ! -f "$ini" ) ]]; then
+        printf 'Cannot migrate an indirect profile registry at %s.\n' "$ini" >&2
+        return 1
     fi
-
-    if [[ -z "$default_path" ]]; then
-        section=
-        while IFS= read -r line || [[ -n "$line" ]]; do
-            line=${line%$'\r'}
-            case "$line" in
-                \[*\]) section=${line#\[}; section=${section%\]} ;;
-                Default=*)
-                    if [[ "$section" == Install* ]]; then
-                        val=${line#Default=}
-                        if [[ -n "$val" ]]; then
-                            default_path=$val
-                            break
-                        fi
-                    fi
-                    ;;
-            esac
-        done < "$profiles_ini"
-    fi
-
-    local cur_path= cur_default=0 first_path=
-    if [[ -z "$default_path" ]]; then
-        section=
-        while IFS= read -r line || [[ -n "$line" ]]; do
-            line=${line%$'\r'}
-            case "$line" in
-                \[*\])
-                    if [[ "$section" == Profile* && -n "$cur_path" ]]; then
-                        [[ -n "$first_path" ]] || first_path=$cur_path
-                        if (( cur_default )) && [[ -z "$default_path" ]]; then
-                            default_path=$cur_path
-                        fi
-                    fi
-                    section=${line#\[}; section=${section%\]}
-                    cur_path=
-                    cur_default=0
-                    ;;
-                Path=*) cur_path=${line#Path=} ;;
-                Default=1) cur_default=1 ;;
-            esac
-        done < "$profiles_ini"
-        if [[ "$section" == Profile* && -n "$cur_path" ]]; then
-            [[ -n "$first_path" ]] || first_path=$cur_path
-            if (( cur_default )) && [[ -z "$default_path" ]]; then
-                default_path=$cur_path
+    if [[ ! -f "$ini" ]]; then
+        # Older layouts can hold a profile at the root or in a child directory.
+        if [[ -f "$root/prefs.js" || -f "$root/times.json" || -f "$root/compatibility.ini" ]]; then
+            profile_dirs+=("$root")
+        fi
+        for dir in "$root"/* "$root"/Profiles/*; do
+            [[ -d "$dir" && ! -L "$dir" ]] || continue
+            if [[ -f "$dir/prefs.js" || -f "$dir/times.json" || -e "$dir/.parentlock" ||
+                  -L "$dir/.parentlock" || -e "$dir/lock" || -L "$dir/lock" ]]; then
+                dir=$(realpath -e -- "$dir") || return 1
+                [[ "$dir" == "$root/"* ]] || continue
+                profile_dirs+=("$dir")
             fi
-        fi
-        [[ -n "$default_path" ]] || default_path=$first_path
-    fi
-
-    rm -f -- "$installs_ini"
-
-    local tmp_ini
-    tmp_ini=$(mktemp "$root/.profiles.ini.migrating.XXXXXXXX")
-    local -a sec_lines=()
-    local sec_path= sec_rel=1 default_dir=
-    flush_profile_section() {
-        local l
-        if [[ -z "$section" ]]; then
-            return 0
-        fi
-        if [[ "$section" == Install* ]]; then
-            return 0
-        fi
-        printf '[%s]\n' "$section" >> "$tmp_ini"
-        for l in "${sec_lines[@]}"; do
-            if [[ "$section" == Profile* && "$l" == Default=* ]]; then
-                continue
-            fi
-            printf '%s\n' "$l" >> "$tmp_ini"
         done
-        if [[ "$section" == Profile* && -n "$default_path" && "$sec_path" == "$default_path" ]]; then
-            printf 'Default=1\n' >> "$tmp_ini"
-            if (( sec_rel )); then
-                default_dir="$root/$sec_path"
-            else
-                default_dir="$sec_path"
-            fi
-        fi
-        printf '\n' >> "$tmp_ini"
-    }
+        return 0
+    fi
 
-    section=
-    sec_lines=()
-    sec_path=
-    sec_rel=1
-    while IFS= read -r line || [[ -n "$line" ]]; do
+    mapfile -t lines < "$ini" || return 1
+    for line in "${lines[@]}" '[]'; do
         line=${line%$'\r'}
         case "$line" in
             \[*\])
-                flush_profile_section
-                section=${line#\[}; section=${section%\]}
-                sec_lines=()
-                sec_path=
-                sec_rel=1
-                ;;
-            '')
-                ;;
-            *)
-                if [[ -n "$section" ]]; then
-                    sec_lines+=("$line")
-                    case "$line" in
-                        Path=*) sec_path=${line#Path=} ;;
-                        IsRelative=0) sec_rel=0 ;;
-                        IsRelative=1) sec_rel=1 ;;
-                    esac
+                if [[ "$section" == Profile* && -n "$path" ]]; then
+                    dir=$(realpath -m -- "$root/$path") || return 1
+                    if [[ "$relative" != 1 || "$path" == /* || ( "$dir" != "$root" && "$dir" != "$root/"* ) ]]; then
+                        printf 'Cannot migrate external profile path %s in %s.\n' "$path" "$ini" >&2
+                        return 1
+                    fi
+                    if [[ -d "$root/$path" ]]; then
+                        profile_paths+=("$path")
+                        profile_dirs+=("$dir")
+                        if [[ "$is_default" == 1 && -z "$preferred_profile" ]]; then
+                            preferred_profile=$path
+                        fi
+                    fi
                 fi
+                section=${line:1:-1}
+                path=
+                relative=1
+                is_default=0
+                ;;
+            Path=*) path=${line#Path=} ;;
+            IsRelative=*) relative=${line#IsRelative=} ;;
+            Default=*) is_default=${line#Default=} ;;
+        esac
+    done
+}
+
+find_install_default() {
+    local ini=$1 prefix=$2 section= line profile
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        line=${line%$'\r'}
+        case "$line" in
+            \[*\]) section=${line:1:-1} ;;
+            Default=*)
+                [[ -n "$section" && "$section" == "$prefix"* ]] || continue
+                for profile in "${profile_paths[@]}"; do
+                    if [[ "${line#Default=}" == "$profile" ]]; then
+                        printf '%s\n' "$profile"
+                        return 0
+                    fi
+                done
                 ;;
         esac
-    done < "$profiles_ini"
-    flush_profile_section
-    mv -fT -- "$tmp_ini" "$profiles_ini"
+    done < "$ini"
+    return 1
+}
 
-    if [[ -n "$default_dir" && -d "$default_dir" ]]; then
-        local copied_root
-        copied_root=$(realpath -e -- "$root")
-        default_dir=$(realpath -e -- "$default_dir")
-        if [[ "$default_dir" == "$copied_root" || "$default_dir" == "$copied_root/"* ]]; then
-            printf '[Compatibility]\nLastVersion=0\n' > "$default_dir/compatibility.ini"
+rebind_migrated_profiles_ini() {
+    local root=$1 ini="$1/profiles.ini" installs_ini="$1/installs.ini"
+    local default_path= default_dir= tmp_ini section= line i dir
+    local -a profile_paths=() profile_dirs=()
+    local preferred_profile
+    read_profile_paths "$root" || return 1
+    if [[ -L "$installs_ini" || ( -e "$installs_ini" && ! -f "$installs_ini" ) ]]; then
+        printf 'Cannot migrate an indirect install registry at %s.\n' "$installs_ini" >&2
+        return 1
+    fi
+    if [[ -f "$installs_ini" ]]; then
+        # installs.ini uses bare install hashes as its section names.
+        default_path=$(find_install_default "$installs_ini" '') || default_path=
+    fi
+    if [[ -f "$ini" && -z "$default_path" ]]; then
+        default_path=$(find_install_default "$ini" Install) || default_path=
+    fi
+    default_path=${default_path:-${preferred_profile:-${profile_paths[0]:-}}}
+    for i in "${!profile_paths[@]}"; do
+        if [[ "${profile_paths[i]}" == "$default_path" ]]; then
+            default_dir=${profile_dirs[i]}
+            break
         fi
+    done
+    rm -f -- "$installs_ini" "$root/lock" "$root/.parentlock" || return 1
+    for dir in "${profile_dirs[@]}"; do
+        rm -f -- "$dir/lock" "$dir/.parentlock" "$dir/compatibility.ini" || return 1
+        rm -rf -- "$dir/startupCache" || return 1
+    done
+    [[ -f "$ini" ]] || return 0
+
+    tmp_ini=$(mktemp "$root/.profiles.ini.migrating.XXXXXXXX") || return 1
+    {
+        while IFS= read -r line || [[ -n "$line" ]]; do
+            line=${line%$'\r'}
+            if [[ "$line" == \[*\] ]]; then
+                section=${line:1:-1}
+            fi
+            [[ "$section" == Install* ]] && continue
+            if [[ "$section" == Profile* ]]; then
+                [[ "$line" == Default=* ]] && continue
+                if [[ -n "$default_path" && "$line" == "Path=$default_path" ]]; then
+                    printf '%s\nDefault=1\n' "$line" || return 1
+                    default_path=
+                    continue
+                fi
+            fi
+            printf '%s\n' "$line" || return 1
+        done < "$ini"
+    } > "$tmp_ini" || return 1
+    mv -fT -- "$tmp_ini" "$ini" || return 1
+    if [[ -n "$default_dir" ]]; then
+        printf '[Compatibility]\nLastVersion=0\n' > "$default_dir/compatibility.ini" || return 1
     fi
 }
 
-# Stage a clean copy before moving the destination aside, leaving the legacy
-# tree in place. Lock the profile root to serialize concurrent launchers.
+# Older util-linux versions lack flock --fcntl. Check the Linux lock table
+# for record locks in addition to holding a regular flock on the same inode.
+profile_record_lock_is_free() {
+    local file=$1 major minor inode identity id kind mode access pid device rest
+    read -r major minor inode < <(stat -Lc '%Hd %Ld %i' -- "$file") || return 1
+    printf -v identity '%02x:%02x:%s' "$major" "$minor" "$inode"
+    while read -r id kind mode access pid device rest; do
+        if [[ ( "$kind" == POSIX || "$kind" == OFDLCK ) && "$device" == "$identity" ]]; then
+            return 1
+        fi
+    done < /proc/locks
+}
+
+hold_profile_locks() {
+    local dir=$1 lock owner fd held
+    for lock in "$dir/.parentlock" "$dir/lock"; do
+        if [[ -L "$lock" ]]; then
+            owner=$(readlink -- "$lock") || return 1
+            [[ "$owner" =~ ^.+:\+?([1-9][0-9]*)$ ]] || return 1
+            if kill -0 "${BASH_REMATCH[1]}" 2>/dev/null || [[ -d "/proc/${BASH_REMATCH[1]}" ]]; then
+                return 1
+            fi
+        elif [[ -e "$lock" ]]; then
+            [[ -f "$lock" ]] || return 1
+            if (( ! use_ofd_locks )); then
+                profile_record_lock_is_free "$lock" || return 1
+            fi
+            for held in "${profile_lock_fds[@]}"; do
+                [[ "$lock" -ef "/proc/self/fd/$held" ]] && continue 2
+            done
+            exec {fd}< "$lock" || return 1
+            profile_lock_fds+=("$fd")
+            flock -xn "$fd" || return 1
+            if (( use_ofd_locks )); then
+                flock --fcntl -sn "$fd" || return 1
+            fi
+        fi
+    done
+}
+
+check_profile_root_locks() {
+    local root=$1 dir state
+    local -a profile_paths=() profile_dirs=()
+    local preferred_profile
+    read_profile_paths "$root" || return 1
+    profile_state=()
+    for dir in "$root" "${profile_dirs[@]}"; do
+        state=$(stat -Lc '%d:%i:%y:%z' -- "$dir") || return 1
+        profile_state+=("$dir:$state")
+        if ! hold_profile_locks "$dir"; then
+            printf 'Profile is locked at %s. Close the browser before migrating.\n' "$dir" >&2
+            return 1
+        fi
+    done
+}
+
+destination_is_stub() {
+    local dest=$1
+    [[ ! -e "$dest" && ! -L "$dest" ]] && return 0
+    [[ -d "$dest" && ! -L "$dest" && -r "$dest" && -x "$dest" ]] || return 1
+    local -a entries=("$dest"/*)
+    (( ${#entries[@]} == 0 )) && return 0
+    local stub="$dest/firefox-mpris"
+    [[ ${#entries[@]} == 1 && "${entries[0]}" == "$stub" &&
+        -d "$stub" && ! -L "$stub" && -r "$stub" && -x "$stub" ]] || return 1
+    entries=("$stub"/*)
+    (( ${#entries[@]} == 0 ))
+}
+
+warn_nonempty_destination() {
+    printf 'Warning: skipping automatic migration because %s contains existing data or is not a directory stub. Run --migrate-legacy to preserve a timestamped backup.\n' "$1" >&2
+}
+
+# Stage a clean copy before publishing it. The profile root lock serializes
+# launchers, and auto-migration only ever removes directories with rmdir.
 migrate_profile_root() (
-    local root=$1 force=${2:-0} tmp previous= entry timestamp
-    [[ -n "$root" && -d "$root/brandbrowser" ]] || return 0
+    local root=$1 force=$2 stage tmp previous= timestamp use_ofd_locks=0
+    local -a profile_lock_fds=() profile_state=() legacy_state=()
+    shopt -s dotglob nullglob
+    root=$(realpath -e -- "$root") || return 1
     local legacy="$root/brandbrowser" dest="$root/stratacat"
-    exec 9< "$root"
-    flock -x 9
+    exec 9< "$root" || return 1
+    flock -x 9 || return 1
 
-    if (( ! force )); then
-        [[ ! -e "$dest/profiles.ini" ]] || return 0
-        # Only replace a directory stub during automatic migration.
-        if [[ -L "$dest" || ( -e "$dest" && ! -d "$dest" ) ]]; then
-            return 0
-        fi
-        if [[ ! -e "$legacy/profiles.ini" && -d "$dest" ]]; then
-            entry=$(find "$dest" -mindepth 1 -maxdepth 1 -print -quit)
-            [[ -z "$entry" ]] || return 0
-        fi
+    if (( ! force )) && [[ -d "$dest" && ! -L "$dest" && -f "$dest/profiles.ini" && ! -L "$dest/profiles.ini" ]]; then
+        return 0
     fi
+    if (( ! force )) && ! destination_is_stub "$dest"; then
+        warn_nonempty_destination "$dest"
+        return 0
+    fi
+    if [[ -L "$legacy" || ( -d "$dest" && -L "$dest" ) ]]; then
+        printf 'Cannot migrate linked profile roots at %s or %s.\n' "$legacy" "$dest" >&2
+        return 1
+    fi
+    if [[ "$(flock --help)" == *--fcntl* ]]; then
+        use_ofd_locks=1
+    fi
+    if (( force )) && [[ -d "$dest" ]]; then
+        check_profile_root_locks "$dest" || return 1
+    fi
+    check_profile_root_locks "$legacy" || return 1
+    legacy_state=("${profile_state[@]}")
 
-    tmp=$(mktemp -d "$root/stratacat.migrating.XXXXXXXX")
-    trap 'rm -rf -- "$tmp"' EXIT
-    cp -a -- "$legacy/." "$tmp"
-    find "$tmp" \( -name compatibility.ini -o -name startupCache -o -name lock -o -name .parentlock \) -prune -exec rm -rf -- {} +
-    rebind_migrated_profiles_ini "$tmp"
+    stage=$(mktemp -d "$root/stratacat.migrating.XXXXXXXX") || return 1
+    trap 'rm -rf -- "$stage"' EXIT
+    tmp="$stage/stratacat"
+    cp -a -- "$legacy/." "$tmp" || return 1
+    rebind_migrated_profiles_ini "$tmp" || return 1
+    check_profile_root_locks "$legacy" || return 1
+    if [[ "$(printf '%q ' "${legacy_state[@]}")" != "$(printf '%q ' "${profile_state[@]}")" ]]; then
+        printf 'Profile directory changed while copying %s. Close the browser and retry migration.\n' "$legacy" >&2
+        return 1
+    fi
 
     if [[ -e "$dest" || -L "$dest" ]]; then
         if (( force )); then
-            timestamp=$(date +%Y%m%d-%H%M%S)
+            if [[ -d "$dest" ]]; then
+                check_profile_root_locks "$dest" || return 1
+            fi
+            timestamp=$(date +%Y%m%d-%H%M%S) || return 1
             previous="$root/stratacat.backup.$timestamp.$$"
+            if [[ -e "$previous" || -L "$previous" ]]; then
+                printf 'Cannot move %s aside because %s already exists.\n' "$dest" "$previous" >&2
+                return 1
+            fi
+            mv -T -- "$dest" "$previous" || return 1
         else
-            previous="$root/stratacat.stub.$$"
+            if ! destination_is_stub "$dest" ||
+                { [[ -d "$dest/firefox-mpris" ]] && ! rmdir -- "$dest/firefox-mpris"; } ||
+                ! rmdir -- "$dest"; then
+                warn_nonempty_destination "$dest"
+                return 0
+            fi
         fi
-        if [[ -e "$previous" || -L "$previous" ]]; then
-            printf 'Cannot move %s aside because %s already exists.\n' "$dest" "$previous" >&2
-            return 1
-        fi
-        mv -T -- "$dest" "$previous"
     fi
 
     if ! mv -nT -- "$tmp" "$dest" || [[ -d "$tmp" ]]; then
@@ -318,13 +404,11 @@ migrate_profile_root() (
         if [[ -n "$previous" ]]; then
             printf 'Previous Stratacat profile backed up to %s.\n' "$previous"
         fi
-    elif [[ -n "$previous" ]]; then
-        rm -rf -- "$previous"
     fi
 )
 
 migrate_legacy_profiles() {
-    local force=$1 arg root config_root= found=0
+    local force=$1 arg root config_root= found=0 tool
     shift
     for arg in "$@"; do
         case "$arg" in
@@ -344,8 +428,20 @@ migrate_legacy_profiles() {
     fi
     for root in "${roots[@]}"; do
         if [[ -n "$root" && -d "$root/brandbrowser" ]]; then
-            migrate_profile_root "$root" "$force"
             found=1
+            for tool in flock realpath; do
+                if ! command -v "$tool" >/dev/null 2>&1; then
+                    if (( force )); then
+                        die "Install $tool before running --migrate-legacy."
+                    fi
+                    printf 'Warning: automatic profile migration skipped. Install %s to enable migration.\n' "$tool" >&2
+                    return 0
+                fi
+            done
+            if ! migrate_profile_root "$root" "$force"; then
+                (( ! force )) || return 1
+                printf 'Warning: automatic profile migration failed for %s.\n' "$root/brandbrowser" >&2
+            fi
         fi
     done
     if (( force && ! found )); then
@@ -353,8 +449,82 @@ migrate_legacy_profiles() {
     fi
 }
 
+verify_packaged_digest() {
+    local file=$1 artifact=$2 digest=$3 line expected=
+    local record='^([[:xdigit:]]{64})[[:blank:]][[:blank:]*](.+)$'
+    [[ -e "$file" || -L "$file" ]] || return 0
+    [[ -f "$file" && -r "$file" ]] || die "Could not read $file."
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        line=${line%$'\r'}
+        if [[ "$line" =~ $record && "${BASH_REMATCH[2]#./}" == "$artifact" ]]; then
+            [[ -z "$expected" ]] || die "Multiple SHA-256 entries for $artifact in $file."
+            expected=${BASH_REMATCH[1],,}
+        fi
+    done < "$file"
+    [[ -n "$expected" ]] || die "Missing SHA-256 entry for $artifact in $file."
+    [[ "$digest" == "$expected" ]] || die "SHA-256 mismatch for $artifact in $file."
+}
+
+extract_packaged_browser() (
+    local tarball=$1 stage digest extracted
+    stage=$(mktemp -d "$dist_dir/.app.XXXXXXXX")
+    trap 'rm -rf -- "$stage"' EXIT
+    cp --reflink=auto -- "$tarball" "$stage/browser.tar.xz"
+    digest=$(sha256sum < "$stage/browser.tar.xz")
+    digest=${digest%% *}
+    verify_packaged_digest "$dist_dir/SHA256SUMS" "${tarball##*/}" "$digest"
+
+    extracted="$dist_dir/app-$digest"
+    if [[ ! -e "$extracted" && ! -L "$extracted" ]]; then
+        mkdir -- "$stage/unpacked"
+        tar --no-same-owner -xf "$stage/browser.tar.xz" -C "$stage/unpacked"
+        [[ -x "$stage/unpacked/stratacat/stratacat" ]] || die "No executable Stratacat browser found in $tarball."
+        if [[ -d "$stage/unpacked/stratacat/browser" ]]; then
+            touch -- "$stage/unpacked/stratacat/browser/.purgecaches"
+        fi
+        mv -T -- "$stage/unpacked" "$extracted"
+    fi
+    [[ -x "$extracted/stratacat/stratacat" ]] || die "Missing Stratacat browser in $extracted."
+
+    # Keep the desktop install command pointed at bundled icons. Browser
+    # processes use the digest directory directly, even after another launch.
+    if [[ ! -e "$app_root" || -L "$app_root" ]]; then
+        if [[ ! "$app_root" -ef "$extracted" ]]; then
+            ln -s -- "${extracted##*/}" "$stage/app-link"
+            mv -fT -- "$stage/app-link" "$app_root"
+        fi
+    fi
+    printf '%s\n' "$extracted"
+)
+
+find_build_browser() {
+    local obj=${STRATACAT_OBJ_DIR:-${BRANDBROWSER_OBJ_DIR:-}} pointer latest
+    local -a candidates=()
+    if [[ -n "$obj" ]]; then
+        candidates=("$obj")
+    else
+        pointer=$(latest_build_pointer)
+        if [[ -f "$pointer" ]] && IFS= read -r latest < "$pointer" && [[ "$latest" == /* ]]; then
+            candidates+=("$latest")
+        fi
+        local src=${STRATACAT_SRC_DIR:-${BRANDBROWSER_SRC_DIR:-}}
+        if [[ -n "$src" ]]; then
+            candidates+=("$src/obj-brand-browser")
+        fi
+        candidates+=("$repo_dir"/build/obj-{stratacat,brandbrowser,brand-browser}
+                     "$repo_dir"/obj-{brandbrowser,brand-browser})
+    fi
+    for obj in "${candidates[@]}"; do
+        if [[ -x "$obj/dist/bin/stratacat" ]]; then
+            printf '%s\n' "$obj/dist/bin/stratacat"
+            return 0
+        fi
+    done
+    return 1
+}
+
 if [[ "${1:-}" == "--install-desktop" ]]; then
-    install_desktop_integration || true
+    install_desktop_integration
     exit 0
 fi
 if [[ "${1:-}" == "--migrate-legacy" ]]; then
@@ -362,49 +532,36 @@ if [[ "${1:-}" == "--migrate-legacy" ]]; then
     exit 0
 fi
 
-tarball="$repo_dir/dist/stratacat-1.0-linux-$(uname -m).tar.xz"
-stamp_file="$app_root/.sha256"
-app_bin="$app_root/stratacat/stratacat"
-build_bin="$repo_dir/build/obj-stratacat/dist/bin/stratacat"
-legacy_build_bin="$repo_dir/build/obj-brandbrowser/dist/bin/stratacat"
-fresh_extract=0
+arch=$(uname -m)
+tarball="$dist_dir/stratacat-1.0-linux-$arch.tar.xz"
 browser_bin=
-if [[ -f "$tarball" ]]; then
-    want_sha=$(sha256sum -- "$tarball" | awk '{print $1}')
-    have_sha=$(cat -- "$stamp_file" 2>/dev/null || true)
-    if [[ ! -x "$app_bin" || "$want_sha" != "$have_sha" ]]; then
-        mkdir -p -- "$repo_dir/dist"
-        tmp_dir=$(mktemp -d "$repo_dir/dist/.app.XXXXXXXX")
-        trap 'rm -rf -- "$tmp_dir"' EXIT
-        tar -xf "$tarball" -C "$tmp_dir"
-        if [[ -d "$tmp_dir/stratacat/browser" ]]; then
-            touch -- "$tmp_dir/stratacat/browser/.purgecaches"
+if [[ -d "$dist_dir" ]]; then
+    if command -v flock >/dev/null 2>&1; then
+        # scripts/package.sh holds the same directory lock during publication.
+        exec 8< "$dist_dir"
+        flock -x 8
+        if [[ -f "$tarball" ]]; then
+            app_root=$(extract_packaged_browser "$tarball")
+            browser_bin="$app_root/stratacat/stratacat"
         fi
-        printf '%s\n' "$want_sha" > "$tmp_dir/.sha256"
-        rm -rf -- "$app_root"
-        mv -T -- "$tmp_dir" "$app_root"
-        trap - EXIT
-        fresh_extract=1
+        exec 8<&-
+    elif [[ -f "$tarball" ]]; then
+        browser_bin=$(find_build_browser) || die "Install flock to launch the packaged browser."
+        printf 'Warning: launching the local build. Install flock to use the packaged browser.\n' >&2
     fi
-    browser_bin="$app_bin"
-elif [[ -x "$build_bin" ]]; then
-    browser_bin="$build_bin"
-elif [[ -x "$legacy_build_bin" ]]; then
-    browser_bin="$legacy_build_bin"
-else
-    printf 'Stratacat not found. Run scripts/package.sh first.\n' >&2
-    exit 1
+fi
+if [[ -z "$browser_bin" ]]; then
+    browser_bin=$(find_build_browser) || die "Browser executable not found. Run scripts/build.sh or scripts/package.sh."
 fi
 
-desktop_file=
-if [[ -n "${HOME:-}" ]]; then
+if [[ -n "${XDG_DATA_HOME:-${HOME:-}}" && -f "$desktop_template" ]]; then
     desktop_file="${XDG_DATA_HOME:-$HOME/.local/share}/applications/stratacat.desktop"
-fi
-if (( fresh_extract )) || [[ -n "$desktop_file" && ! -f "$desktop_file" ]] || \
-    { [[ -n "$desktop_file" ]] && desktop_icons_need_refresh; }; then
-    install_desktop_integration || true
+    if [[ ! -f "$desktop_file" ]] ||
+        { command -v cmp >/dev/null 2>&1 && ! cmp -s -- "$desktop_file" <(render_desktop_entry); } ||
+        desktop_icons_need_refresh; then
+        install_desktop_integration || true
+    fi
 fi
 
 migrate_legacy_profiles 0 "$@"
-
 exec "$browser_bin" "$@"

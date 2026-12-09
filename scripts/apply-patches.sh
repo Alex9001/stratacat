@@ -15,11 +15,10 @@ if ! "$check" && [[ -f "$source_dir/mach" ]]; then
     printf '%s\n' "$source_dir"
     exit 0
 fi
-if [[ -n ${BRANDBROWSER_UPSTREAM_DIR:-} ]]; then
-    [[ -f "$BRANDBROWSER_UPSTREAM_DIR/mach" ]] || die "Missing $BRANDBROWSER_UPSTREAM_DIR/mach"
+if [[ -n "$upstream_dir" ]]; then
+    [[ -f "$upstream_dir/mach" ]] || die "Missing $upstream_dir/mach"
 else
     [[ -f "$archive" ]] || die "Missing $archive. Run scripts/fetch-upstream.sh first."
-    verify_archive "$archive" || die "SHA-256 mismatch for $archive"
 fi
 
 stage_parent="$build_dir"
@@ -30,11 +29,13 @@ mkdir -p -- "$stage_parent"
 stage=$(mktemp -d "$stage_parent/.patch.XXXXXXXX")
 trap 'rm -rf -- "$stage"' EXIT
 tree="$stage/$UPSTREAM_EXTRACTED_DIR"
-if [[ -n ${BRANDBROWSER_UPSTREAM_DIR:-} ]]; then
+if [[ -n "$upstream_dir" ]]; then
     mkdir -- "$tree"
-    cp -a --reflink=auto -- "$BRANDBROWSER_UPSTREAM_DIR/." "$tree/"
+    cp -a --reflink=auto -- "$upstream_dir/." "$tree/"
 else
-    tar -xJf "$archive" -C "$stage" --no-same-owner
+    cp --reflink=auto -- "$archive" "$stage/upstream.tar.xz"
+    verify_archive "$stage/upstream.tar.xz" || die "SHA-256 mismatch for $archive"
+    tar -xJf "$stage/upstream.tar.xz" -C "$stage" --no-same-owner
     [[ -f "$tree/mach" ]] || die "Missing $UPSTREAM_EXTRACTED_DIR/mach in $UPSTREAM_TARBALL"
 fi
 for patch in "${patches[@]}"; do

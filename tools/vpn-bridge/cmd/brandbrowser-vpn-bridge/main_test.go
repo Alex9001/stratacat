@@ -63,14 +63,14 @@ func TestCLIValidateWireGuardAndOpenVPN(t *testing.T) {
 		t.Fatalf("unexpected output %q", stdout.String())
 	}
 
-	ovpnPath := writeTempConfig(t, "client\ndev tun\nproto udp\nremote vpn.example.com 1194\nca ca.crt\n")
+	ovpnPath := writeTempConfig(t, "client\ndev tun\nproto udp\nremote vpn.example.com 1194\n<ca>\nca-data\n</ca>\n")
 	stdout.Reset()
 	stderr.Reset()
 	if code := run([]string{"validate", "-type", "openvpn", "-config", ovpnPath}, &stdout, &stderr); code != 0 {
 		t.Fatalf("openvpn validate exit = %d stderr %s", code, stderr.String())
 	}
 
-	dangerousOVPN := writeTempConfig(t, "client\ndev tun\nproto udp\nremote vpn.example.com 1194\nca ca.crt\nup /bin/sh\n")
+	dangerousOVPN := writeTempConfig(t, "client\ndev tun\nproto udp\nremote vpn.example.com 1194\n<ca>\nca-data\n</ca>\nup /bin/sh\n")
 	stdout.Reset()
 	stderr.Reset()
 	if code := run([]string{"validate", "-type", "openvpn", "-config", dangerousOVPN}, &stdout, &stderr); code == 0 {

@@ -388,3 +388,25 @@ func TestCloseCancelsInProgressDial(t *testing.T) {
 	}
 	<-dialer.stopped
 }
+
+func TestSessionLimitAndRelayIdleTimeout(t *testing.T) {
+	_, listener := startSOCKSServer(t, Config{Dialer: echoDialer{}, MaxSessions: 1, IdleTimeout: 150 * time.Millisecond})
+	first := listener.dial(t)
+	socksHandshake(t, first, "", "", false)
+	excess := listener.dial(t)
+	_ = excess.SetReadDeadline(time.Now().Add(time.Second))
+	var one [1]byte
+	if _, err := excess.Read(one[:]); !errors.Is(err, io.EOF) {
+		t.Fatalf("excess session: %v", err)
+	}
+	socksConnectIPv4(t, first, [4]byte{127, 0, 0, 1}, 80)
+	for i := 0; i < 4; i++ {
+		time.Sleep(50 * time.Millisecond)
+		writeAll(t, first, []byte("x"))
+		readExactly(t, first, 1)
+	}
+	_ = first.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if _, err := first.Read(one[:]); !errors.Is(err, io.EOF) {
+		t.Fatalf("idle relay: %v", err)
+	}
+}

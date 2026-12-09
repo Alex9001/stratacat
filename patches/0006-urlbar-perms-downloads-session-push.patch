@@ -139,7 +139,7 @@
            throw new Error("Null principal");
 --- a/toolkit/mozapps/downloads/DownloadLastDir.sys.mjs
 +++ b/toolkit/mozapps/downloads/DownloadLastDir.sys.mjs
-@@ -41,6 +41,44 @@
+@@ -41,6 +41,48 @@
  let nonPrivateLoadContext = Cu.createLoadContext();
  let privateLoadContext = Cu.createPrivateLoadContext();
  
@@ -153,17 +153,21 @@
 +}
 +
 +function brandUserContextIdForWindow(window) {
++  // A blocked context or an unavailable router must still use branded storage.
++  const sourceId = Number(window?.browsingContext?.originAttributes?.userContextId);
++  if (sourceId > 0) {
++    return sourceId;
++  }
 +  try {
-+    let router = getBrandModule("BrandRouter");
-+    let value =
-+      router?.activeWindowUserContextId?.(window);
-+    if (value && typeof value == "object") {
-+      value = value.userContextId;
++    const router = getBrandModule("BrandRouter");
++    const activeId = router?.activeWindowUserContextId(window);
++    if (activeId > 0) {
++      return activeId;
 +    }
-+    value = Number(value);
-+    return Number.isInteger(value) && value > 0 ? value : 0;
-+  } catch (ex) {}
-+  return 0;
++  } catch (ex) {
++    console.error("BrandRouter: download context lookup failed", ex);
++  }
++  return Number(window?.gBrowser?.selectedTab?.userContextId) || 0;
 +}
 +
 +function fileFromBrandValue(value) {
@@ -184,7 +188,7 @@
  var observer = {
    QueryInterface: ChromeUtils.generateQI(["nsIObserver"]),
  
-@@ -110,6 +148,7 @@
+@@ -110,6 +152,7 @@
      // safe because we only care about the private browsing state. All the
      // rest of the load context isn't of interest to the content pref service.
      this.fakeContext = isPrivate ? privateLoadContext : nonPrivateLoadContext;
@@ -192,14 +196,11 @@
    }
  
    isPrivate() {
-@@ -128,7 +167,26 @@
+@@ -128,7 +171,22 @@
      gDownloadLastDirFile = null;
    }
  
 +  #getBrandLastFile() {
-+    if (!this.brandUserContextId) {
-+      return null;
-+    }
 +    try {
 +      return fileFromBrandValue(
 +        getBrandModule("BrandFileGuard")?.getDownloadDirForContext?.(
@@ -211,38 +212,37 @@
 +  }
 +
    #getLastFile() {
-+    let brandedFile = this.#getBrandLastFile();
-+    if (brandedFile) {
-+      return brandedFile;
++    if (this.brandUserContextId > 0) {
++      return this.#getBrandLastFile();
 +    }
 +
      if (gDownloadLastDirFile && !gDownloadLastDirFile.exists()) {
        gDownloadLastDirFile = null;
      }
-@@ -143,6 +201,11 @@
+@@ -143,6 +201,10 @@
    }
  
    async getFileAsync(aURI) {
-+    let brandedFile = this.#getBrandLastFile();
-+    if (brandedFile) {
-+      return brandedFile;
++    if (this.brandUserContextId > 0) {
++      return this.#getBrandLastFile();
 +    }
 +
      let plainPrefFile = this.#getLastFile();
      if (!aURI || !lazy.isContentPrefEnabled) {
        return plainPrefFile;
-@@ -181,6 +244,16 @@
+@@ -181,6 +243,17 @@
    }
  
    setFile(aURI, aFile) {
-+    if (this.brandUserContextId) {
++    if (this.brandUserContextId > 0) {
 +      try {
-+        let guard = getBrandModule("BrandFileGuard");
-+        if (typeof guard?.setDownloadDirForContext == "function") {
-+          guard.setDownloadDirForContext(this.brandUserContextId, aFile);
-+          return;
-+        }
-+      } catch (ex) {}
++        getBrandModule("BrandFileGuard")
++          .setDownloadDirForContext(this.brandUserContextId, aFile)
++          .catch(console.error);
++      } catch (ex) {
++        console.error("BrandFileGuard: download directory update failed", ex);
++      }
++      return;
 +    }
 +
      if (aURI && lazy.isContentPrefEnabled) {
@@ -274,97 +274,29 @@
        aReferrer,
 --- a/browser/components/sessionstore/SessionStore.sys.mjs
 +++ b/browser/components/sessionstore/SessionStore.sys.mjs
-@@ -207,6 +207,89 @@
+@@ -207,6 +207,21 @@
    return Services.io.newURI("about:blank");
  });
  
-+function getBrandRouter() {
-+  try {
-+    return ChromeUtils.importESModule(
-+      "resource:///modules/brandbrowser/BrandRouter.sys.mjs"
-+    ).BrandRouter;
-+  } catch (ex) {}
-+  return null;
-+}
-+
 +function validateBrandSessionState(state, singleWindow = false) {
-+  let router = getBrandRouter();
-+  if (!router || !state || typeof state != "object") {
-+    return state;
-+  }
-+
 +  try {
-+    // Give the router a session root even when restoring one window directly.
-+    let root = singleWindow ? { windows: [state] } : state;
-+    if (typeof router.validateSessionState == "function") {
-+      root = router.validateSessionState(root) || root;
-+    }
-+    if (typeof router.isValidUserContextId != "function") {
++    const { BrandRouter } = ChromeUtils.importESModule(
++      "resource:///modules/brandbrowser/BrandRouter.sys.mjs"
++    );
++    const root = BrandRouter.validateSessionState(singleWindow ? { windows: [state] } : state);
++    if (root && typeof root == "object") {
 +      return singleWindow ? root.windows[0] ?? { tabs: [] } : root;
 +    }
-+
-+    let isValidUserContextId = value => {
-+      value = Number(value) || 0;
-+      return !value || !!router.isValidUserContextId(value);
-+    };
-+
-+    let filterCookies = data => {
-+      if (Array.isArray(data.cookies)) {
-+        data.cookies = data.cookies.filter(cookie =>
-+          isValidUserContextId(cookie?.originAttributes?.userContextId)
-+        );
-+      }
-+    };
-+    let validClosedTab = tab => isValidUserContextId(tab.state?.userContextId);
-+    let validateWindowState = windowState => {
-+      filterCookies(windowState);
-+      if (Array.isArray(windowState.tabs)) {
-+        let tabs = windowState.tabs;
-+        windowState.tabs = tabs.filter(tab =>
-+          isValidUserContextId(tab.userContextId)
-+        );
-+        if (windowState.selected && windowState.tabs.length != tabs.length) {
-+          let selected = windowState.tabs.indexOf(tabs[windowState.selected - 1]);
-+          windowState.selected = selected >= 0
-+            ? selected + 1
-+            : Math.min(windowState.selected, windowState.tabs.length);
-+        }
-+      }
-+      if (Array.isArray(windowState._closedTabs)) {
-+        windowState._closedTabs = windowState._closedTabs.filter(validClosedTab);
-+      }
-+      if (Array.isArray(windowState.closedGroups)) {
-+        windowState.closedGroups = windowState.closedGroups.filter(group => {
-+          if (!Array.isArray(group?.tabs)) {
-+            return true;
-+          }
-+          group.tabs = group.tabs.filter(validClosedTab);
-+          return group.tabs.length > 0;
-+        });
-+      }
-+    };
-+
-+    filterCookies(root);
-+    root.windows?.forEach(validateWindowState);
-+    if (Array.isArray(root._closedWindows)) {
-+      root._closedWindows = root._closedWindows.filter(closedWindow => {
-+        validateWindowState(closedWindow);
-+        return (
-+          closedWindow.tabs?.length ||
-+          closedWindow._closedTabs?.length ||
-+          closedWindow.closedGroups?.length
-+        );
-+      });
-+    }
-+    return singleWindow ? root.windows[0] ?? { tabs: [] } : root;
-+  } catch (ex) {}
-+  return state;
++  } catch (ex) {
++    console.error("BrandRouter: session validation failed", ex);
++  }
++  return singleWindow ? { tabs: [] } : { windows: [], cookies: [] };
 +}
 +
  XPCOMUtils.defineLazyPreferenceGetter(
    lazy,
    "gRestoreWindowsToVirtualDesktop",
-@@ -2177,6 +2260,7 @@
+@@ -2177,6 +2192,7 @@
            this._globalState.setFromState(aInitialState);
  
            // Restore session cookies before loading any tabs.
@@ -372,17 +304,18 @@
            lazy.SessionCookies.restore(aInitialState.cookies || []);
  
            let overwrite = this._isCmdLineEmpty(aWindow, aInitialState);
-@@ -2214,6 +2298,9 @@
-         this._restoreCount = this._deferredInitialState.windows
-           ? this._deferredInitialState.windows.length
-           : 0;
+@@ -2213,7 +2229,10 @@
+         this._globalState.setFromState(this._deferredInitialState);
 +        this._deferredInitialState = validateBrandSessionState(
 +          this._deferredInitialState
 +        );
+         this._restoreCount = this._deferredInitialState.windows
+           ? this._deferredInitialState.windows.length
+           : 0;
          this.restoreWindows(aWindow, this._deferredInitialState, {
            firstWindow: true,
          });
-@@ -2304,6 +2391,7 @@
+@@ -2304,6 +2323,7 @@
      ) {
        let lastSessionState = LastSession.getState();
        this._globalState.setFromState(lastSessionState);
@@ -390,7 +323,7 @@
        lazy.SessionCookies.restore(lastSessionState.cookies || []);
        if (
          !Services.prefs.getBoolPref(
-@@ -4023,6 +4111,7 @@
+@@ -4023,6 +4043,7 @@
      this._globalState.setFromState(state);
  
      // Restore session cookies.
@@ -398,7 +331,7 @@
      lazy.SessionCookies.restore(state.cookies || []);
  
      // restore to the given state
-@@ -5285,6 +5374,7 @@
+@@ -5285,6 +5306,7 @@
      let windowsToOpen = [];
  
      // Restore session cookies.
@@ -406,7 +339,7 @@
      lazy.SessionCookies.restore(lastSessionState.cookies || []);
  
      // Restore into windows or open new ones as needed.
-@@ -6000,6 +6090,8 @@
+@@ -6000,6 +6022,8 @@
     *        external link as well
     */
    restoreWindow: function ssi_restoreWindow(aWindow, winData, aOptions = {}) {
@@ -415,7 +348,7 @@
      let overwriteTabs = aOptions && aOptions.overwriteTabs;
      let firstWindow = aOptions && aOptions.firstWindow;
  
-@@ -6355,6 +6447,8 @@
+@@ -6355,6 +6379,8 @@
        return;
      }
  

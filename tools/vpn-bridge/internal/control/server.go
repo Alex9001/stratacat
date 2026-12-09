@@ -17,7 +17,7 @@ import (
 	"time"
 )
 
-const maxRequestBody = 1024 * 1024
+const maxRequestBody = 2 << 20
 
 type Controller interface {
 	ListTunnels(ctx context.Context) []Tunnel
@@ -25,6 +25,7 @@ type Controller interface {
 	RestartTunnel(ctx context.Context, id string) (Tunnel, error)
 	StopTunnel(ctx context.Context, id string) (Tunnel, error)
 	TunnelStatus(ctx context.Context, id string) (Tunnel, error)
+	DeleteTunnel(ctx context.Context, id string) error
 	ValidateTunnel(ctx context.Context, req ValidateRequest) error
 }
 
@@ -42,8 +43,6 @@ type Server struct {
 	mu       sync.Mutex
 	listener net.Listener
 	http     *http.Server
-	unixPath string
-	unixFile os.FileInfo
 	closed   bool
 }
 
@@ -90,10 +89,9 @@ func (s *Server) Start() error {
 		return errors.New("control server is already running")
 	}
 	var listener net.Listener
-	var unixPath string
 	var err error
 	if s.cfg.UnixSocket != "" {
-		listener, unixPath, s.unixFile, err = listenUnix0600(s.cfg.UnixSocket)
+		listener, err = listenUnix0600(s.cfg.UnixSocket)
 	} else {
 		address := s.cfg.Address
 		if host, port, _ := net.SplitHostPort(address); host == "localhost" {
@@ -108,7 +106,6 @@ func (s *Server) Start() error {
 	}
 
 	s.listener = listener
-	s.unixPath = unixPath
 	go func() {
 		_ = s.http.Serve(listener)
 	}()
@@ -118,10 +115,7 @@ func (s *Server) Start() error {
 func (s *Server) Close(ctx context.Context) error {
 	s.mu.Lock()
 	listener := s.listener
-	unixPath := s.unixPath
-	unixFile := s.unixFile
 	s.listener = nil
-	s.unixPath = ""
 	s.closed = true
 	s.mu.Unlock()
 	err := s.http.Shutdown(ctx)
@@ -131,11 +125,9 @@ func (s *Server) Close(ctx context.Context) error {
 	// Shutdown closes registered listeners. Close it directly in case Serve
 	// was still starting when Shutdown ran.
 	if listener != nil {
-		_ = listener.Close()
-	}
-	if unixPath != "" {
-		if current, statErr := os.Lstat(unixPath); statErr == nil && os.SameFile(current, unixFile) {
-			_ = os.Remove(unixPath)
+		closeErr := listener.Close()
+		if !errors.Is(closeErr, net.ErrClosed) {
+			err = errors.Join(err, closeErr)
 		}
 	}
 	return err
@@ -162,50 +154,86 @@ func validateLoopbackAddress(address string) error {
 	return nil
 }
 
-func listenUnix0600(finalPath string) (net.Listener, string, os.FileInfo, error) {
+func listenUnix0600(finalPath string) (net.Listener, error) {
 	if finalPath == "" || strings.ContainsRune(finalPath, 0) {
-		return nil, "", nil, errors.New("UNIX socket path is invalid")
+		return nil, errors.New("UNIX socket path is invalid")
 	}
 	finalPath, err := filepath.Abs(finalPath)
 	if err != nil {
-		return nil, "", nil, errors.New("failed resolving UNIX socket path")
+		return nil, errors.New("failed resolving UNIX socket path")
 	}
-	if err := removeStaleUnixSocket(finalPath); err != nil {
-		return nil, "", nil, fmt.Errorf("failed preparing UNIX socket path: %w", err)
+	parent, err := openDirectory(filepath.Dir(finalPath), false)
+	if err != nil {
+		return nil, err
 	}
-	dir := filepath.Dir(finalPath)
+	keep := false
+	defer func() {
+		if !keep {
+			parent.file.Close()
+		}
+	}()
+	dir := parent.path
+	finalPath = filepath.Join(dir, filepath.Base(finalPath))
+	if err := removeStaleUnixSocketWithDial(parent, finalPath, net.DialTimeout); err != nil {
+		return nil, err
+	}
 	tmpDir, err := os.MkdirTemp(dir, ".s-")
 	if err != nil {
-		return nil, "", nil, err
+		return nil, err
 	}
 	defer os.RemoveAll(tmpDir)
 	tmpPath := filepath.Join(tmpDir, "s")
 	listener, err := net.Listen("unix", tmpPath)
 	if err != nil {
-		return nil, "", nil, err
+		return nil, err
 	}
 	listener.(*net.UnixListener).SetUnlinkOnClose(false)
 	if err := os.Chmod(tmpPath, 0o600); err != nil {
 		listener.Close()
-		return nil, "", nil, errors.New("failed securing UNIX socket permissions")
+		return nil, errors.New("failed securing UNIX socket permissions")
 	}
 	socket, err := os.Lstat(tmpPath)
 	if err != nil {
 		listener.Close()
-		return nil, "", nil, errors.New("failed reading UNIX socket metadata")
+		return nil, errors.New("failed reading UNIX socket metadata")
 	}
 	if err := os.Link(tmpPath, finalPath); err != nil {
 		listener.Close()
-		return nil, "", nil, fmt.Errorf("failed installing UNIX socket: %w", err)
+		return nil, fmt.Errorf("failed installing UNIX socket: %w", err)
 	}
-	return listener, finalPath, socket, nil
+	keep = true
+	return &controlSocket{Listener: listener, parent: parent, path: finalPath, socket: socket}, nil
 }
 
-func removeStaleUnixSocket(path string) error {
-	return removeStaleUnixSocketWithDial(path, net.DialTimeout)
+type controlSocket struct {
+	net.Listener
+	parent *controlDir
+	path   string
+	socket os.FileInfo
+	once   sync.Once
+	err    error
 }
 
-func removeStaleUnixSocketWithDial(path string, dial func(network, address string, timeout time.Duration) (net.Conn, error)) error {
+func (s *controlSocket) Close() error {
+	s.once.Do(func() {
+		defer s.parent.file.Close()
+		s.err = s.Listener.Close()
+		if _, err := s.parent.check(); err != nil {
+			s.err = errors.Join(s.err, err)
+			return
+		}
+		current, err := os.Lstat(s.path)
+		if err == nil && os.SameFile(current, s.socket) {
+			err = os.Remove(s.path)
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			s.err = errors.Join(s.err, err)
+		}
+	})
+	return s.err
+}
+
+func removeStaleUnixSocketWithDial(parent *controlDir, path string, dial func(network, address string, timeout time.Duration) (net.Conn, error)) error {
 	socket, err := os.Lstat(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
@@ -230,6 +258,9 @@ func removeStaleUnixSocketWithDial(path string, dial func(network, address strin
 	}
 
 	// The path may have changed while the dial was in progress.
+	if _, err := parent.check(); err != nil {
+		return err
+	}
 	current, err := os.Lstat(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
@@ -289,7 +320,7 @@ func (s *Server) handleTunnels(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleStartTunnel(w http.ResponseWriter, r *http.Request) {
 	var req StartTunnelRequest
 	if err := decodeJSON(w, r, &req); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid JSON request")
+		writeDecodeError(w, err)
 		return
 	}
 	if reservedTunnelID(req.ID) {
@@ -332,7 +363,7 @@ func (s *Server) handleTunnelByID(w http.ResponseWriter, r *http.Request) {
 					return
 				}
 				if err := decodeJSON(w, r, &action); err != nil {
-					writeError(w, http.StatusBadRequest, "invalid JSON request")
+					writeDecodeError(w, err)
 					return
 				}
 			}
@@ -357,6 +388,14 @@ func (s *Server) handleTunnelByID(w http.ResponseWriter, r *http.Request) {
 	}
 	if reservedTunnelID(id) {
 		writeError(w, http.StatusBadRequest, "tunnel ID is reserved")
+		return
+	}
+	if r.Method == http.MethodDelete && len(parts) == 1 {
+		if err := s.controller.DeleteTunnel(r.Context(), id); err != nil {
+			writeError(w, statusForControllerError(err), safeError(err))
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
 		return
 	}
 	if r.Method == http.MethodGet && (len(parts) == 1 || (len(parts) == 2 && parts[1] == "status")) {
@@ -399,7 +438,7 @@ func (s *Server) handleValidate(w http.ResponseWriter, r *http.Request) {
 	}
 	var req ValidateRequest
 	if err := decodeJSON(w, r, &req); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid JSON request")
+		writeDecodeError(w, err)
 		return
 	}
 	if err := s.controller.ValidateTunnel(r.Context(), req); err != nil {
@@ -418,9 +457,21 @@ func decodeJSON(w http.ResponseWriter, r *http.Request, out any) error {
 	}
 	var extra struct{}
 	if err := decoder.Decode(&extra); !errors.Is(err, io.EOF) {
+		if err != nil {
+			return err
+		}
 		return errors.New("multiple JSON values")
 	}
 	return nil
+}
+
+func writeDecodeError(w http.ResponseWriter, err error) {
+	var tooLarge *http.MaxBytesError
+	if errors.As(err, &tooLarge) {
+		writeError(w, http.StatusRequestEntityTooLarge, "request body exceeds size limit")
+		return
+	}
+	writeError(w, http.StatusBadRequest, "invalid JSON request")
 }
 
 func writeJSON(w http.ResponseWriter, status int, value any) {

@@ -148,3 +148,27 @@ test("search opens a trusted tab in the specified or selected container", t => {
   assert.equal(BrandImageSearch.searchImage(win, lens, "data:image/png;base64,AAAA"), false);
   assert.deepEqual(calls, []);
 });
+
+test("image search eligibility follows enabled services and the selected image URL", t => {
+  mockServices(t);
+  assert.equal(BrandImageSearch.canSearchImageUrl(imageUrl), true);
+  for (const url of ["data:image/png;base64,AAAA", "blob:https://example.com/id", undefined]) {
+    assert.equal(BrandImageSearch.canSearchImageUrl(url), false);
+  }
+  BrandImageSearch.setServiceEnabled(lens.id, false);
+  assert.equal(BrandImageSearch.canSearchImageUrl(imageUrl), false);
+  const invalid = { enabled: true, urlTemplate: "file:///{url}" };
+  assert.equal(BrandImageSearch.canSearchImageUrl(imageUrl, [invalid]), false);
+  assert.equal(BrandImageSearch.canSearchImageUrl(imageUrl, [invalid, lens]), true);
+});
+
+test("image search eligibility accepts null and serialized service configurations", () => {
+  const enabled = JSON.stringify([{ id: lens.id, enabled: true }]);
+  const disabled = JSON.stringify([{ id: lens.id, enabled: false }]);
+  for (const config of [null, enabled]) {
+    assert.equal(BrandImageSearch.canSearchImageUrl(imageUrl, config), true);
+    assert.equal(BrandImageSearch.canSearchImageUrl("data:image/png;base64,AAAA", config), false);
+    assert.equal(BrandImageSearch.canSearchImageUrl("blob:https://example.com/id", config), false);
+  }
+  assert.equal(BrandImageSearch.canSearchImageUrl(imageUrl, disabled), false);
+});

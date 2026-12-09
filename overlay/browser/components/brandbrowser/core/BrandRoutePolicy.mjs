@@ -165,7 +165,7 @@ function mandatoryFor(brand, route, options) {
   const sources = [
     [options, ["mandatory", "routeMandatory", "route_mandatory"]],
     [brand, ["routeMandatory", "route_mandatory", "mandatoryRoute", "mandatory_route"]],
-    [route, ["mandatory", "required"]],
+    [route, ["mandatory", "required", "failClosed"]],
   ];
   for (const [source, keys] of sources) {
     for (const key of keys) {
@@ -292,8 +292,8 @@ export function resolveRoutePolicy(brandOrRoute, routesOrOptions = {}, maybeOpti
   const health = healthOfRoute(route);
   if (health !== "up") {
     const reason = health === "missing" ? "missing-route" : `route-${health}`;
-    if (mandatory) {
-      return blockPolicy(type, routeId, reason, true, blockUdpIce);
+    if (mandatory || (health === "starting" && TUNNELED_ROUTE_TYPES.includes(type))) {
+      return blockPolicy(type, routeId, reason, mandatory, blockUdpIce);
     }
     return optionalDirectPolicy(`optional-${reason}`);
   }
@@ -328,6 +328,16 @@ export function resolveRoutePolicy(brandOrRoute, routesOrOptions = {}, maybeOpti
     remoteDns: true,
   };
   return policy;
+}
+
+export function routeStatus(policy) {
+  if (policy.action === "block") {
+    return policy.tunneled && policy.reason === "route-starting" ? "pending" : "blocked";
+  }
+  if (policy.action === "direct") {
+    return policy.fallback === "direct" ? "fallback" : null;
+  }
+  return "connected";
 }
 
 export function resolveBrandRoutePolicy(brand, options = {}) {

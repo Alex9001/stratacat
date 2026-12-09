@@ -130,6 +130,7 @@ const locks = {
 
 export const BrandBrowserGlue = {
   _ready: null,
+  _shuttingDown: false,
   _windows: new WeakMap(),
   init() {
     if (!this._ready) {
@@ -156,6 +157,7 @@ export const BrandBrowserGlue = {
     }
     BrandTunnelManager.registerFilter();
     BrandCatalog.primeRetiredContexts();
+    BrandFileGuard.init();
     Services.obs.addObserver(this, beforeShowTopic);
     Services.obs.addObserver(this, windowTopic);
     AsyncShutdown.profileChangeTeardown.addBlocker(
@@ -163,6 +165,9 @@ export const BrandBrowserGlue = {
       () => this.shutdown(),
     );
     const attempt = async (label, operation) => {
+      if (this._shuttingDown) {
+        return;
+      }
       try {
         await operation();
       } catch (ex) {
@@ -174,7 +179,6 @@ export const BrandBrowserGlue = {
     await attempt("BrandBookmarks", () => BrandBookmarks.init());
     await attempt("BrandRouter", () => BrandRouter.init());
     await attempt("BrandDeletionService", () => BrandDeletionService.init());
-    await attempt("BrandFileGuard", () => BrandFileGuard.init());
     await attempt("BrandActivityStore", () => BrandActivityStore.init());
     await attempt("BrandTunnelManager", () => BrandTunnelManager.init());
     await attempt("BrandTabUnloader", () => BrandTabUnloader.init());
@@ -184,7 +188,7 @@ export const BrandBrowserGlue = {
       this._provider = lazy.BrandUrlbarProvider;
       this._provider.register();
     });
-    if (lazy.AddonManager.isReady) {
+    if (!this._shuttingDown && lazy.AddonManager.isReady) {
       await this._ensureDefaultThemeOnce();
     }
   },
@@ -233,9 +237,6 @@ export const BrandBrowserGlue = {
     }
   },
   _migrateLegacyPrefs() {
-    this._hadLegacyThemeMigration = Services.prefs.prefHasUserValue(
-      LEGACY_PREF_PREFIX + "defaultThemeApplied",
-    );
     for (const key of MIGRATED_PREF_KEYS) {
       this._copyLegacyPref(
         LEGACY_PREF_PREFIX + key,
@@ -279,8 +280,7 @@ export const BrandBrowserGlue = {
       activeThemeId === removedThemeId ||
       (!initialized &&
         (activeThemeId === defaultThemeId ||
-          activeThemeId === stratacatThemeId ||
-          this._hadLegacyThemeMigration))
+          activeThemeId === stratacatThemeId))
     ) {
       let theme = await lazy.AddonManager.getAddonByID(stratacatThemeId);
       if (!theme) {
@@ -329,11 +329,14 @@ export const BrandBrowserGlue = {
       this._windows.set(
         win,
         this.init().then(async () => {
-          if (win.closed) {
+          if (this._shuttingDown || win.closed) {
             return null;
           }
           if (win.document) {
             await this._ensureDefaultThemeOnce();
+          }
+          if (this._shuttingDown || win.closed) {
+            return null;
           }
           BrandRouter.attachWindow(win);
           BrandActivityStore.attachWindow(win);
@@ -364,6 +367,7 @@ export const BrandBrowserGlue = {
     return this._windows.get(win) ?? null;
   },
   shutdown() {
+    this._shuttingDown = true;
     return (this._shutdownPromise ??= this._shutdown());
   },
   async _shutdown() {

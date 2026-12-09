@@ -123,6 +123,7 @@ function realpathAllowingMissingTail(path) {
 function pathOptions() {
   return {
     brands: BrandCatalog.getCachedBrands().map(coreBrand),
+    win32: Services.appinfo.OS === "WINNT",
     caseSensitive: !["WINNT", "Darwin"].includes(Services.appinfo.OS),
     realpathFn: realpathAllowingMissingTail,
     existsFn(path) {
@@ -177,13 +178,17 @@ function selectedFilesFromPicker(filePicker) {
   if (!filePicker) {
     return files;
   }
+  let enumerator;
   try {
-    const enumerator = filePicker.files;
-    while (enumerator?.hasMoreElements()) {
-      files.push(enumerator.getNext().QueryInterface(Ci.nsIFile));
-    }
+    enumerator = filePicker.files;
   } catch (ex) {
-    // Single-file modes can reject access to the multi-file enumerator.
+    // Only single-file modes can fall back to the file property.
+    if (filePicker.mode === Ci.nsIFilePicker.modeOpenMultiple) {
+      throw ex;
+    }
+  }
+  while (enumerator?.hasMoreElements()) {
+    files.push(enumerator.getNext().QueryInterface(Ci.nsIFile));
   }
   if (!files.length && filePicker.file) {
     files.push(filePicker.file);
@@ -276,15 +281,13 @@ export const BrandFileGuard = {
       };
     }
     if (!parsed?.userContextId) {
+      bag?.setPropertyAsBool("handled", true);
       return true;
     }
     const brand = BrandCatalog.getCachedBrandByContextId(parsed.userContextId);
-    if (BrandCatalog.isDeletionPendingCached(parsed.userContextId)) {
+    if (!brand || BrandCatalog.isDeletionPendingCached(parsed.userContextId)) {
       this._markCancelled(bag);
       return false;
-    }
-    if (!brand) {
-      return true;
     }
     const picker = extractFilePicker(subject);
     const files = picker
@@ -295,7 +298,8 @@ export const BrandFileGuard = {
           .filter(Boolean)
           .map(fileForPath);
     if (!files.length) {
-      return true;
+      this._markCancelled(bag);
+      return false;
     }
     const options = pathOptions();
     for (const file of files) {
@@ -327,6 +331,7 @@ export const BrandFileGuard = {
       }
     }
 
+    bag?.setPropertyAsBool("handled", true);
     return true;
   },
 
@@ -386,8 +391,8 @@ export const BrandFileGuard = {
       : ensureDirectorySync(downloadRootForBrand(brand));
   },
 
-  setDownloadDirForContext(userContextId, file) {
-    if (!file?.path) {
+  async setDownloadDirForContext(userContextId, file) {
+    if (file != null && !file.path) {
       throw new Error("setDownloadDirForContext requires an nsIFile");
     }
     let numeric = Number(userContextId);
@@ -395,9 +400,8 @@ export const BrandFileGuard = {
     if (!brand || BrandCatalog.isDeletionPendingCached(numeric)) {
       return false;
     }
-    const directory = ensureDirectorySync(file.path);
     return BrandCatalog.setBrandFileLocations(brand.uuid, {
-      downloadDir: directory.path,
+      downloadDir: file == null ? null : ensureDirectorySync(file.path).path,
     });
   },
 
@@ -405,10 +409,6 @@ export const BrandFileGuard = {
     return this.getDownloadDirForContext(id);
   },
   setLastDownloadDirectory(id, file) {
-    if (file) {
-      Promise.resolve(this.setDownloadDirForContext(id, file)).catch(
-        console.error,
-      );
-    }
+    return this.setDownloadDirForContext(id, file).catch(console.error);
   },
 };

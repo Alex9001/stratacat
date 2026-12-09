@@ -18,7 +18,9 @@ export function agentContentLoadDecision(uri, info, sharedData = Services.cpmm.s
   }
   const lease = sharedData.get("BrandBrowser:AgentPolicies")?.get(top.agentJobOwnerId);
   if (documentLoad) {
-    return lease && Date.now() < lease.expiresAt && isOriginAllowed(uri?.spec, lease.origins)
+    const sharedOrigin = lease?.sharedOrigins?.get(top.id);
+    return lease && Date.now() < lease.expiresAt &&
+      (isOriginAllowed(uri?.spec, lease.origins) || (sharedOrigin && isOriginAllowed(uri?.spec, [sharedOrigin])))
       ? cp.ACCEPT : cp.REJECT_REQUEST;
   }
   return lease?.blockMediaBrowsers?.has(top.browserId ?? top.id) ? cp.REJECT_REQUEST : cp.ACCEPT;
@@ -479,6 +481,22 @@ function inputValue(element) {
   return "value" in element ? String(element.value ?? "") : (element.textContent ?? "");
 }
 
+function isSensitiveField(element) {
+  return element?.localName === "input" && (element.type === "password" ||
+    /(?:^|\s)(?:current|new)-password(?:\s|$)/iu.test(element.getAttribute("autocomplete") ?? ""));
+}
+
+function outboundValue(element, wasSensitive = false) {
+  return wasSensitive || isSensitiveField(element) ? "" : inputValue(element);
+}
+
+function inputFailure(element, wasSensitive, error) {
+  if (wasSensitive || isSensitiveField(element)) {
+    return { outcome: "input_failed", value_after: "" };
+  }
+  return { outcome: "input_failed", detail: error?.message ?? String(error), value_after: outboundValue(element) };
+}
+
 function expectedInsertion(element, text) {
   const before = inputValue(element);
   if (element.isContentEditable) {
@@ -681,7 +699,7 @@ export class BrandAgentChild extends JSWindowActorChild {
           const options = [];
           const field = {
             ref: refs.get(el) ?? null, tag: el.localName, label: take(accessibleName(el)),
-            type: take(el.type), name: take(el.name), value: take(el.type === "password" ? "" : el.value),
+            type: take(el.type), name: take(el.name), value: take(outboundValue(el)),
             checked: !!el.checked, options,
           };
           for (const option of el.options ?? []) {
@@ -994,7 +1012,14 @@ export class BrandAgentChild extends JSWindowActorChild {
     }
     if (tag == "input" || tag == "textarea" || tag == "select") {
       node.input_type = type;
-      node.value = tag == "select" ? Array.from(element.selectedOptions ?? []).map((option) => option.value) : String(element.value ?? "");
+      if (isSensitiveField(element)) {
+        node.value_redacted = true;
+        node.value = "";
+      } else {
+        node.value = tag == "select"
+          ? Array.from(element.selectedOptions ?? [], option => option.value)
+          : inputValue(element);
+      }
       node.checked = !!element.checked;
       node.placeholder = element.getAttribute("placeholder") ?? "";
       node.required = !!element.required;
@@ -1002,7 +1027,7 @@ export class BrandAgentChild extends JSWindowActorChild {
       node.multiple = !!element.multiple;
     }
     if (element.isContentEditable) {
-      node.value = element.textContent ?? "";
+      node.value = outboundValue(element);
     }
     if (element.getAttribute("aria-expanded") != null) {
       node.expanded = element.getAttribute("aria-expanded") == "true";
@@ -1516,6 +1541,7 @@ export class BrandAgentChild extends JSWindowActorChild {
     if (!resolved.element) {
       return { outcome: "stale_ref" };
     }
+    const sensitive = isSensitiveField(resolved.element);
     const focused = this._focusEditable(resolved.element);
     if (focused.outcome !== "ready") {
       return { outcome: focused.outcome };
@@ -1544,10 +1570,10 @@ export class BrandAgentChild extends JSWindowActorChild {
       const valueAfter = inputValue(element);
       return {
         outcome: (expected == null ? valueAfter.includes(String(text)) : valueAfter === expected) ? "done" : "value_mismatch",
-        value_after: valueAfter,
+        value_after: outboundValue(element, sensitive),
       };
     } catch (ex) {
-      return { outcome: "input_failed", detail: ex?.message ?? String(ex), value_after: inputValue(element) };
+      return inputFailure(element, sensitive, ex);
     }
   }
 
@@ -1562,6 +1588,7 @@ export class BrandAgentChild extends JSWindowActorChild {
     } else {
       element = this.win?.document?.activeElement;
     }
+    const sensitive = isSensitiveField(element);
     const focused = this._focusEditable(element);
     if (focused.outcome != "ready") {
       return { outcome: focused.outcome == "not_editable" ? "not_editable" : focused.outcome };
@@ -1575,9 +1602,9 @@ export class BrandAgentChild extends JSWindowActorChild {
       await this._nextFrame(this.win);
       const actual = inputValue(element);
       const matches = expected == null ? actual.includes(String(text)) : actual === expected;
-      return { outcome: matches ? "done" : "value_mismatch", value_after: actual };
+      return { outcome: matches ? "done" : "value_mismatch", value_after: outboundValue(element, sensitive) };
     } catch (ex) {
-      return { outcome: "input_failed", detail: ex?.message ?? String(ex), value_after: inputValue(element) };
+      return inputFailure(element, sensitive, ex);
     }
   }
 
@@ -1708,7 +1735,7 @@ export class BrandAgentChild extends JSWindowActorChild {
       role: inferredRole(element),
       name: accessibleName(element),
       text: compactText(element.innerText ?? element.textContent ?? ""),
-      value: inputValue(element),
+      value: outboundValue(element),
       checked: !!element.checked,
       disabled: !!element.disabled,
       visible: isElementVisible(element),

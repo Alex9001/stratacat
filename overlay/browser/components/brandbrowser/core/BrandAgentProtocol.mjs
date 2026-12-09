@@ -639,6 +639,13 @@ export function validateRpcParams(method, params = {}) {
       optionalNumber(params, "max_chars", errors, { integer: true, min: 1 });
       break;
     case "input.batch":
+      optionalNumber(params, "timeout_ms", errors, { integer: true, min: 1 });
+      if (params.timeout_ms > 120000) {
+        errors.push("batch timeout_ms cannot exceed 120000");
+      }
+      if (params.deadline_ms != null && (!Number.isSafeInteger(params.deadline_ms) || params.deadline_ms <= 0)) {
+        errors.push("deadline_ms must be a positive epoch timestamp in milliseconds");
+      }
       validateSessionAndTab(params, errors, { tab: true });
       for (const key of ["continue_on_error", "snapshot_after", "interactive_only"]) {
         optionalBoolean(params, key, errors);

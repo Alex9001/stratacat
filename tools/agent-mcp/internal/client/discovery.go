@@ -5,11 +5,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
 )
 
 type Discovery struct {
@@ -42,14 +44,20 @@ func (target Target) Resolve() (Discovery, error) {
 		if err := verifySocket(path); err != nil {
 			return Discovery{}, err
 		}
-		if !strings.HasSuffix(path, ".sock") {
-			return Discovery{SocketPath: path}, nil
+		d := Discovery{SocketPath: path}
+		if strings.HasSuffix(path, ".sock") {
+			sidecar := strings.TrimSuffix(path, ".sock") + ".json"
+			if _, err := os.Lstat(sidecar); !errors.Is(err, os.ErrNotExist) {
+				d, err = readDiscovery(sidecar)
+				if err != nil {
+					return Discovery{}, err
+				}
+			}
 		}
-		sidecar := strings.TrimSuffix(path, ".sock") + ".json"
-		if _, err := os.Lstat(sidecar); errors.Is(err, os.ErrNotExist) {
-			return Discovery{SocketPath: path}, nil
+		if err := probe(d); err != nil {
+			return Discovery{}, err
 		}
-		return readDiscovery(sidecar)
+		return d, nil
 	}
 
 	var matches []Discovery
@@ -101,13 +109,22 @@ func Discover() []Discovery {
 				continue
 			}
 			d, err := readDiscovery(filepath.Join(dir, entry.Name()))
-			if err == nil && !seen[d.SocketPath] {
+			if err == nil && !seen[d.SocketPath] && probe(d) == nil {
 				found = append(found, d)
 				seen[d.SocketPath] = true
 			}
 		}
 	}
 	return found
+}
+
+func probe(d Discovery) error {
+	conn, err := net.DialTimeout("unix", d.SocketPath, 250*time.Millisecond)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	return verifyPeer(conn.(*net.UnixConn), d.PID)
 }
 
 func readDiscovery(path string) (Discovery, error) {

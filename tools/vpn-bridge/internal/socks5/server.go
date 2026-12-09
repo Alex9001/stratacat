@@ -53,6 +53,8 @@ type Config struct {
 	Dialer           Dialer
 	HandshakeTimeout time.Duration
 	DialTimeout      time.Duration
+	MaxSessions      int
+	IdleTimeout      time.Duration
 }
 
 type Server struct {
@@ -82,6 +84,12 @@ func NewServer(cfg Config) *Server {
 	}
 	if cfg.DialTimeout <= 0 {
 		cfg.DialTimeout = 15 * time.Second
+	}
+	if cfg.MaxSessions <= 0 {
+		cfg.MaxSessions = 128
+	}
+	if cfg.IdleTimeout <= 0 {
+		cfg.IdleTimeout = 5 * time.Minute
 	}
 	return &Server{cfg: cfg, active: make(map[*session]struct{})}
 }
@@ -123,7 +131,7 @@ func (s *Server) Serve(listener net.Listener) error {
 		}
 
 		s.mu.Lock()
-		if s.killed || s.closed {
+		if s.killed || s.closed || len(s.active) >= s.cfg.MaxSessions {
 			s.mu.Unlock()
 			_ = conn.Close()
 			continue
@@ -212,7 +220,7 @@ func (s *Server) handle(session *session) {
 	_ = conn.SetDeadline(time.Time{})
 	if target != nil {
 		defer target.Close()
-		relay(conn, target)
+		Relay(conn, target, s.cfg.IdleTimeout)
 	}
 }
 
@@ -447,22 +455,43 @@ func replyCodeForError(err error) byte {
 	}
 }
 
-func relay(a, b net.Conn) {
+// Both directions share an inactivity deadline, including blocked writes.
+type activityReader struct {
+	io.Reader
+	touch func()
+}
+
+func (r activityReader) Read(p []byte) (int, error) {
+	n, err := r.Reader.Read(p)
+	if n > 0 {
+		r.touch()
+	}
+	return n, err
+}
+
+// Relay copies both directions until EOF or inactivity.
+func Relay(a, b net.Conn, idle time.Duration) {
+	touch := func() {
+		deadline := time.Now().Add(idle)
+		_ = a.SetDeadline(deadline)
+		_ = b.SetDeadline(deadline)
+	}
+	touch()
 	var wg sync.WaitGroup
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		copyStream(a, b)
+		copyStream(a, b, touch)
 	}()
 	go func() {
 		defer wg.Done()
-		copyStream(b, a)
+		copyStream(b, a, touch)
 	}()
 	wg.Wait()
 }
 
-func copyStream(dst, src net.Conn) {
-	_, err := io.Copy(dst, src)
+func copyStream(dst, src net.Conn, touch func()) {
+	_, err := io.Copy(dst, activityReader{src, touch})
 	if half, ok := dst.(interface{ CloseWrite() error }); ok && err == nil {
 		if half.CloseWrite() == nil {
 			return

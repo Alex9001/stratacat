@@ -10,6 +10,7 @@
 
 :root {
   --brandbrowser-accent: #7c5cff;
+  --brandbrowser-accent-ink: #000000;
   --brandbrowser-error: light-dark(#a42a3f, #ffabb6);
 
   --border-radius-xsmall: 0px;
@@ -34,7 +35,6 @@
   --urlbarview-border-radius: 0px;
   --arrowpanel-border-radius: 0px;
   --chrome-block-radius: 0px;
-  --brandbrowser-button-radius: 0px;
 
   --tab-block-margin: 0px;
   --tab-overflow-clip-margin: 0px;
@@ -116,7 +116,6 @@ notification-message,
   --brandbrowser-border: var(--chrome-content-separator-color,
     var(--sidebar-border-color, color-mix(in srgb, currentColor 18%, transparent)));
   --brandbrowser-muted: color-mix(in srgb, currentColor 72%, transparent);
-  --brandbrowser-button-radius: 0px;
   --brandbrowser-button-hover: var(--toolbarbutton-background-color-hover,
     color-mix(in srgb, currentColor 9%, transparent));
   --brandbrowser-button-active: var(--toolbarbutton-background-color-active,
@@ -140,7 +139,6 @@ notification-message,
   --brandbrowser-muted: color-mix(in srgb, var(--brandbrowser-text) 70%, var(--brandbrowser-panel-bg));
   --brandbrowser-surface: color-mix(in srgb, currentColor 6%, var(--brandbrowser-panel-bg));
   --brandbrowser-highlight: color-mix(in srgb, var(--brandbrowser-accent) 19%, var(--brandbrowser-panel-bg));
-  --brandbrowser-button-radius: 0px;
   --brandbrowser-button-hover: var(--toolbarbutton-background-color-hover,
     color-mix(in srgb, currentColor 9%, transparent));
   --brandbrowser-button-active: var(--toolbarbutton-background-color-active,
@@ -701,6 +699,10 @@ notification-message,
   background: #1559aa;
 }
 
+.brandbrowser-badge.is-fallback {
+  background: #80520b;
+}
+
 .brandbrowser-badge.is-connected {
   background: #08794c;
 }
@@ -930,8 +932,8 @@ notification-message,
   padding: 0 3px;
   overflow: hidden;
   border-radius: 0;
-  background: var(--brandbrowser-accent);
-  color: #fff;
+  background: var(--brandbrowser-monogram-accent, var(--brandbrowser-accent));
+  color: var(--brandbrowser-accent-ink);
   font: 700 9px/16px sans-serif;
   letter-spacing: -0.02em;
   text-align: center;

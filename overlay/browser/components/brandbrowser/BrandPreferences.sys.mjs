@@ -9,6 +9,8 @@ const lazy = {};
 ChromeUtils.defineESModuleGetters(lazy, {
   BrandBrowserGlue: "resource:///modules/brandbrowser/BrandBrowserGlue.sys.mjs",
   BrandImageSearch: "resource:///modules/brandbrowser/BrandImageSearch.sys.mjs",
+  validateCustomImageSearchService:
+    "resource:///modules/brandbrowser/BrandImageSearch.sys.mjs",
 });
 
 // A parent on a row describes the dependency, independently of the saved value.
@@ -213,15 +215,6 @@ function privacyCard(host, win) {
   return refresh;
 }
 
-const BUILT_IN_SERVICES = new Set([
-  "Google Lens", "Yandex Images", "TinEye", "Bing Visual Search", "SauceNAO", "IQDB",
-]);
-
-function isCustomService(service) {
-  const builtIn = service.builtIn ?? service.builtin ?? service.isBuiltIn;
-  return service.custom ?? service.isCustom ?? !(builtIn ?? BUILT_IN_SERVICES.has(service.name));
-}
-
 function imageSearchCard(host) {
   const card = append(host, "section");
   card.id = "brandbrowser-image-search-card";
@@ -266,7 +259,7 @@ function imageSearchCard(host) {
           checkbox.disabled = false;
         }
       });
-      if (isCustomService(service)) {
+      if (!service.builtin) {
         const remove = append(row, "button", "service-remove");
         remove.addEventListener("click", async () => {
           remove.disabled = true;
@@ -296,8 +289,8 @@ function imageSearchCard(host) {
     event.preventDefault();
     const urlTemplate = template.value.trim();
     const serviceName = name.value.trim();
-    const url = URL.parse(urlTemplate);
-    if (!serviceName || !urlTemplate.includes("{url}") || !["http:", "https:"].includes(url?.protocol)) {
+    const service = { name: serviceName, urlTemplate };
+    if (!lazy.validateCustomImageSearchService(service)) {
       localize(status, "service-invalid");
       (serviceName ? template : name).focus();
       return;
@@ -307,7 +300,7 @@ function imageSearchCard(host) {
     }
     add.disabled = true;
     try {
-      await lazy.BrandImageSearch.addCustomService({ name: serviceName, urlTemplate });
+      await lazy.BrandImageSearch.addCustomService(service);
       form.reset();
       clearStatus();
       await render();

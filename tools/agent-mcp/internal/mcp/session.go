@@ -9,6 +9,7 @@ import (
 
 	"brandbrowser-agent/internal/browser"
 	"brandbrowser-agent/internal/client"
+	"brandbrowser-agent/internal/protocol"
 )
 
 type session struct {
@@ -19,6 +20,22 @@ type session struct {
 	target client.Target
 	active browser.SessionHandle
 	conn   *client.Client
+}
+
+func sessionRejected(err error) bool {
+	var rpc *protocol.Error
+	if !errors.As(err, &rpc) {
+		return false
+	}
+	var data struct {
+		AgentCode string `json:"agent_code"`
+	}
+	json.Unmarshal(rpc.Data, &data)
+	switch data.AgentCode {
+	case "session_not_found", "invalid_session_token", "unauthorized", "invalid_token":
+		return true
+	}
+	return false
 }
 
 func (s *session) connect(ctx context.Context) (*client.Client, browser.SessionHandle, error) {
@@ -37,11 +54,26 @@ func (s *session) connect(ctx context.Context) (*client.Client, browser.SessionH
 	}
 	conn, err := client.Connect(ctx, s.target, s.active.Token)
 	if err != nil {
+		if s.active.Token != "" && sessionRejected(err) {
+			s.active = browser.SessionHandle{}
+		}
 		return nil, s.active, err
 	}
 	s.conn = conn
 	s.target = client.Target{Socket: conn.SocketPath()}
 	return conn, s.active, nil
+}
+
+func (s *session) clearHandle(active browser.SessionHandle) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.active == active {
+		s.active = browser.SessionHandle{}
+		if s.conn != nil {
+			s.conn.Close()
+			s.conn = nil
+		}
+	}
 }
 
 func (s *session) call(ctx context.Context, tool browser.Tool, args map[string]json.RawMessage) (json.RawMessage, error) {
@@ -80,6 +112,9 @@ func (s *session) call(ctx context.Context, tool browser.Tool, args map[string]j
 	}
 	var result json.RawMessage
 	if err := conn.Call(ctx, tool.Method, args, &result); err != nil {
+		if id != "" && id == active.ID && sessionRejected(err) {
+			s.clearHandle(active)
+		}
 		return nil, err
 	}
 	switch tool.Method {
@@ -96,11 +131,7 @@ func (s *session) call(ctx context.Context, tool browser.Tool, args map[string]j
 		}
 	case "session.stop":
 		if id == active.ID {
-			s.mu.Lock()
-			s.active = browser.SessionHandle{}
-			conn.Close()
-			s.conn = nil
-			s.mu.Unlock()
+			s.clearHandle(active)
 		}
 	}
 	return result, nil

@@ -203,7 +203,7 @@ var BrandRail = class {
           audio: types.includes("audio") ? "on" : "off",
           capture: types.includes("capture") ? "on" : "off",
           upload: types.includes("upload") ? "on" : "off",
-          vpn: types.find(type => ["connected", "blocked", "disconnected", "pending"].includes(type)) ?? "none",
+          vpn: types.find(type => ["connected", "blocked", "fallback", "disconnected", "pending"].includes(type)) ?? "none",
           state: types.some(type => type.startsWith("agent")) ? status.agent : "idle",
           reason,
           reasonState: reason ? "some" : "none",

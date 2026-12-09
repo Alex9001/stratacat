@@ -2,7 +2,10 @@ import { Downloads } from "resource://gre/modules/Downloads.sys.mjs";
 import { setTimeout } from "resource://gre/modules/Timer.sys.mjs";
 import { BrandCatalog } from "resource:///modules/brandbrowser/BrandCatalog.sys.mjs";
 import { BrandBookmarks } from "resource:///modules/brandbrowser/BrandBookmarks.sys.mjs";
-import { BrandActivityStore } from "resource:///modules/brandbrowser/BrandActivityStore.sys.mjs";
+import {
+  BrandActivityStore,
+  resolveDownloadUserContextId,
+} from "resource:///modules/brandbrowser/BrandActivityStore.sys.mjs";
 import { BrandTunnelManager } from "resource:///modules/brandbrowser/BrandTunnelManager.sys.mjs";
 import { BrandRouter } from "resource:///modules/brandbrowser/BrandRouter.sys.mjs";
 
@@ -47,14 +50,23 @@ function clearDataFromOriginAttributesPattern(pattern) {
 
 function sessionStateUserContextId(state) {
   return Number(
-    state?.userContextId ?? state?.state?.userContextId ?? 0,
+    state?.userContextId ??
+      state?.state?.userContextId ??
+      state?.attributes?.userContextId ??
+      0,
   );
 }
 
 function closedWindowContainsContext(windowState, userContextId) {
-  return (windowState?.tabs ?? []).some(
-    (tab) => sessionStateUserContextId(tab) === userContextId,
-  );
+  return [
+    windowState.tabs,
+    windowState._closedTabs?.map(tab => tab.state ?? tab),
+    windowState.closedTabs?.map(tab => tab.state ?? tab),
+    ...(windowState.closedGroups ?? []).map(group => group.tabs),
+  ].some(tabs => tabs?.some(tab => sessionStateUserContextId(tab) === userContextId)) ||
+    windowState.cookies?.some(
+      cookie => Number(cookie.originAttributes?.userContextId) === userContextId,
+    );
 }
 
 export const BrandDeletionService = {
@@ -95,13 +107,17 @@ export const BrandDeletionService = {
       throw new Error("Unknown brand");
     }
     await BrandCatalog.writeRetirementTombstone(brand);
-    return this._executeDeletionPipeline(brand);
+    const job = await BrandCatalog.claimRetirementTombstone(uuid);
+    if (!job) {
+      throw new Error("Could not claim brand deletion");
+    }
+    return this._executeDeletionPipeline(job);
   },
 
   async retryPendingDeletions() {
     await BrandCatalog.init();
     let tombstones = await BrandCatalog.listRetirementTombstones([
-      "deleting",
+      "pending",
       "failed",
     ]);
     let results = [];
@@ -109,10 +125,15 @@ export const BrandDeletionService = {
       if (!tombstone?.uuid || this._pendingDeletions.has(tombstone.uuid)) {
         continue;
       }
-      let promise = this._executeDeletionPipeline(tombstone, { resumed: true });
+      const promise = BrandCatalog.claimRetirementTombstone(tombstone.uuid, {
+        incrementAttempts: true,
+      }).then(job => job ? this._executeDeletionPipeline(job, { resumed: true }) : null);
       this._pendingDeletions.set(tombstone.uuid, promise);
       try {
-        results.push(await promise);
+        const result = await promise;
+        if (result) {
+          results.push(result);
+        }
       } catch (ex) {
         console.error(
           `BrandDeletionService: pending deletion retry failed for ${tombstone.uuid}`,
@@ -132,12 +153,6 @@ export const BrandDeletionService = {
     let uuid = brand.uuid;
     let userContextId = Number(brand.userContextId ?? 0);
     try {
-      if (resumed) {
-        await BrandCatalog.markRetirementTombstoneState(uuid, "deleting", {
-          incrementAttempts: true,
-        });
-      }
-
       if (userContextId) {
         BrandRouter.blockContext(userContextId, "brand-deletion");
       }
@@ -147,7 +162,7 @@ export const BrandDeletionService = {
 
       const downloads = await Downloads.getList(Downloads.ALL);
       for (const download of await downloads.getAll()) {
-        if (download.source.userContextId === userContextId) {
+        if (resolveDownloadUserContextId(download) === userContextId) {
           if (!download.stopped) {
             await download.cancel();
           }
@@ -341,49 +356,56 @@ export const BrandDeletionService = {
   },
 
   async _scrubSessionStoreClosedTabs(userContextId) {
+    if (!userContextId) {
+      return;
+    }
     const { SessionStore } = ChromeUtils.importESModule(
       "resource:///modules/sessionstore/SessionStore.sys.mjs",
     );
+    let hasSession = false;
     for (const win of Services.wm.getEnumerator("navigator:browser")) {
       if (win.closed || !(SessionStore.getWindowId?.(win) ?? win.__SSi)) {
         continue;
       }
+      hasSession = true;
       for (const closed of [...SessionStore.getClosedTabDataForWindow(win)]) {
-        if (Number(closed.state?.userContextId) === userContextId) {
-          try {
-            SessionStore.forgetClosedTabById(closed.closedId, win);
-          } catch (ex) {
-            console.error(
-              "BrandDeletionService: unable to forget closed tab",
-              ex,
-            );
-          }
+        if (sessionStateUserContextId(closed.state ?? closed) === userContextId) {
+          SessionStore.forgetClosedTabById(closed.closedId, win);
         }
       }
     }
-    for (const closedWindow of [...SessionStore.getClosedWindowData()]) {
-      if (
-        closedWindowContainsContext(closedWindow, userContextId) &&
-        closedWindow.closedId != null
-      ) {
-        SessionStore.forgetClosedWindowById(closedWindow.closedId);
-      }
-    }
-    for (const closed of [
-      ...SessionStore.getClosedTabDataFromClosedWindows(),
-    ]) {
-      if (Number(closed.state?.userContextId) === userContextId) {
-        try {
-          SessionStore.forgetClosedTabById(closed.closedId, {
-            sourceClosedId: closed.sourceClosedId,
-          });
-        } catch (ex) {
-          console.error(
-            "BrandDeletionService: unable to forget closed-window tab",
-            ex,
-          );
+    const needsScrub = win =>
+      !win?.tabs?.length || closedWindowContainsContext(win, userContextId);
+    const closedWindows = [...SessionStore.getClosedWindowData()];
+    if (closedWindows.some(needsScrub)) {
+      // getCurrentState returns a shallow copy of the closed-window array.
+      // The window records are live, unlike the clones in getClosedWindowData.
+      for (const win of SessionStore.getCurrentState()._closedWindows) {
+        if (!needsScrub(win)) {
+          continue;
+        }
+        const selected = win?.tabs?.[win.selected - 1];
+        BrandRouter.validateSessionState({ _closedWindows: [win] });
+        if (win?.tabs?.length && selected !== win.tabs[win.selected - 1]) {
+          const tab = win.tabs[win.selected - 1];
+          const entries = tab.entries ?? [];
+          win.title = entries[(tab.index || entries.length) - 1]?.title ?? "";
         }
       }
+      for (const win of [...SessionStore.getClosedWindowData()]) {
+        if (win && !win.tabs?.length) {
+          SessionStore.forgetClosedWindowById(win.closedId);
+        }
+      }
+      if (SessionStore.getClosedWindowData().some(needsScrub)) {
+        throw new Error("SessionStore closed-window scrub did not complete");
+      }
+    }
+    if (hasSession || closedWindows.length) {
+      const { SessionSaver } = ChromeUtils.importESModule(
+        "resource:///modules/sessionstore/SessionSaver.sys.mjs",
+      );
+      await SessionSaver.run();
     }
   },
 

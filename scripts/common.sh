@@ -2,15 +2,27 @@
 # shellcheck source-path=SCRIPTDIR
 set -euo pipefail
 
-repo_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
-build_dir="$repo_dir/build"
-patch_dir="$repo_dir/patches"
-overlay_dir="$repo_dir/overlay"
+desktop_icon_sizes=(16 22 24 32 48 64 128 256)
 
 die() {
     printf 'Stratacat: %s\n' "$*" >&2
     exit 1
 }
+
+latest_build_pointer() {
+    printf '%s/build/latest-obj-dir\n' "$repo_dir"
+}
+
+# The launcher only needs checkout and desktop integration settings.
+if [[ ${stratacat_launcher_only:-} == 1 ]]; then
+    return 0
+fi
+
+repo_dir=${STRATACAT_REPO_DIR:-${BRANDBROWSER_REPO_DIR:-$(dirname -- "${BASH_SOURCE[0]}")/..}}
+repo_dir=$(CDPATH= cd -- "$repo_dir" && pwd -P) || die "Could not resolve repository directory"
+build_dir="$repo_dir/build"
+patch_dir="$repo_dir/patches"
+overlay_dir="$repo_dir/overlay"
 
 [[ -f "$repo_dir/upstream.lock" ]] || die "Missing $repo_dir/upstream.lock"
 # shellcheck source=../upstream.lock
@@ -55,8 +67,20 @@ ensure_localcdn_xpi() {
     ensure_xpi "$localcdn_xpi" "$LOCALCDN_URL" verify_localcdn_xpi
 }
 
+hash_overlay_entries() {
+    local entry
+    find overlay -print0 | LC_ALL=C sort -z | while IFS= read -r -d '' entry; do
+        LC_ALL=C stat --printf '%n\0%F\0%a\0' -- "$entry" || return 1
+        if [[ -L "$entry" ]]; then
+            readlink -z -- "$entry" || return 1
+        elif [[ -f "$entry" ]]; then
+            sha256sum < "$entry" || return 1
+        fi
+    done
+}
+
 select_source() {
-    local series="$patch_dir/series" patch patch_id
+    local series="$patch_dir/series" patch patch_id cache_root pinned_root provenance
     [[ -f "$series" ]] || die "Missing $series"
     patches=()
     while IFS= read -r patch || [[ -n "$patch" ]]; do
@@ -70,18 +94,29 @@ select_source() {
     (( ${#patches[@]} > 0 )) || die "No Firefox patches listed in $series"
 
     patch_id=$(
-        cd -- "$repo_dir" && {
+        CDPATH= cd -- "$repo_dir" && {
             sha256sum -- patches/series "${patches[@]#"$repo_dir/"}" || exit 1
-            if [[ -d "$overlay_dir" ]]; then
-                find overlay -type f -print0 | LC_ALL=C sort -z | xargs -0 -r sha256sum --
+            if [[ -e "$overlay_dir" || -L "$overlay_dir" ]]; then
+                [[ -d "$overlay_dir" && ! -L "$overlay_dir" ]] || exit 1
+                hash_overlay_entries
             fi
         } | sha256sum
     ) || die "Could not hash patch and overlay inputs"
-    source_dir="$build_dir/$UPSTREAM_EXTRACTED_DIR/${UPSTREAM_SHA256:0:16}-${patch_id:0:16}"
-    local src_override="${STRATACAT_SRC_DIR:-${BRANDBROWSER_SRC_DIR:-$source_dir}}"
-    local obj_override="${STRATACAT_OBJ_DIR:-${BRANDBROWSER_OBJ_DIR:-$source_dir/obj-brand-browser}}"
-    source_dir=$(realpath -m -- "$src_override")
-    obj_dir=$(realpath -m -- "$obj_override")
+    pinned_root=$(realpath -m -- "$build_dir/$UPSTREAM_EXTRACTED_DIR")
+    cache_root="$pinned_root"
+    upstream_dir=${STRATACAT_UPSTREAM_DIR:-${BRANDBROWSER_UPSTREAM_DIR:-}}
+    if [[ -n "$upstream_dir" ]]; then
+        upstream_dir=$(realpath -e -- "$upstream_dir") ||
+            die "Could not resolve upstream override"
+        provenance=$(printf '%s\0' "$upstream_dir" | sha256sum)
+        cache_root="$build_dir/upstream-overrides/${provenance%% *}/$UPSTREAM_EXTRACTED_DIR"
+    fi
+    local default_source="$cache_root/${UPSTREAM_SHA256:0:16}-${patch_id:0:16}"
+    source_dir=$(realpath -m -- "${STRATACAT_SRC_DIR:-${BRANDBROWSER_SRC_DIR:-$default_source}}")
+    if [[ -n "$upstream_dir" && ( "$source_dir" == "$pinned_root" || "$source_dir" == "$pinned_root/"* ) ]]; then
+        die "Upstream overrides cannot use the pinned upstream source cache: $source_dir"
+    fi
+    obj_dir=$(realpath -m -- "${STRATACAT_OBJ_DIR:-${BRANDBROWSER_OBJ_DIR:-$source_dir/obj-brand-browser}}")
 }
 
 enter_source() {
@@ -89,7 +124,10 @@ enter_source() {
     [[ -f "$source_dir/mach" ]] || die "Missing $source_dir/mach. Run scripts/apply-patches.sh first."
     exec 9>"$source_dir/.mach.lock"
     flock -x 9
-    cd -- "$source_dir"
+    mkdir -p -- "$(dirname -- "$obj_dir")"
+    exec 7>"$obj_dir.mach.lock"
+    flock -x 7
+    CDPATH= cd -- "$source_dir"
 }
 
 require_build() {
@@ -112,10 +150,12 @@ run_mach() {
     else
         die "Install Python 3.12 or install it with uv python install 3.12."
     fi
-    STRATACAT_REPO_DIR="$repo_dir" STRATACAT_OBJ_DIR="$obj_dir" \
-    BRANDBROWSER_REPO_DIR="$repo_dir" BRANDBROWSER_OBJ_DIR="$obj_dir" \
+    STRATACAT_REPO_DIR="$repo_dir" BRANDBROWSER_REPO_DIR="$repo_dir" \
+    STRATACAT_SRC_DIR="$source_dir" BRANDBROWSER_SRC_DIR="$source_dir" \
+    STRATACAT_OBJ_DIR="$obj_dir" BRANDBROWSER_OBJ_DIR="$obj_dir" \
+    STRATACAT_UPSTREAM_DIR="$upstream_dir" BRANDBROWSER_UPSTREAM_DIR="$upstream_dir" \
         MACH_BUILD_PYTHON_NATIVE_PACKAGE_SOURCE=none \
         MOZCONFIG="${MOZCONFIG:-$repo_dir/scripts/mozconfig}" \
         GIT_CEILING_DIRECTORIES="$(dirname -- "$source_dir")" \
-        "$python" ./mach "$@" 9>&-
+        "$python" ./mach "$@" 7>&- 9>&-
 }

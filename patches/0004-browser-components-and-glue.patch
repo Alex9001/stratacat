@@ -29,27 +29,15 @@
    BrowserSearchTelemetry:
      "moz-src:///browser/components/search/BrowserSearchTelemetry.sys.mjs",
    BrowserUtils: "resource://gre/modules/BrowserUtils.sys.mjs",
-@@ -385,6 +387,24 @@
+@@ -385,6 +387,12 @@
    // runs on startup, before the first command line handler is invoked
    // (i.e. before the first window is opened)
    _beforeUIStartup: function BG__beforeUIStartup() {
 +    try {
-+      lazy.BrandBrowserGlue?.init?.();
-+      if (typeof lazy.BrandBrowserGlue?.onWindowDelayedStartup == "function") {
-+        this._brandBrowserWindowObserver = {
-+          QueryInterface: ChromeUtils.generateQI(["nsIObserver"]),
-+          observe: subject => {
-+            try {
-+              lazy.BrandBrowserGlue.onWindowDelayedStartup(subject);
-+            } catch (ex) {}
-+          },
-+        };
-+        Services.obs.addObserver(
-+          this._brandBrowserWindowObserver,
-+          "browser-delayed-startup-finished"
-+        );
-+      }
-+    } catch (ex) {}
++      lazy.BrandBrowserGlue.init().catch(console.error);
++    } catch (ex) {
++      console.error(ex);
++    }
 +
      lazy.SessionStartup.init();
  

@@ -2,8 +2,10 @@ package client_test
 
 import (
 	"context"
+	"encoding/json"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -73,5 +75,42 @@ func TestDiscoveryAndAuthentication(t *testing.T) {
 		if got := <-auth; got != want {
 			t.Errorf("auth token = %q, want %q", got, want)
 		}
+	}
+}
+
+func TestDiscoveryRejectsWrongPeerPID(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("requires SO_PEERCRED")
+	}
+	dir := testserver.Runtime(t)
+	socket := testserver.Start(t, dir, "cccccccc", "wrong-peer", func(testserver.Request) (any, *protocol.Error) {
+		return map[string]bool{"ok": true}, nil
+	})
+	path := strings.TrimSuffix(socket, ".sock") + ".json"
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var record map[string]any
+	if err := json.Unmarshal(data, &record); err != nil {
+		t.Fatal(err)
+	}
+	record["pid"] = os.Getppid()
+	data, err = json.Marshal(record)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := (client.Target{Profile: "wrong-peer"}).Resolve(); err == nil {
+		t.Fatal("advertised a socket owned by a different live process")
+	}
+	if _, err := (client.Target{Socket: socket}).Resolve(); err == nil {
+		t.Fatal("resolved an explicit socket owned by a different live process")
+	}
+	if conn, err := client.Connect(context.Background(), client.Target{Socket: socket}, ""); err == nil {
+		conn.Close()
+		t.Fatal("authenticated to the wrong socket peer")
 	}
 }

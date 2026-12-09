@@ -2,6 +2,7 @@
 package browser
 
 import (
+	"context"
 	"encoding/json"
 	"time"
 )
@@ -141,7 +142,7 @@ var Tools = []Tool{
 		"tab_id": str, "ref": str, "value": str, "label": str, "index": integer, "values": strings,
 	}),
 	tool("batch_actions", "input.batch", "Run multiple input actions in one call. Prefer this for multi-step interactions and use snapshot_after to inspect the final state efficiently.", true, []string{"tab_id", "steps"}, map[string]Property{
-		"tab_id": str, "steps": batchSteps, "continue_on_error": boolean, "snapshot_after": boolean, "interactive_only": boolean,
+		"tab_id": str, "steps": batchSteps, "timeout_ms": integer, "continue_on_error": boolean, "snapshot_after": boolean, "interactive_only": boolean,
 	}),
 	tool("upload_file", "file.upload", "Upload staged assets or paths from the session's upload root.", true, []string{"tab_id", "ref"}, map[string]Property{
 		"tab_id": str, "ref": str, "asset_ids": strings, "paths": strings,
@@ -166,7 +167,33 @@ func Lookup(name string) (Tool, bool) {
 	return Tool{}, false
 }
 
-func CallTimeout(args map[string]json.RawMessage) time.Duration {
+// PrepareCall gives Gecko an absolute batch deadline that includes time spent
+// queued, and leaves the transport time to receive the terminal result.
+func PrepareCall(ctx context.Context, method string, args map[string]json.RawMessage) (context.Context, context.CancelFunc) {
+	if method == "input.batch" {
+		ms := int64(60000)
+		if raw := args["timeout_ms"]; raw != nil {
+			var requested int64
+			if json.Unmarshal(raw, &requested) == nil && requested > 0 && requested <= 120000 {
+				ms = requested
+			}
+		}
+		deadline := time.Now().Add(time.Duration(ms) * time.Millisecond)
+		buffer := 5 * time.Second
+		if parent, ok := ctx.Deadline(); ok {
+			remaining := time.Until(parent)
+			buffer = min(buffer, max(remaining, 0)/4)
+			if limit := parent.Add(-buffer); limit.Before(deadline) {
+				deadline = limit
+			}
+		}
+		args["deadline_ms"], _ = json.Marshal(deadline.UnixMilli())
+		return context.WithDeadline(ctx, deadline.Add(buffer))
+	}
+	return context.WithTimeout(ctx, callTimeout(args))
+}
+
+func callTimeout(args map[string]json.RawMessage) time.Duration {
 	const defaultTimeout = 60 * time.Second
 	var ms int64
 	if json.Unmarshal(args["timeout_ms"], &ms) == nil &&

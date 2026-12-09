@@ -1,7 +1,10 @@
 import { Sqlite } from "resource://gre/modules/Sqlite.sys.mjs";
 import { Downloads } from "resource://gre/modules/Downloads.sys.mjs";
 import { BrandCatalog } from "resource:///modules/brandbrowser/BrandCatalog.sys.mjs";
-import { ACTIVITY_DDL } from "resource:///modules/brandbrowser/core/BrandSchema.mjs";
+import {
+  ACTIVITY_DDL,
+  ACTIVITY_MIGRATION_0_TO_1,
+} from "resource:///modules/brandbrowser/core/BrandSchema.mjs";
 import {
   inspectUrl,
   sanitizeUrl,
@@ -76,6 +79,28 @@ function rowToHistory(row) {
     prePath: prePathFor(url),
     restorable: !!rowValue(row, "restorable"),
   };
+}
+
+export function resolveDownloadUserContextId(download) {
+  const source = download?.source;
+  const candidates = [
+    source?.userContextId,
+    source?.browsingContext?.originAttributes?.userContextId,
+    source?.originAttributes?.userContextId,
+    source?.loadInfo?.originAttributes?.userContextId,
+    download?.browsingContext?.originAttributes?.userContextId,
+    download?.loadInfo?.originAttributes?.userContextId,
+  ];
+  for (const value of candidates) {
+    if (typeof value !== "number" && typeof value !== "string") {
+      continue;
+    }
+    const id = Number(value);
+    if (Number.isSafeInteger(id) && id > 0) {
+      return id;
+    }
+  }
+  return null;
 }
 
 export const BrandActivityStore = {
@@ -207,6 +232,7 @@ export const BrandActivityStore = {
   },
 
   _maybeRecordCompletedDownload(download) {
+    this.tagDownloadOwner(download);
     if (
       !download?.stopped ||
       !download.succeeded ||
@@ -222,17 +248,12 @@ export const BrandActivityStore = {
   },
 
   tagDownloadOwner(download) {
-    const source = download.source;
-    if (!source) {
-      return 0;
+    const source = download?.source;
+    const owner = resolveDownloadUserContextId(download);
+    if (source && owner !== null && source.userContextId !== owner) {
+      source.userContextId = owner;
     }
-    const owner =
-      source.userContextId ??
-      source.browsingContext?.originAttributes.userContextId;
-    if (owner && !source.userContextId) {
-      source.userContextId = Number(owner);
-    }
-    return Number(owner ?? 0);
+    return owner;
   },
 
   async recordDownload(download) {
@@ -240,6 +261,9 @@ export const BrandActivityStore = {
       return null;
     }
     const context = this.tagDownloadOwner(download);
+    if (context === null || !download.source) {
+      return null;
+    }
     const brand = await BrandCatalog.getByContextId(context);
     if (!brand || BrandCatalog.isDeletionPendingCached(context)) {
       return null;
@@ -321,10 +345,17 @@ export const BrandActivityStore = {
           await db.execute("PRAGMA wal_autocheckpoint=64");
           await db.execute("PRAGMA journal_size_limit=2097152");
           await db.executeTransaction(async () => {
-            for (const sql of ACTIVITY_DDL.split(";")
+            const [row] = await db.execute("PRAGMA user_version");
+            const version = row.getResultByName("user_version");
+            const migrate = version === 0 && (await db.tableExists("visits"));
+            const ddl = migrate ? ACTIVITY_MIGRATION_0_TO_1 + ACTIVITY_DDL : ACTIVITY_DDL;
+            for (const sql of ddl.split(";")
               .map((s) => s.trim())
               .filter(Boolean)) {
               await db.execute(sql);
+            }
+            if (version === 0) {
+              await db.execute("PRAGMA user_version = 1");
             }
           });
         } catch (error) {
@@ -356,7 +387,7 @@ export const BrandActivityStore = {
       const restorable = Number(visit.restorable);
       if (!this._lastVisits.has(db)) {
         const [row] = await db.execute(
-          "SELECT sanitized_url, restorable, visited_at FROM visits ORDER BY rowid DESC LIMIT 1",
+          "SELECT sanitized_url, restorable, visited_at FROM visits ORDER BY id DESC LIMIT 1",
         );
         this._lastVisits.set(db, row ? {
           url: rowValue(row, "sanitized_url"),
@@ -392,15 +423,17 @@ export const BrandActivityStore = {
     return visit;
   },
 
-  searchHistory(uuid, query = "", limit = 100) {
+  searchHistory(uuid, query = "", limit = 100, { restorableOnly = false } = {}) {
     return this._withDatabase(uuid, async (db) => {
       const rows = await db.execute(
-        `SELECT * FROM visits WHERE
-        sanitized_url LIKE :pattern ESCAPE '\\' OR title LIKE :pattern ESCAPE '\\'
+        `SELECT * FROM visits
+        WHERE (:restorableOnly = 0 OR restorable = 1)
+        AND (sanitized_url LIKE :pattern ESCAPE '\\' OR title LIKE :pattern ESCAPE '\\')
         ORDER BY visited_at DESC, id DESC LIMIT :limit`,
         {
           pattern: "%" + escapeLike(query) + "%",
           limit: normalizeLimit(limit),
+          restorableOnly: Number(restorableOnly),
         },
       );
       return rows.map(rowToHistory);

@@ -219,14 +219,39 @@ function resolveAgentBinary() {
 
 export const BrandAgentFileBroker = {
   _initialized: false,
+  _initPromise: null,
   _grants: new Map(),
   _stagingDirs: new Map(),
   _leaseValidator: null,
   grantTtlMs: GRANT_TTL_MS,
 
+  get stagingRoot() {
+    return PathUtils.join(PathUtils.profileDir, "brand-agent-staging");
+  },
+
   init() {
     if (this._initialized) {
-      return;
+      return Promise.resolve();
+    }
+    return (this._initPromise ??= this._init().finally(() => {
+      this._initPromise = null;
+    }));
+  },
+
+  async _init() {
+    const root = this.stagingRoot;
+    await IOUtils.makeDirectory(root, { permissions: 0o700 });
+    const directory = new FileUtils.File(root);
+    if (directory.isSymlink() || !directory.isDirectory() || (directory.permissions & 0o777) !== 0o700) {
+      throw new Error("Invalid private staging root");
+    }
+    for (const path of await IOUtils.getChildren(root)) {
+      const name = PathUtils.filename(path);
+      const child = new FileUtils.File(path);
+      if (name.startsWith("agent-stage-") && child.exists() && !child.isSymlink() && child.isDirectory()) {
+        this._stagingDirs.set(path, { path });
+        await this.cleanupSession(path).catch(console.error);
+      }
     }
     this._initialized = true;
     Services.obs.addObserver(this, INTERCEPT_TOPIC);
@@ -234,6 +259,9 @@ export const BrandAgentFileBroker = {
   },
 
   async shutdown() {
+    if (this._initPromise) {
+      await this._initPromise;
+    }
     if (!this._initialized) {
       return;
     }
@@ -241,7 +269,7 @@ export const BrandAgentFileBroker = {
     Services.obs.removeObserver(this, INTERCEPT_TOPIC);
     Services.obs.removeObserver(this, LEGACY_PICKER_TOPIC);
     this.cancelChooserGrants();
-    await Promise.all([...this._stagingDirs.keys()].map(id => this.cleanupSession(id)));
+    await Promise.all([...this._stagingDirs.keys()].map(id => this.cleanupSession(id).catch(console.error)));
   },
 
   QueryInterface: ChromeUtils.generateQI(["nsIObserver"]),
@@ -270,13 +298,13 @@ export const BrandAgentFileBroker = {
     }
     // Keep validated copies outside the candidate tree. A user-writable
     // upload root must never control the destination or recursive cleanup.
-    const path = await IOUtils.createUniqueDirectory(PathUtils.profileDir, "agent-stage-", 0o700);
+    const path = await IOUtils.createUniqueDirectory(this.stagingRoot, "agent-stage-", 0o700);
     const entry = { path, uploadRoot: session.uploadRoot };
     this._stagingDirs.set(key, entry);
     return path;
   },
 
-  async stageFile(session, candidatePath) {
+  async stageFile(session, candidatePath, remainingBytes = 256 * 1024 * 1024) {
     const binary = this.agentBinaryFile();
     if (!binary.exists() || !binary.isFile()) {
       throw new Error(`Missing stratacat-agent binary: ${binary.path}`);
@@ -285,27 +313,30 @@ export const BrandAgentFileBroker = {
       throw new Error("file.stage requires a path");
     }
     const sessionDir = await this.ensureSessionStaging(session);
-    const directory = new FileUtils.File(await IOUtils.createUniqueDirectory(sessionDir, "asset-", 0o700));
-    directory.normalize();
-    const stagingDir = directory.path;
-    const proc = await Subprocess.call({
-      command: binary.path,
-      arguments: [
-        "stage-file",
-        "--root",
-        session.uploadRoot,
-        "--path",
-        candidatePath,
-        "--dest",
-        stagingDir,
-      ],
-      environmentAppend: true,
-    });
+    const stagingDir = await IOUtils.createUniqueDirectory(sessionDir, "asset-", 0o700);
     let timeout = null;
-    const timeoutPromise = new Promise((_, reject) => {
-      timeout = setTimeout(() => reject(new Error("Timed out staging file")), 15000);
-    });
+    let proc;
     try {
+      const directory = new FileUtils.File(stagingDir);
+      directory.normalize();
+      proc = await Subprocess.call({
+        command: binary.path,
+        arguments: [
+          "stage-file",
+          "--max-bytes",
+          String(Math.min(256 * 1024 * 1024, remainingBytes)),
+          "--root",
+          session.uploadRoot,
+          "--path",
+          candidatePath,
+          "--dest",
+          directory.path,
+        ],
+        environmentAppend: true,
+      });
+      const timeoutPromise = new Promise((_, reject) => {
+        timeout = setTimeout(() => reject(new Error("Timed out staging file")), 15000);
+      });
       const [output, waitResult] = await Promise.race([
         Promise.all([readStreamFully(proc.stdout), proc.wait()]),
         timeoutPromise,
@@ -316,7 +347,7 @@ export const BrandAgentFileBroker = {
       }
       const staged = parseStageOutput(output, candidatePath);
       const stagedPath = staged.staged_path ?? staged.stagedPath ?? staged.path;
-      if (!this._validateStagedPaths([stagedPath], stagingDir)) {
+      if (!this._validateStagedPaths([stagedPath], directory.path)) {
         throw new Error("Staged file escaped its private staging directory");
       }
       const file = new FileUtils.File(stagedPath);
@@ -333,11 +364,18 @@ export const BrandAgentFileBroker = {
         sha256: staged.sha256 || await IOUtils.computeHexDigest(stagedPath, "sha256"),
         path: stagedPath,
         staged_path: stagedPath,
+        stagingDir,
       };
     } catch (ex) {
       try {
-        await proc.kill();
+        await proc?.kill();
+        await proc?.wait();
       } catch (killError) {}
+      try {
+        await this.removeAsset(session.id, { stagingDir });
+      } catch (cleanupError) {
+        console.error("Failed to remove partially staged asset", cleanupError);
+      }
       throw ex;
     } finally {
       if (timeout) {
@@ -541,21 +579,37 @@ export const BrandAgentFileBroker = {
     }
   },
 
-  async cleanupSession(sessionId) {
+  _checkStagingParent(path, parent) {
+    if (!path || [".", ".."].includes(PathUtils.filename(path)) || PathUtils.parent(path) !== parent) {
+      throw new Error("Invalid staging directory for cleanup");
+    }
+    const file = new FileUtils.File(path);
+    if (!file.exists()) {
+      return false;
+    }
+    const directory = new FileUtils.File(parent);
+    if (!directory.exists() || directory.isSymlink() || !directory.isDirectory() ||
+        file.isSymlink() || !file.isDirectory()) {
+      throw new Error("Invalid staging directory for cleanup");
+    }
+    return true;
+  },
+
+  async removeAsset(sessionId, asset) {
     const entry = this._stagingDirs.get(sessionId);
-    this._stagingDirs.delete(sessionId);
-    if (entry) {
-      await this._removeStagingDirectory(sessionId, entry);
+    if (this._checkStagingParent(entry?.path, this.stagingRoot) &&
+        this._checkStagingParent(asset.stagingDir, entry.path)) {
+      await IOUtils.remove(asset.stagingDir, { recursive: true });
     }
   },
 
-  async _removeStagingDirectory(sessionId, entry) {
-    try {
-      if (entry?.path && (await IOUtils.exists(entry.path))) {
+  async cleanupSession(sessionId) {
+    const entry = this._stagingDirs.get(sessionId);
+    if (entry) {
+      if (this._checkStagingParent(entry.path, this.stagingRoot)) {
         await IOUtils.remove(entry.path, { recursive: true });
       }
-    } catch (ex) {
-      console.error(`BrandAgentFileBroker: unable to remove staging for ${sessionId}`, ex);
+      this._stagingDirs.delete(sessionId);
     }
   },
 };

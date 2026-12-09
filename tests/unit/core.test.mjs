@@ -1,8 +1,12 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { DatabaseSync } from "node:sqlite";
+import { runInNewContext } from "node:vm";
 
 import {
   ACTIVITY_DDL,
+  ACTIVITY_MIGRATION_0_TO_1,
   BRAND_STATES,
   CATALOG_DDL,
   DEFAULT_BRAND_PRIVACY,
@@ -39,6 +43,20 @@ import {
   isRouteResolutionBlocked,
   resolveRoutePolicy,
 } from "../../overlay/browser/components/brandbrowser/core/BrandRoutePolicy.mjs";
+
+function loadService(moduleName, names, globals = {}) {
+  const path = new URL(
+    "../../overlay/browser/components/brandbrowser/" + moduleName + ".sys.mjs",
+    import.meta.url,
+  );
+  const source = readFileSync(path, "utf8")
+    .replace(/^import\s+[\s\S]*?from\s+"[^"]+";\n/gm, "")
+    .replace(/^export\s+/gm, "");
+  return runInNewContext(source + "\n({" + names.join(", ") + "})", {
+    ChromeUtils: { defineESModuleGetters() {}, generateQI() {} },
+    ...globals,
+  }, { filename: path.pathname });
+}
 
 test("catalog DDL defines every required catalog table", () => {
   for (const table of [
@@ -123,6 +141,267 @@ test("activity DDL defines visits and downloads", () => {
   assert.match(ACTIVITY_DDL, /CREATE TABLE IF NOT EXISTS visits/);
   assert.match(ACTIVITY_DDL, /CREATE TABLE IF NOT EXISTS downloads/);
   assert.match(ACTIVITY_DDL, /sanitized_url TEXT NOT NULL/);
+});
+
+test("activity migration keeps visits, row ordering, downloads, and indexes", async t => {
+  const sql = new DatabaseSync(":memory:");
+  t.after(() => sql.close());
+  sql.exec(ACTIVITY_DDL.replace("id INTEGER PRIMARY KEY", "id TEXT PRIMARY KEY"));
+  sql.exec(`
+    INSERT INTO visits (rowid, id, brand_id, user_context_id, url_hash, sanitized_url,
+                        title, transition_type, restorable, visited_at)
+    VALUES (4, NULL, 'brand', 6, 'hash1', 'https://example.org/get', 'GET', 'link', 1, 100),
+           (9, 'legacy', 'brand', 6, 'hash2', 'https://example.org/post', 'POST', 'form', 0, 100);
+    INSERT INTO downloads (id, brand_id, user_context_id, url_hash, sanitized_url,
+                           target_path, state, started_at)
+    VALUES ('download', 'brand', 6, 'hash3', 'https://example.org/file', '/tmp/file', 'completed', 101);
+  `);
+  const connection = {
+    async execute(statement, params) {
+      const query = sql.prepare(statement);
+      const rows = params ? query.all(params) : query.all();
+      return rows.map(row => ({ getResultByName: name => row[name] }));
+    },
+    async tableExists(name) {
+      return !!sql.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(name);
+    },
+    async executeTransaction(operation) {
+      sql.exec("BEGIN");
+      try {
+        await operation();
+        sql.exec("COMMIT");
+      } catch (error) {
+        sql.exec("ROLLBACK");
+        throw error;
+      }
+    },
+    async close() {},
+  };
+  const { BrandActivityStore: activity } = loadService("BrandActivityStore", ["BrandActivityStore"], {
+    ACTIVITY_DDL,
+    ACTIVITY_MIGRATION_0_TO_1,
+    BrandCatalog: { async init() {}, async assertBrandWritable() {} },
+    IOUtils: { async makeDirectory() {} },
+    PathUtils: { profileDir: "/profile", join: (...parts) => parts.join("/"), parent: () => "/profile/activity" },
+    Sqlite: { async openConnection() { return connection; } },
+    URL,
+  });
+  const uuid = "f1a5eb16-31d5-440c-8832-fbcfe83946dc";
+  await activity._withDatabase(uuid, () => {});
+
+  assert.equal(sql.prepare("PRAGMA user_version").get().user_version, 1);
+  const visits = sql.prepare("SELECT * FROM visits ORDER BY visited_at DESC, id DESC").all();
+  assert.deepEqual(visits.map(row => [row.id, row.title, row.transition_type, row.restorable]), [
+    [9, "POST", "form", 0],
+    [4, "GET", "link", 1],
+  ]);
+  assert.equal(visits[1].url_hash, "hash1");
+  assert.equal(visits[1].user_context_id, 6);
+  assert.equal(sql.prepare("SELECT target_path FROM downloads").get().target_path, "/tmp/file");
+  const indexes = sql.prepare("PRAGMA index_list(visits)").all().map(row => row.name).sort();
+  assert.deepEqual(indexes, ["visits_brand_time_idx", "visits_url_hash_idx"]);
+
+  assert.equal((await activity.searchHistory(uuid, "example", 1))[0].title, "POST");
+  assert.equal((await activity.searchHistory(uuid, "example", 1, { restorableOnly: true }))[0].title, "GET");
+  const inserted = sql.prepare(`
+    INSERT INTO visits (brand_id, user_context_id, url_hash, sanitized_url, visited_at)
+    VALUES ('brand', 6, 'next-hash', 'https://example.org/next', 100) RETURNING id
+  `).get();
+  assert.equal(inserted.id, 10);
+  activity._pool.clear();
+  await activity._withDatabase(uuid, () => {});
+  assert.equal(sql.prepare("SELECT count(*) AS count FROM visits").get().count, 3);
+});
+
+test("download ownership is normalized and stamped while downloads are in progress", async () => {
+  let view;
+  const { BrandActivityStore: activity, resolveDownloadUserContextId: resolve } = loadService(
+    "BrandActivityStore", ["BrandActivityStore", "resolveDownloadUserContextId"], {
+      Downloads: { async getList() { return { addView(value) { view = value; } }; } },
+    },
+  );
+  await activity._startDownloadObservation();
+  const download = {
+    stopped: false,
+    source: { userContextId: 0, browsingContext: { originAttributes: { userContextId: "17" } } },
+  };
+  view.onDownloadAdded(download);
+  delete download.source.browsingContext;
+  assert.equal(download.source.userContextId, 17);
+  assert.equal(resolve(download), 17);
+  const later = {
+    stopped: false,
+    source: { userContextId: true, loadInfo: { originAttributes: { userContextId: "18" } } },
+  };
+  assert.equal(resolve(later), 18);
+  view.onDownloadChanged(later);
+  assert.equal(later.source.userContextId, 18);
+  for (const invalid of [undefined, null, 0, -1, 1.5, "abc", "", true, Infinity, {}]) {
+    assert.equal(resolve({ source: { userContextId: invalid } }), null);
+  }
+  assert.equal(resolve(null), null);
+});
+
+test("retirement scrubs closed windows per tab and propagates SessionStore failures", async () => {
+  const { BrandRouter } = loadService("BrandRouter", ["BrandRouter"], {
+    BrandCatalog: {
+      isContextIdRetiredCached: id => id === 6,
+      getCachedBrandByContextId: () => null,
+    },
+  });
+  const retired = { userContextId: 6 };
+  const survivor = { userContextId: 7 };
+  const closedWindows = [
+    {
+      closedId: 1,
+      tabs: [retired, survivor],
+      selected: 2,
+      _closedTabs: [{ state: retired }, { state: survivor }],
+    },
+    { closedId: 2, tabs: [retired], selected: 1 },
+  ];
+  const liveWindow = { __SSi: "window" };
+  const forgottenWindows = [];
+  const SessionStore = {
+    getClosedTabDataForWindow: () => [{ closedId: 3, state: retired }],
+    forgetClosedTabById() { throw new Error("forget closed tab failed"); },
+    getClosedWindowData: () => structuredClone(closedWindows),
+    getCurrentState: () => ({ _closedWindows: closedWindows.slice() }),
+    forgetClosedWindowById(id) {
+      forgottenWindows.push(id);
+      closedWindows.splice(closedWindows.findIndex(win => win.closedId === id), 1);
+    },
+  };
+  let saves = 0;
+  const SessionSaver = { async run() { saves++; } };
+  const { BrandDeletionService: deletion } = loadService(
+    "BrandDeletionService", ["BrandDeletionService"], {
+      BrandRouter,
+      ChromeUtils: { importESModule: () => ({ SessionStore, SessionSaver }) },
+      Services: { wm: { getEnumerator: () => [liveWindow] } },
+    },
+  );
+  await assert.rejects(deletion._scrubSessionStoreClosedTabs(6), /forget closed tab failed/);
+  SessionStore.forgetClosedTabById = (id, win) => {
+    assert.equal(id, 3);
+    assert.equal(win, liveWindow);
+  };
+  await deletion._scrubSessionStoreClosedTabs(6);
+  assert.deepEqual(forgottenWindows, [2]);
+  assert.deepEqual(closedWindows[0].tabs, [survivor]);
+  assert.equal(closedWindows[0].selected, 1);
+  assert.deepEqual(closedWindows[0]._closedTabs, [{ state: survivor }]);
+  assert.equal(saves, 1);
+});
+
+test("retirement removes consecutive retired entries from live SessionStore arrays", async () => {
+  const { BrandRouter } = loadService("BrandRouter", ["BrandRouter"], {
+    BrandCatalog: {
+      isContextIdRetiredCached: id => id === 6,
+      getCachedBrandByContextId: () => null,
+    },
+  });
+  const retired = { userContextId: 6 };
+  const survivor = { userContextId: 7 };
+  const liveWindow = { __SSi: "window" };
+  const closedTabs = [
+    { closedId: 1, state: retired },
+    { closedId: 2, state: retired },
+    { closedId: 3, state: survivor },
+  ];
+  const closedWindows = [
+    { closedId: 4, tabs: [retired], selected: 1 },
+    { closedId: 5, tabs: [retired], selected: 1 },
+    { closedId: 6 },
+    { closedId: 7, tabs: [survivor], selected: 1 },
+  ];
+  const SessionStore = {
+    getClosedTabDataForWindow: () => closedTabs,
+    forgetClosedTabById(id, win) {
+      assert.equal(win, liveWindow);
+      closedTabs.splice(closedTabs.findIndex(tab => tab.closedId === id), 1);
+    },
+    getClosedWindowData: () => closedWindows,
+    getCurrentState: () => ({ _closedWindows: closedWindows.slice() }),
+    forgetClosedWindowById(id) {
+      closedWindows.splice(closedWindows.findIndex(win => win.closedId === id), 1);
+    },
+  };
+  let saves = 0;
+  const SessionSaver = { async run() { saves++; } };
+  const { BrandDeletionService: deletion } = loadService(
+    "BrandDeletionService", ["BrandDeletionService"], {
+      BrandRouter,
+      ChromeUtils: { importESModule: () => ({ SessionStore, SessionSaver }) },
+      Services: { wm: { getEnumerator: () => [liveWindow] } },
+    },
+  );
+
+  await deletion._scrubSessionStoreClosedTabs(6);
+  assert.deepEqual(closedTabs, [{ closedId: 3, state: survivor }]);
+  assert.deepEqual(closedWindows, [{ closedId: 7, tabs: [survivor], selected: 1 }]);
+  assert.equal(saves, 1);
+});
+
+test("catalog root migration requires a browser profile, matching brand, and matching root type", () => {
+  const profileDir = "/home/me/.mozilla/stratacat/profile";
+  const { rebaseBrandFileRoot: rebase } = loadService("BrandCatalog", ["rebaseBrandFileRoot"], {
+    PathUtils: { profileDir, join: (...parts) => parts.join("/") },
+  });
+  const old = "/home/me/.mozilla/brandbrowser/a1b2c3d4.default-esr";
+  const suffix = "/brand-files/alpha/upload_root";
+  assert.equal(rebase(old + suffix + "/", "alpha", "upload_root"), profileDir + suffix);
+  assert.equal(rebase(profileDir + "-old" + suffix, "alpha", "upload_root"), profileDir + suffix);
+  assert.equal(rebase(old + suffix, "beta", "upload_root"), old + suffix);
+  assert.equal(rebase(old + suffix, "alpha", "download_root"), old + suffix);
+  const unrelated = "/mnt/custom" + suffix;
+  assert.equal(rebase(unrelated, "alpha", "upload_root"), unrelated);
+  assert.equal(rebase(null, "alpha", "upload_root"), null);
+});
+
+test("catalog computes override parts within the engine limit", () => {
+  const { privacyOverridePartCount: parts } = loadService("BrandCatalog", ["privacyOverridePartCount"]);
+  assert.equal(parts({ length: 4096 }), 0);
+  assert.equal(parts({ length: 4097 }), 2);
+  assert.equal(parts({ length: 4096 * 4096 }), 4096);
+  assert.throws(() => parts({ length: 4096 * 4096 + 1 }), /4096-part limit/);
+});
+
+test("catalog primes default override prefs beyond 256 parts up to the engine limit", () => {
+  const partsPref = "stratacat.privacy.overrideParts";
+  const defaults = new Map();
+  let parts;
+  const { BrandCatalog } = loadService("BrandCatalog", ["BrandCatalog"], {
+    Ci: {},
+    Services: {
+      prefs: {
+        getDefaultBranch: () => ({ setStringPref: defaults.set.bind(defaults) }),
+        getIntPref: name => name === partsPref ? parts : 0,
+        getStringPref: () => "",
+      },
+      dirsvc: { get: () => ({ append() {}, exists: () => false }) },
+    },
+  });
+  for (const [storedParts, expected] of [[257, 257], [-4096, 4096], [4097, 4096]]) {
+    parts = storedParts;
+    defaults.clear();
+    BrandCatalog.primeRetiredContexts();
+    assert.equal(defaults.get("stratacat.privacy.overrides"), "{}");
+    assert.equal(defaults.size, expected + 1);
+    for (let i = 0; i < expected; i++) {
+      assert.equal(defaults.get(`${partsPref}.${i}`), "");
+    }
+  }
+});
+
+test("catalog resolves only supported content-addressed route blob names", () => {
+  const { routeBlobName } = loadService("BrandCatalog", ["routeBlobName"]);
+  const configId = "a".repeat(64);
+  assert.equal(routeBlobName({ type: "wireguard", configId }), configId + ".conf");
+  assert.equal(routeBlobName({ type: "openvpn", configId }), configId + ".ovpn");
+  assert.equal(routeBlobName({ type: "direct", configId }), null);
+  assert.equal(routeBlobName({ type: "openvpn", configId: "../config" }), null);
+  assert.equal(routeBlobName(null), null);
 });
 
 test("allocateNextUserContextId skips reserved, active, and tombstoned IDs", () => {
@@ -736,6 +1015,21 @@ test("eviction victim limit is respected while protections remain strict", () =>
   assert.equal(plan.victims.some((candidate) => candidate.tabId === "selected"), false);
   assert.equal(plan.evictTabIds.includes("old-1"), true);
   assert.equal(plan.evictTabIds.includes("selected"), false);
+});
+
+test("an active fetch protects its tab before planning spends the eviction budget", () => {
+  const model = {
+    brands: [{ id: "brand", active: false }],
+    tabs: [
+      { id: "fetching", brandId: "brand", lastActiveAt: 10, activeFetch: true },
+      { id: "eligible", brandId: "brand", lastActiveAt: 20, activeFetch: false },
+    ],
+  };
+  const plan = computeEvictionPlan(model, { maxEvictions: 1 });
+  assert.deepEqual(plan.protectedTabIds, ["fetching"]);
+  assert.deepEqual(plan.reasonsByTabId.fetching, ["active-fetch"]);
+  assert.deepEqual(plan.evictBrandIds, []);
+  assert.deepEqual(plan.evictTabIds, ["eligible"]);
 });
 
 function routeSet() {

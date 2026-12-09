@@ -608,7 +608,7 @@ diff --git a/browser/modules/BrowserDOMWindow.sys.mjs b/browser/modules/BrowserD
        loadInBackground = true;
      } else if (aWhere === Ci.nsIBrowserDOMWindow.OPEN_NEWTAB_FOREGROUND) {
        loadInBackground = false;
-@@ -153,7 +189,23 @@
+@@ -153,7 +189,30 @@
      };
  
      let tab;
@@ -623,17 +623,24 @@ diff --git a/browser/modules/BrowserDOMWindow.sys.mjs b/browser/modules/BrowserD
 +      if (!tab) {
 +        return null;
 +      }
++      let registered = false;
 +      try {
-+        agentManager.registerOpenedPopupTab(tab, aOpenWindowInfo);
-+      } catch {
-+        win.gBrowser.removeTab(tab, { animate: false, skipPermitUnload: true });
++        registered = agentManager.registerOpenedPopupTab(tab, aOpenWindowInfo);
++      } catch {}
++      if (!registered) {
++        win.gBrowser.removeTab(tab, {
++          animate: false,
++          skipPermitUnload: true,
++          skipSessionStore: true,
++          closeWindowWithLastTab: false,
++        });
 +        return null;
 +      }
 +    } else if (aWhere == Ci.nsIBrowserDOMWindow.OPEN_NEWTAB_AFTER_CURRENT) {
        tab = win.gBrowser.addAdjacentTab(
          win.gBrowser.selectedTab,
          uriString,
-@@ -165,7 +217,7 @@
+@@ -165,7 +224,7 @@
  
      let browser = win.gBrowser.getBrowserForTab(tab);
  
@@ -642,7 +649,7 @@ diff --git a/browser/modules/BrowserDOMWindow.sys.mjs b/browser/modules/BrowserD
        win.focus();
      }
  
-@@ -269,6 +321,13 @@
+@@ -269,6 +328,13 @@
        lazy.NimbusFeatures.externalLinkHandling.recordExposureEvent({
          once: true,
        });
@@ -656,7 +663,7 @@ diff --git a/browser/modules/BrowserDOMWindow.sys.mjs b/browser/modules/BrowserD
      }
  
      if (aWhere == Ci.nsIBrowserDOMWindow.OPEN_DEFAULTWINDOW) {
-@@ -483,6 +542,10 @@
+@@ -483,6 +549,10 @@
        );
      }
  

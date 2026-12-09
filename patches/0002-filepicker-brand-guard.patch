@@ -147,7 +147,7 @@ index 96916f3..46b7714 100644
        break;
      }
 
-@@ -185,10 +224,41 @@ void FilePickerParent::SendFilesOrDirectories(
+@@ -185,10 +224,46 @@ void FilePickerParent::SendFilesOrDirectories(
    (void)Send__delete__(this, inblobs, mResult);
  }
 
@@ -182,6 +182,11 @@ index 96916f3..46b7714 100644
 +}
 +
  void FilePickerParent::Done(nsIFilePicker::ResultCode aResult) {
++  RefPtr<FilePickerParent> kungFuDeathGrip(this);
++  if (!mBrowsingContext) {
++    CancelIO();
++    return;
++  }
    mResult = aResult;
 
 -  if (mResult != nsIFilePicker::returnOK) {
@@ -190,55 +195,59 @@ index 96916f3..46b7714 100644
      (void)Send__delete__(this, void_t(), mResult);
      return;
    }
-@@ -216,15 +286,61 @@ void FilePickerParent::Done(nsIFilePicker::ResultCode aResult) {
+@@ -216,15 +291,65 @@ void FilePickerParent::Done(nsIFilePicker::ResultCode aResult) {
      }
    }
 
 -  if (files.IsEmpty()) {
++  const uint32_t userContextId =
++      mBrowsingContext->OriginAttributesRef().mUserContextId;
 +  nsCOMPtr<nsIObserverService> observerService =
 +      mozilla::services::GetObserverService();
-+  if (observerService) {
-+    nsCOMPtr<nsIWritablePropertyBag2> props =
-+        do_CreateInstance("@mozilla.org/hash-property-bag;1");
-+    if (props) {
-+      uint32_t userContextId =
-+          mBrowsingContext->OriginAttributesRef().mUserContextId;
-+      nsString paths;
-+      for (const auto& file : files) {
-+        nsAutoString path;
-+        if (NS_SUCCEEDED(file->GetPath(path)) && !path.IsEmpty()) {
-+          if (!paths.IsEmpty()) {
-+            paths.Append(u'\n');
-+          }
-+          paths.Append(path);
++  nsCOMPtr<nsIWritablePropertyBag2> props =
++      do_CreateInstance("@mozilla.org/hash-property-bag;1");
++  bool cancelled = false;
++  bool handled = false;
++  if (observerService && props) {
++    nsString paths;
++    for (const auto& file : files) {
++      nsAutoString path;
++      if (NS_SUCCEEDED(file->GetPath(path)) && !path.IsEmpty()) {
++        if (!paths.IsEmpty()) {
++          paths.Append(u'\n');
 +        }
-+      }
-+
-+      props->SetPropertyAsUint32(u"userContextId"_ns, userContextId);
-+      props->SetPropertyAsInt32(u"mode"_ns, static_cast<int32_t>(mMode));
-+      props->SetPropertyAsAString(u"paths"_ns, paths);
-+      props->SetPropertyAsBool(u"cancelled"_ns, false);
-+      props->SetPropertyAsInterface(u"filePicker"_ns, mFilePicker.get());
-+      nsAutoString data;
-+      data.AppendInt(static_cast<int32_t>(userContextId));
-+      data.Append(u':');
-+      if (mMode == nsIFilePicker::modeOpen ||
-+          mMode == nsIFilePicker::modeOpenMultiple ||
-+          mMode == nsIFilePicker::modeGetFolder) {
-+        data.AppendLiteral("upload");
-+      } else {
-+        data.AppendLiteral("download");
-+      }
-+      observerService->NotifyObservers(
-+          props, "brandbrowser-validate-filepicker", data.get());
-+
-+      bool cancelled = false;
-+      props->GetPropertyAsBool(u"cancelled"_ns, &cancelled);
-+      if (cancelled) {
-+        (void)Send__delete__(this, void_t(), nsIFilePicker::returnCancel);
-+        return;
++        paths.Append(path);
 +      }
 +    }
++
++    props->SetPropertyAsUint32(u"userContextId"_ns, userContextId);
++    props->SetPropertyAsInt32(u"mode"_ns, static_cast<int32_t>(mMode));
++    props->SetPropertyAsAString(u"paths"_ns, paths);
++    props->SetPropertyAsBool(u"cancelled"_ns, false);
++    props->SetPropertyAsBool(u"handled"_ns, false);
++    props->SetPropertyAsInterface(u"filePicker"_ns, mFilePicker.get());
++    nsAutoString data;
++    data.AppendInt(static_cast<int32_t>(userContextId));
++    data.Append(u':');
++    if (mMode == nsIFilePicker::modeOpen ||
++        mMode == nsIFilePicker::modeOpenMultiple ||
++        mMode == nsIFilePicker::modeGetFolder) {
++      data.AppendLiteral("upload");
++    } else {
++      data.AppendLiteral("download");
++    }
++    observerService->NotifyObservers(
++        props, "brandbrowser-validate-filepicker", data.get());
++    if (!CanSend()) {
++      return;
++    }
++
++    props->GetPropertyAsBool(u"cancelled"_ns, &cancelled);
++    props->GetPropertyAsBool(u"handled"_ns, &handled);
++  }
++  if (cancelled || (userContextId > 0 && !handled)) {
++    (void)Send__delete__(this, void_t(), nsIFilePicker::returnCancel);
++    return;
 +  }
 +
 +  if (files.IsEmpty() || mResult == nsIFilePicker::returnReplace) {
@@ -255,7 +264,7 @@ index 96916f3..46b7714 100644
      nsCOMPtr<nsISimpleEnumerator> iter;
      if (NS_SUCCEEDED(
              mFilePicker->GetDomFilesInWebKitDirectory(getter_AddRefs(iter)))) {
-@@ -240,18 +356,25 @@ void FilePickerParent::Done(nsIFilePicker::ResultCode aResult) {
+@@ -240,18 +365,25 @@ void FilePickerParent::Done(nsIFilePicker::ResultCode aResult) {
          }
        }
      }
@@ -289,12 +298,15 @@ index 96916f3..46b7714 100644
  }
 
  bool FilePickerParent::CreateFilePicker() {
-@@ -276,6 +399,131 @@ mozilla::ipc::IPCResult FilePickerParent::RecvOpen(
+@@ -276,6 +408,134 @@ mozilla::ipc::IPCResult FilePickerParent::RecvOpen(
      nsTArray<nsString>&& aRawFilters, const nsString& aDisplayDirectory,
      const nsString& aDisplaySpecialDirectory, const nsString& aOkButtonLabel,
      const nsIFilePicker::CaptureTarget& aCapture) {
-+  BrowsingContext* topBrowsingContext =
-+      mBrowsingContext ? mBrowsingContext->Top() : nullptr;
++  if (!mBrowsingContext) {
++    CancelIO();
++    return IPC_OK();
++  }
++  BrowsingContext* topBrowsingContext = mBrowsingContext->Top();
 +  const uint64_t agentJobOwnerId =
 +      topBrowsingContext ? topBrowsingContext->GetAgentJobOwnerId() : 0;
 +  if (agentJobOwnerId != 0) {
@@ -421,7 +433,7 @@ index 96916f3..46b7714 100644
    if (!CreateFilePicker()) {
      (void)Send__delete__(this, void_t(), nsIFilePicker::returnCancel);
      return IPC_OK();
-@@ -316,6 +564,25 @@ mozilla::ipc::IPCResult FilePickerParent::RecvOpen(
+@@ -316,6 +576,25 @@ mozilla::ipc::IPCResult FilePickerParent::RecvOpen(
    MOZ_ASSERT(!mCallback);
    mCallback = new FilePickerShownCallback(this);
 

@@ -4,30 +4,74 @@ set -euo pipefail
 # shellcheck source=common.sh
 source "$(dirname -- "${BASH_SOURCE[0]}")/common.sh"
 
-ensure_fresh_binary_buildid() {
-    local bin_dir="$obj_dir/dist/bin" build_id=
-    local purge_file="$bin_dir/browser/.purgecaches"
-    if [[ -f "$obj_dir/buildid.h" ]]; then
-        build_id=$(sed -nE 's/^#define[[:blank:]]+MOZ_BUILDID[[:blank:]]+"?([0-9]+)"?[[:space:]]*$/\1/p' "$obj_dir/buildid.h")
-    fi
-    if [[ -z "$build_id" && -f "$bin_dir/application.ini" ]]; then
-        build_id=$(sed -nE 's/^BuildID=([0-9]+)[[:space:]]*$/\1/p' "$bin_dir/application.ini")
-    fi
+buildids_match() {
+    local bin_dir="$obj_dir/dist/bin" header_id ini_id
+    header_id=$(sed -nE 's/^#define[[:blank:]]+MOZ_BUILDID[[:blank:]]+"?([0-9]+)"?[[:space:]]*$/\1/p' "$obj_dir/buildid.h" 2>/dev/null) || return 1
+    ini_id=$(sed -nE 's/^BuildID=([0-9]+)[[:space:]]*$/\1/p' "$bin_dir/application.ini" 2>/dev/null) || return 1
+    [[ "$header_id" =~ ^[0-9]{14}$ && "$header_id" == "$ini_id" ]] &&
+        LC_ALL=C grep -aEq -- "(^|[^0-9])${header_id}([^0-9]|$)" "$bin_dir/stratacat" 2>/dev/null &&
+        LC_ALL=C grep -aEq -- "(^|[^0-9])${header_id}([^0-9]|$)" "$bin_dir/libxul.so" 2>/dev/null
+}
 
+ensure_fresh_binary_buildid() {
+    local purge_file="$obj_dir/dist/bin/browser/.purgecaches"
     # A faster build can update browser resources without relinking either binary.
-    if [[ -e "$purge_file" || -z "$build_id" ]] ||
-        ! grep -aFq -- "$build_id" "$bin_dir/stratacat" 2>/dev/null ||
-        ! grep -aFq -- "$build_id" "$bin_dir/libxul.so" 2>/dev/null; then
+    if [[ -e "$purge_file" ]] || ! buildids_match; then
         MOZ_BUILD_DATE="${MOZ_BUILD_DATE:-$(date +%Y%m%d%H%M%S)}" run_mach build
-        rm -f -- "$purge_file"
+        buildids_match || die "BuildID mismatch after rebuilding. Check buildid.h, application.ini, stratacat, and libxul.so in $obj_dir."
     fi
+    rm -f -- "$purge_file"
+}
+
+stage_xpi() {
+    local xpi=$1 verify=$2 staged="$stage/${1##*/}"
+    cp -- "$xpi" "$staged"
+    "$verify" "$staged" || die "SHA-256 mismatch for staged ${xpi##*/}"
+}
+
+executable_elf_arch() {
+    local binary=$1
+    [[ -f "$binary" && -x "$binary" ]] || return 1
+    LC_ALL=C readelf -h -- "$binary" | awk -F: '
+        $1 ~ /^[[:space:]]*Class$/ { class = $2 }
+        $1 ~ /^[[:space:]]*Data$/ { data = $2 }
+        $1 ~ /^[[:space:]]*Machine$/ { machine = $2 }
+        $1 ~ /^[[:space:]]*Type$/ { executable = ($2 ~ /^[[:space:]]*(EXEC|DYN)[[:space:]]/) }
+        $1 ~ /^[[:space:]]*Entry point address$/ { entry = ($2 ~ /0x[0-9a-f]*[1-9a-f]/) }
+        END {
+            if (!class || !data || !machine || !executable || !entry) exit 1
+            print class, data, machine
+        }
+    '
+}
+
+install_helper() {
+    local name=$1 prebuilt=$2 module=$3 command_name=$4
+    local binary="$stage/$name" cached="$build_dir/bin/$name" arch
+    if [[ "$prebuilt" == 1 ]]; then
+        [[ -f "$cached" ]] || die "Missing $cached"
+        cp --preserve=mode -- "$cached" "$binary"
+    else
+        command -v go >/dev/null || die "Install Go to build $name, or set its prebuilt flag to 1."
+        go build -C "$repo_dir/tools/$module" -trimpath -o "$binary" "./cmd/$command_name"
+    fi
+    arch=$(executable_elf_arch "$binary") && [[ "$arch" == "$target_arch" ]] ||
+        die "$name must be an executable ELF matching the browser and host architecture."
+    install -m755 -- "$binary" "$app_dir/$name"
 }
 
 (( $# == 0 )) || die "Usage: scripts/package.sh"
 enter_source
 require_build
+
+dist_dir="$repo_dir/dist"
+mkdir -p -- "$dist_dir"
+stage=$(mktemp -d "$dist_dir/.package.XXXXXXXX")
+trap 'rm -rf -- "$stage"' EXIT
 ensure_ublock_xpi
 ensure_localcdn_xpi
+stage_xpi "$ublock_xpi" verify_ublock_xpi
+stage_xpi "$localcdn_xpi" verify_localcdn_xpi
 ensure_fresh_binary_buildid
 run_mach package
 
@@ -43,42 +87,26 @@ else
 fi
 [[ -f "$package_path" ]] || die "Missing $package_path"
 
-dist_dir="$repo_dir/dist"
-mkdir -p -- "$dist_dir"
-stage=$(mktemp -d "$dist_dir/.package.XXXXXXXX")
-trap 'rm -rf -- "$stage"' EXIT
 mkdir -- "$stage/unpacked"
 tar -xf "$package_path" -C "$stage/unpacked"
 entries=("$stage/unpacked"/*)
 (( ${#entries[@]} == 1 )) && [[ -f "${entries[0]}/application.ini" ]] ||
     die "Expected a single browser application directory in $package_path"
 app_dir="${entries[0]}"
-bridge="$stage/stratacat-vpn-bridge"
-if [[ -v STRATACAT_PREBUILT_VPN_BRIDGE || -v BRANDBROWSER_PREBUILT_VPN_BRIDGE ]]; then
-    bridge="$build_dir/bin/stratacat-vpn-bridge"
-    [[ -f "$bridge" ]] || die "Missing $bridge"
-else
-    command -v go >/dev/null || die "Install Go or set STRATACAT_PREBUILT_VPN_BRIDGE or BRANDBROWSER_PREBUILT_VPN_BRIDGE to use the prebuilt bridge."
-    go build -C "$repo_dir/tools/vpn-bridge" -trimpath -o "$bridge" ./cmd/brandbrowser-vpn-bridge
-fi
-install -m755 -- "$bridge" "$app_dir/stratacat-vpn-bridge"
-agent="$stage/stratacat-agent"
-if [[ -v STRATACAT_PREBUILT_AGENT || -v BRANDBROWSER_PREBUILT_AGENT ]]; then
-    agent="$build_dir/bin/stratacat-agent"
-    [[ -f "$agent" ]] || die "Missing $agent"
-else
-    command -v go >/dev/null || die "Install Go or set STRATACAT_PREBUILT_AGENT or BRANDBROWSER_PREBUILT_AGENT to use the prebuilt agent."
-    go build -C "$repo_dir/tools/agent-mcp" -trimpath -o "$agent" ./cmd/brandbrowser-agent
-fi
-install -m755 -- "$agent" "$app_dir/stratacat-agent"
+command -v readelf >/dev/null || die "Install binutils to validate the helper executables."
+host_arch=$(executable_elf_arch "$BASH") || die "Could not identify the host ELF architecture."
+target_arch=$(executable_elf_arch "$app_dir/stratacat") && [[ "$target_arch" == "$host_arch" ]] ||
+    die "The Stratacat browser must be an executable ELF matching the host architecture."
+install_helper stratacat-vpn-bridge "${STRATACAT_PREBUILT_VPN_BRIDGE-${BRANDBROWSER_PREBUILT_VPN_BRIDGE:-}}" vpn-bridge brandbrowser-vpn-bridge
+install_helper stratacat-agent "${STRATACAT_PREBUILT_AGENT-${BRANDBROWSER_PREBUILT_AGENT:-}}" agent-mcp brandbrowser-agent
 install -Dm644 -- "$repo_dir/config/policies.json" "$app_dir/distribution/policies.json"
-install -Dm644 -- "$ublock_xpi" "$app_dir/distribution/extensions/$UBLOCK_ORIGIN_XPI"
-install -Dm644 -- "$localcdn_xpi" "$app_dir/distribution/extensions/$LOCALCDN_XPI"
+install -Dm644 -- "$stage/$UBLOCK_ORIGIN_XPI" "$app_dir/distribution/extensions/$UBLOCK_ORIGIN_XPI"
+install -Dm644 -- "$stage/$LOCALCDN_XPI" "$app_dir/distribution/extensions/$LOCALCDN_XPI"
 if [[ -f "$repo_dir/packaging/stratacat.desktop" ]]; then
     install -m644 -- "$repo_dir/packaging/stratacat.desktop" "$app_dir/stratacat.desktop"
 fi
 branding_dir="$repo_dir/overlay/browser/branding/stratacat"
-for size in 16 22 24 32 48 64 128 256; do
+for size in "${desktop_icon_sizes[@]}"; do
     icon="$branding_dir/default${size}.png"
     [[ -f "$icon" ]] || die "Missing $icon"
     install -Dm644 -- "$icon" "$app_dir/icons/hicolor/${size}x${size}/apps/stratacat.png"
@@ -91,10 +119,10 @@ install -m644 -- "$repo_dir/LICENSE" "$repo_dir/THIRD_PARTY_NOTICES.md" "$app_di
 artifact="stratacat-1.0-linux-$(uname -m).tar.xz"
 rm -f -- "$app_dir/browser/.purgecaches"
 tar -cJf "$stage/$artifact" -C "$stage/unpacked" -- "${app_dir##*/}"
-(cd -- "$stage" && sha256sum -- "$artifact") > "$stage/SHA256SUMS"
-# Serialize publication of the tarball and its checksum.
+(CDPATH= cd -- "$stage" && sha256sum -- "$artifact") > "$stage/SHA256SUMS"
+# Publish the checksum first so an interrupted update fails verification.
 exec 8<"$dist_dir"
 flock -x 8
-mv -fT -- "$stage/$artifact" "$dist_dir/$artifact"
 mv -fT -- "$stage/SHA256SUMS" "$dist_dir/SHA256SUMS"
+mv -fT -- "$stage/$artifact" "$dist_dir/$artifact"
 printf '%s\n' "$dist_dir/$artifact"

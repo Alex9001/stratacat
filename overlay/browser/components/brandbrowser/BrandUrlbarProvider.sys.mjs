@@ -130,7 +130,9 @@ export const BrandUrlbarProvider = new (class extends UrlbarProvider {
       const wantsBookmarks = wantsSource(sources.BOOKMARKS);
       const [items, history, bookmarks] = await Promise.all([
         wantsBookmarks ? BrandCatalog.listItems(brand.uuid) : [],
-        wantsSource(sources.HISTORY) ? BrandActivityStore.searchHistory(brand.uuid, query, limit) : [],
+        wantsSource(sources.HISTORY)
+          ? BrandActivityStore.searchHistory(brand.uuid, query, limit, { restorableOnly: true })
+          : [],
         wantsBookmarks ? BrandBookmarks.listBookmarksForBrand(brand.uuid).catch(() => []) : [],
       ]);
       for (const item of items) {

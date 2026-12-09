@@ -229,6 +229,10 @@ export function getProtectionReasons(tab, context = {}) {
 
   reasons.push(...uploadProtectionReasons(tab, now, graceMs));
 
+  if (tab?.activeFetch === true) {
+    reasons.push("active-fetch");
+  }
+
   if (
     hasFlag(tab, [
       "webrtc",

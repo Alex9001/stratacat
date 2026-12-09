@@ -86,7 +86,7 @@
    /**
     * Updates the User Context UI indicators if the browser is in a non-default context
     */
-@@ -575,7 +627,17 @@
+@@ -575,7 +654,17 @@
       * Same as `openTabs` but excluding hidden tabs and tabs in collapsed groups.
       */
      get visibleTabs() {
@@ -105,7 +105,7 @@
      }
  
      get pinnedTabCount() {
-@@ -618,6 +680,15 @@
+@@ -618,6 +707,15 @@
        // See browser.js for the meaning of window.arguments.
        // Bug 1485961 covers making this more sane.
        let userContextId = window.arguments && window.arguments[5];
@@ -121,7 +121,7 @@
  
        let openWindowInfo = window.docShell.treeOwner
          .QueryInterface(Ci.nsIInterfaceRequestor)
-@@ -3334,6 +3405,13 @@
+@@ -3334,6 +3432,13 @@
          UserInteraction.start("browser.tabs.opening", "initting", window);
        }
  
@@ -135,7 +135,7 @@
        // If we're opening a foreground tab, set the owner by default.
        ownerTab ??= inBackground ? null : this.selectedTab;
  
-@@ -3372,18 +3450,42 @@
+@@ -3372,18 +3477,42 @@
        // Have to overwrite this if we're lazy-loading. Should go away
        // with bug 1818777.
        ({ uriString } = uriInfo);
@@ -178,7 +178,7 @@
 +          t.setAttribute("brand-extension-tab", "true");
 +        }
          if (insertTab) {
-@@ -4160,8 +4262,18 @@
+@@ -4160,8 +4289,18 @@
        // Related tab inherits current tab's user context unless a different
        // usercontextid is specified
 -      if (userContextId == null && openerTab) {
@@ -199,7 +199,7 @@
  
        if (!noInitialLabel) {
          if (isBlankPageURL(uriString)) {
-@@ -5861,6 +5942,39 @@
+@@ -5861,6 +6000,39 @@
  
          newTab = true;
        }
@@ -239,7 +239,7 @@
        aTab._endRemoveArgs = [closeWindow, newTab];
  
        // swapBrowsersAndCloseOther will take care of closing the window without animation.
-@@ -5901,13 +6015,22 @@
+@@ -5901,13 +6073,22 @@
        aTab._mouseleave();
  
        if (newTab) {
@@ -263,7 +263,7 @@
        } else {
          TabBarVisibility.update();
        }
-@@ -6270,16 +6393,24 @@
+@@ -6270,16 +6451,24 @@
        }
  
        let excludeTabs = new Set(aExcludeTabs);
@@ -289,7 +289,7 @@
          Services.prefs.getBoolPref("browser.tabs.selectOwnerOnClose")
        ) {
          return aTab.owner;
-@@ -6288,7 +6419,7 @@
+@@ -6288,7 +6477,7 @@
        // Try to find a remaining tab that comes after the given tab
        let remainingTabs = Array.prototype.filter.call(
          this.visibleTabs,
@@ -298,7 +298,7 @@
        );
  
        let tab = this.tabContainer.findNextTab(aTab, {
-@@ -6309,9 +6440,13 @@
+@@ -6309,9 +6498,13 @@
  
        // If no qualifying visible tab was found, see if there is a tab in
        // a collapsed tab group that could be selected.
@@ -315,7 +315,7 @@
  
        tab = this.tabContainer.findNextTab(aTab, {
          direction: 1,
-@@ -6791,6 +6926,32 @@
+@@ -6791,6 +6984,32 @@
        }
      }
  
@@ -348,7 +348,7 @@
      selectTabAtIndex(aIndex, aEvent) {
        let tabs = this.visibleTabs;
  
-@@ -8227,13 +8388,13 @@
+@@ -8227,13 +8446,13 @@
  
          case ShortcutUtils.NEXT_TAB:
            if (AppConstants.platform == "macosx") {
@@ -366,7 +366,7 @@
            break;
 --- a/browser/modules/URILoadingHelper.sys.mjs
 +++ b/browser/modules/URILoadingHelper.sys.mjs
-@@ -21,6 +21,71 @@
+@@ -21,6 +21,62 @@
    )
  );
  
@@ -394,62 +394,56 @@
 +  );
 +}
 +
++// A null result blocks the open. Undefined means no initiating context.
 +function inferInitiatingUserContextId(params, window) {
++  const router = getBrandRouter();
++  const sourceId =
++    positiveUserContextId(params.triggeringPrincipal?.originAttributes?.userContextId) ??
++    positiveUserContextId(params.initiatingDoc?.nodePrincipal?.originAttributes?.userContextId) ??
++    positiveUserContextId(params.openWindowInfo?.originAttributes?.userContextId);
 +  try {
-+    let router = getBrandRouter();
-+    if (typeof router?.resolveUserContextId == "function") {
-+      return positiveUserContextId(
-+        router.resolveUserContextId({
-+          userContextId: params.userContextId,
-+          triggeringUserContextId:
-+            params.triggeringPrincipal?.originAttributes?.userContextId,
-+          opener: params.openerBrowser ?? params.openerTab,
-+          openerBrowser: params.openerBrowser,
-+          browsingContext:
-+            params.openerBrowser?.browsingContext ??
-+            params.targetBrowser?.browsingContext,
-+          channel: params.channel,
-+          window,
-+        })
-+      );
++    if (router) {
++      const id = router.resolveUserContextId({
++        userContextId: positiveUserContextId(params.userContextId),
++        triggeringUserContextId: sourceId,
++        opener: params.openerBrowser ?? params.openerTab,
++        browsingContext:
++          params.openerBrowser?.browsingContext ??
++          params.targetBrowser?.browsingContext,
++        channel: params.channel,
++        window,
++      });
++      return id === null ? null : positiveUserContextId(id);
 +    }
-+  } catch (ex) {}
-+
-+  for (let candidate of [
-+    userContextIdFromBrowser(params.openerBrowser),
-+    positiveUserContextId(
-+      params.initiatingDoc?.nodePrincipal?.originAttributes?.userContextId
-+    ),
-+    positiveUserContextId(
-+      params.triggeringPrincipal?.originAttributes?.userContextId
-+    ),
-+    positiveUserContextId(
-+      params.openWindowInfo?.originAttributes?.userContextId
-+    ),
-+    userContextIdFromBrowser(params.targetBrowser),
-+  ]) {
-+    if (candidate) {
-+      return candidate;
++    if (!Services.prefs.getBoolPref("stratacat.guard_containers", true)) {
++      return positiveUserContextId(params.userContextId) ??
++        userContextIdFromBrowser(params.openerBrowser) ??
++        sourceId ?? userContextIdFromBrowser(params.targetBrowser);
 +    }
++  } catch (ex) {
++    console.error("BrandRouter: initiating context lookup failed", ex);
 +  }
-+  return undefined;
++  return null;
 +}
 +
  function saveLink(window, url, params) {
    if ("isContentWindowPrivate" in params) {
      window.saveURL(
-@@ -493,6 +558,27 @@
+@@ -493,6 +549,30 @@
      // methods. To avoid impacting callers, copy the params.
      params = Object.assign({}, params);
  
 +    let isExtensionURL =
 +      typeof url == "string" && url.startsWith("moz-extension:");
++    let inferredUserContextId = inferInitiatingUserContextId(params, window);
++    if (inferredUserContextId === null) {
++      return;
++    }
 +    if (isExtensionURL) {
 +      params.userContextId = 0;
 +    } else if (params.userContextId === undefined) {
-+      let inferredUserContextId = inferInitiatingUserContextId(params, window);
 +      if (
-+        !inferredUserContextId &&
++        inferredUserContextId === undefined &&
 +        window &&
 +        !PrivateBrowsingUtils.isWindowPrivate(window)
 +      ) {
@@ -466,7 +460,7 @@
      if (!params.referrerInfo) {
        params.referrerInfo = new lazy.ReferrerInfo(
          Ci.nsIReferrerInfo.EMPTY,
-@@ -986,12 +1070,20 @@
+@@ -986,12 +1066,20 @@
        let browsers = aWindow.gBrowser.browsers;
        for (let i = 0; i < browsers.length; i++) {
          let browser = browsers[i];
@@ -489,7 +483,7 @@
 +        ) {
            continue;
          }
-@@ -1053,6 +1144,21 @@
+@@ -1053,6 +1141,21 @@
      if (!(aURI instanceof Ci.nsIURI)) {
        aURI = Services.io.newURI(aURI);
      }
@@ -511,7 +505,7 @@
  
      // Prioritise this window.
      if (isBrowserWindow && switchIfURIInWindow(window)) {
-@@ -1072,8 +1178,8 @@
+@@ -1072,8 +1175,8 @@
  
      // No opened tab has that url.
      if (aOpenNew) {
@@ -550,7 +544,7 @@
              selectTabByViewId &&
 --- a/browser/components/BrowserContentHandler.sys.mjs
 +++ b/browser/components/BrowserContentHandler.sys.mjs
-@@ -80,6 +80,249 @@
+@@ -80,6 +80,257 @@
  // Must line up with the one in nsNativeAppSupportWin.h.
  const PRIVATE_BROWSING_ICON_INDEX = 5;
  
@@ -666,33 +660,38 @@
 +  return triggeringPrincipal;
 +}
 +
++function blockUnavailableExternalRouter(router, cmdLine) {
++  if (typeof router?.resolveExternalLink == "function" ||
++      !Services.prefs.getBoolPref("stratacat.guard_containers", true)) {
++    return false;
++  }
++  finishExternalRouting(cmdLine, Promise.reject(new Error("BrandRouter unavailable")));
++  return true;
++}
++
 +function routeExternalURI(
 +  uri,
 +  triggeringPrincipal,
 +  openRoutedURI,
 +  cmdLine = null
 +) {
-+  let attributedUserContextId = externalURLHasUserContext(triggeringPrincipal);
-+  if (!attributedUserContextId) {
-+    try {
-+      let router = getBrandRouter();
-+      if (typeof router?.resolveExternalLink == "function") {
-+        let routing = Promise.resolve()
-+          .then(() =>
-+            router.resolveExternalLink(uri.spec, { parentWindow: null })
-+          )
-+          .then(resolution => {
-+            if (!resolution?.blocked && !resolution?.cancelled) {
-+              return openRoutedURI(positiveUserContextId(resolution));
-+            }
-+            return undefined;
-+          });
-+        finishExternalRouting(cmdLine, routing);
-+        return;
-+      }
-+    } catch (ex) {}
++  let router = getBrandRouter();
++  if (blockUnavailableExternalRouter(router, cmdLine)) {
++    return;
 +  }
-+
++  let attributedUserContextId = externalURLHasUserContext(triggeringPrincipal);
++  if (!attributedUserContextId && typeof router?.resolveExternalLink == "function") {
++    let routing = Promise.resolve()
++      .then(() => router.resolveExternalLink(uri.spec, { parentWindow: null }))
++      .then(resolution => {
++        if (!resolution?.blocked && !resolution?.cancelled && positiveUserContextId(resolution)) {
++          return openRoutedURI(positiveUserContextId(resolution));
++        }
++        return undefined;
++      });
++    finishExternalRouting(cmdLine, routing);
++    return;
++  }
 +  openRoutedURI(attributedUserContextId);
 +}
 +
@@ -763,6 +762,9 @@
 +
 +  let router = getBrandRouter();
 +  if (typeof router?.resolveExternalLink != "function") {
++    if (blockUnavailableExternalRouter(router, cmdLine)) {
++      return;
++    }
 +    finishExternalURLList(
 +      cmdLine,
 +      entries,
@@ -782,7 +784,7 @@
 +      return Promise.resolve()
 +        .then(() => router.resolveExternalLink(uri.spec, { parentWindow: null }))
 +        .then(resolution => ({
-+          blocked: resolution?.blocked,
++          blocked: !positiveUserContextId(resolution) || resolution?.blocked,
 +          cancelled: resolution?.cancelled,
 +          userContextId: positiveUserContextId(resolution),
 +        }))
@@ -800,7 +802,7 @@
  function shouldLoadURI(aURI) {
    if (aURI && !aURI.schemeIs("chrome")) {
      return true;
-@@ -294,7 +537,8 @@
+@@ -294,7 +545,8 @@
    triggeringPrincipal,
    urlOrUrlList,
    postData = null,
@@ -810,7 +812,7 @@
  ) {
    const isStartup =
      cmdLine && cmdLine.state == Ci.nsICommandLine.STATE_INITIAL_LAUNCH;
-@@ -331,6 +575,19 @@
+@@ -331,6 +583,19 @@
        uriArray.appendElement(sstring);
      });
      args = [uriArray];
@@ -830,7 +832,7 @@
    } else {
      let extraOptions = Cc["@mozilla.org/hash-property-bag;1"].createInstance(
        Ci.nsIWritablePropertyBag2
-@@ -347,7 +604,7 @@
+@@ -347,7 +612,7 @@
        postData,
        undefined, // allowThirdPartyFixup; this would be `false` but that
        // needs a conversion. Hopefully bug 1485961 will fix.
@@ -839,7 +841,7 @@
        null, // origin principal
        null, // origin storage principal
        triggeringPrincipal,
-@@ -381,7 +638,7 @@
+@@ -381,7 +646,7 @@
      }
    } else {
      // Otherwise, pass an nsIArray.
@@ -848,7 +850,7 @@
        let string = Cc["@mozilla.org/supports-string;1"].createInstance(
          Ci.nsISupportsString
        );
-@@ -389,7 +646,14 @@
+@@ -389,7 +654,14 @@
        args[0] = string;
      }
      let array = Cc["@mozilla.org/array;1"].createInstance(Ci.nsIMutableArray);
@@ -864,7 +866,7 @@
        array.appendElement(a);
      });
      args = array;
-@@ -518,7 +782,7 @@
+@@ -518,7 +790,7 @@
          if (!shouldLoadURI(uri)) {
            continue;
          }
@@ -873,7 +875,7 @@
          cmdLine.preventDefault = true;
        }
      } catch (e) {
-@@ -685,7 +949,7 @@
+@@ -685,7 +957,7 @@
      if (fileParam) {
        var file = cmdLine.resolveFile(fileParam);
        var fileURI = Services.io.newFileURI(file);
@@ -882,7 +884,7 @@
        cmdLine.preventDefault = true;
      }
  
-@@ -1277,42 +1541,71 @@
+@@ -1277,42 +1549,71 @@
      return;
    }
  
@@ -985,7 +987,7 @@
  }
  
  /**
-@@ -1715,10 +2008,7 @@
+@@ -1715,10 +2016,7 @@
        }
  
        // Can't open multiple URLs without using system principal.
@@ -997,7 +999,7 @@
      } else if (!cmdLine.preventDefault) {
        if (
          AppConstants.platform == "win" &&
-@@ -1735,7 +2025,7 @@
+@@ -1735,7 +2033,7 @@
          }
        }
        openBrowserWindow(cmdLine, lazy.gSystemPrincipal);

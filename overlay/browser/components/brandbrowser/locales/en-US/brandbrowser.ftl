@@ -36,6 +36,10 @@ brandbrowser-vpn-blocked =
     .aria-label = Network access blocked by kill switch
     .title = Network access blocked by kill switch
     .tooltiptext = { brandbrowser-vpn-blocked.title }
+brandbrowser-rail-route-fallback =
+    .aria-label = { brandbrowser-rail-route-fallback.title }
+    .title = VPN unavailable — using normal network route
+    .tooltiptext = { brandbrowser-rail-route-fallback.title }
 brandbrowser-vpn-disconnected =
     .aria-label = Network route disconnected
     .title = Network route disconnected
@@ -81,6 +85,7 @@ brandbrowser-rail-brand-status =
     }{ $vpn ->
         [connected] { " — " }{ brandbrowser-vpn-connected.title }
         [blocked] { " — " }{ brandbrowser-vpn-blocked.title }
+        [fallback] { " — " }{ brandbrowser-rail-route-fallback.title }
         [disconnected] { " — " }{ brandbrowser-vpn-disconnected.title }
         [pending] { " — " }{ brandbrowser-vpn-pending.title }
        *[none] { "" }
@@ -94,16 +99,6 @@ brandbrowser-rail-brand-status =
     .aria-label = { brandbrowser-rail-brand-status.title }
 
 # $state (String) - Whether the tab is idle, shared, or in use by an agent.
-brandbrowser-agent-share-button =
-    .aria-label = Share Tab with AI
-    .title = { $state ->
-        [active] AI agent is using this tab — click to stop sharing
-        [paused] AI agent is paused on this tab — click to stop sharing
-        [handoff] AI agent needs your attention on this tab — click to stop sharing
-        [shared] This tab is shared with AI and waiting for an agent — click to stop sharing
-       *[idle] Share Tab with AI — allow an AI agent to use this tab
-    }
-    .tooltiptext = { brandbrowser-agent-share-button.title }
 brandbrowser-agent-share-menu =
     .label = { $state ->
         [idle] Share Tab with AI
@@ -292,6 +287,8 @@ brandbrowser-agent-status-handoff =
        *[other] Needs you: { $reason }
     }
 brandbrowser-agent-watch-tab = Agent tab
+brandbrowser-agent-watch-idle = There is no active agent session.
+brandbrowser-agent-watch-no-tabs = The agent has no active tabs.
 brandbrowser-agent-watch-loading = Waiting for the live agent preview…
 brandbrowser-agent-watch-unavailable = Live agent preview is unavailable.
 brandbrowser-agent-watch-error = Couldn’t load the live agent preview.

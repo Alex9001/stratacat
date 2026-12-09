@@ -22,9 +22,15 @@ resolv-retry infinite
 nobind
 persist-key
 persist-tun
-ca ca.crt
-cert client.crt
-key client.key
+<ca>
+ca-data
+</ca>
+<cert>
+cert-data
+</cert>
+<key>
+key-data
+</key>
 remote-cert-tls server
 cipher AES-256-GCM
 auth SHA256
@@ -62,7 +68,7 @@ MIIBtest
 -----END CERTIFICATE-----
 </ca>
 # a comment that must disappear
-auth-user-pass "file with spaces.txt"
+auth-user-pass
 `
 	cfg, err := Parse([]byte(input))
 	if err != nil {
@@ -77,8 +83,8 @@ auth-user-pass "file with spaces.txt"
 			auth = &cfg.Directives[i]
 		}
 	}
-	if auth == nil || len(auth.Args) != 1 || auth.Args[0] != "file with spaces.txt" {
-		t.Fatalf("quoted argument not parsed: %+v", auth)
+	if auth == nil || len(auth.Args) != 0 {
+		t.Fatalf("bare credential directive not parsed: %+v", auth)
 	}
 	sanitized, err := Sanitize(cfg)
 	if err != nil {
@@ -88,7 +94,7 @@ auth-user-pass "file with spaces.txt"
 	if strings.Contains(text, "# a comment") {
 		t.Fatal("sanitizer retained comments")
 	}
-	if !strings.Contains(text, "<ca>\n-----BEGIN CERTIFICATE-----\nMIIBtest") || !strings.Contains(text, `auth-user-pass "file with spaces.txt"`) {
+	if !strings.Contains(text, "<ca>\n-----BEGIN CERTIFICATE-----\nMIIBtest") || !strings.Contains(text, `auth-user-pass`) {
 		t.Fatalf("sanitized output incorrect:\n%s", text)
 	}
 }
@@ -144,7 +150,7 @@ func TestParseRejectsMalformedStructure(t *testing.T) {
 		{"missing dev", func(s string) string { return strings.Replace(s, "dev tun\n", "", 1) }},
 		{"missing proto", func(s string) string { return strings.Replace(s, "proto udp\n", "", 1) }},
 		{"missing remote", func(s string) string { return strings.Replace(s, "remote vpn.example.com 1194\n", "", 1) }},
-		{"missing tls material", func(s string) string { return strings.Replace(s, "ca ca.crt\n", "", 1) }},
+		{"missing tls material", func(s string) string { return strings.Replace(s, "<ca>\nca-data\n</ca>\n", "", 1) }},
 		{"bad remote port", func(s string) string { return strings.Replace(s, "1194", "99999", 1) }},
 		{"bad device", func(s string) string { return strings.Replace(s, "dev tun", "dev eth0;bad", 1) }},
 		{"bad proto", func(s string) string { return strings.Replace(s, "proto udp", "proto gre", 1) }},
@@ -230,10 +236,20 @@ func TestBuildNetnsPlanRejectsUnsafeNames(t *testing.T) {
 }
 
 type recordingRunner struct {
-	mu       sync.Mutex
-	commands []string
-	failAt   int
-	block    chan struct{}
+	mu        sync.Mutex
+	commands  []string
+	failAt    int
+	block     chan struct{}
+	readyGate chan func()
+}
+
+func (r *recordingRunner) RunOpenVPN(ctx context.Context, c Command, ready func()) error {
+	if r.readyGate != nil {
+		r.readyGate <- ready
+	} else {
+		ready()
+	}
+	return r.Run(ctx, c.Name, c.Args...)
 }
 
 func (r *recordingRunner) Run(ctx context.Context, name string, args ...string) error {
@@ -261,7 +277,7 @@ func TestOpenVPNSupervisorRunsPlanAndStops(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	runner := &recordingRunner{failAt: -1, block: make(chan struct{})}
+	runner := &recordingRunner{failAt: -1, block: make(chan struct{}), readyGate: make(chan func(), 1)}
 	sup, err := NewSupervisor(plan, SupervisorOptions{Runner: runner, SkipPreflight: true})
 	if err != nil {
 		t.Fatal(err)
@@ -269,10 +285,11 @@ func TestOpenVPNSupervisorRunsPlanAndStops(t *testing.T) {
 	if err := sup.Start(context.Background()); err != nil {
 		t.Fatalf("Start failed: %v", err)
 	}
-	deadline := time.Now().Add(time.Second)
-	for sup.Status().State != "running" && time.Now().Before(deadline) {
-		time.Sleep(time.Millisecond)
+	if status := sup.Status(); status.State != "starting" || !status.StartedAt.IsZero() {
+		t.Fatalf("before initialization: %+v", status)
 	}
+	ready := <-runner.readyGate
+	ready()
 	if sup.Status().State != "running" {
 		t.Fatalf("state = %+v, want running", sup.Status())
 	}
@@ -416,5 +433,64 @@ func TestOpenVPNPreflightRejectsMissingBinary(t *testing.T) {
 	}
 	if err := sup.preflightLinux(0); err == nil || err.Error() != "required openvpn binary is unavailable" {
 		t.Fatalf("missing binary preflight = %v", err)
+	}
+}
+
+func TestFileMaterialMustBeInline(t *testing.T) {
+	for _, name := range strings.Fields("auth-user-pass ca capath cert key tls-auth tls-crypt tls-crypt-v2 dh extra-certs crl-verify pkcs12 secret http-proxy-user-pass") {
+		if _, err := Parse([]byte(validOpenVPNConfig() + name + " local-file\n")); err == nil {
+			t.Errorf("accepted external %s", name)
+		}
+	}
+	for _, name := range strings.Fields("tls-auth tls-crypt tls-crypt-v2 dh extra-certs crl-verify secret") {
+		if _, err := Parse([]byte(validOpenVPNConfig() + "<" + name + ">\nkey-data\n</" + name + ">\n")); err != nil {
+			t.Errorf("inline %s: %v", name, err)
+		}
+	}
+}
+
+func TestStopReturnsAndRetriesFailedCleanup(t *testing.T) {
+	plan, err := BuildNetnsPlan("/tmp/client.ovpn", NetnsOptions{Namespace: "cleanup", HostInterface: "eth0"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	runner := &recordingRunner{block: make(chan struct{}), failAt: len(plan.Setup) + 1}
+	sup, err := NewSupervisor(plan, SupervisorOptions{Runner: runner, SkipPreflight: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = sup.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if err = sup.Stop(context.Background()); err == nil {
+		t.Fatal("lost namespace cleanup failure")
+	}
+	if len(runner.commands) != len(plan.Setup)+1+len(plan.Cleanup) {
+		t.Fatalf("incomplete rollback after first failure: %v", runner.commands)
+	}
+	if err = sup.Stop(context.Background()); err != nil {
+		t.Fatalf("retry: %v", err)
+	}
+	if status := sup.Status(); status.State != "stopped" || status.LastError != "" {
+		t.Fatalf("after retry: %+v", status)
+	}
+	if len(runner.commands) != len(plan.Setup)+1+len(plan.Cleanup)+1 {
+		t.Fatalf("retry repeated successful cleanup: %v", runner.commands)
+	}
+}
+
+func TestReadinessLog(t *testing.T) {
+	calls := 0
+	log := readinessLog{ready: func() { calls++ }}
+	const marker = "Initialization Sequence Completed"
+	for _, part := range []string{"prefix " + marker + "\n", marker + strings.Repeat(" ", 600) + "suffix\n", "Initialization Sequence "} {
+		log.Write([]byte(part))
+		if calls != 0 {
+			t.Fatal("accepted incomplete or unrelated log line")
+		}
+	}
+	log.Write([]byte("Completed\r\n" + marker + "\n"))
+	if calls != 1 {
+		t.Fatalf("readiness notifications: %d", calls)
 	}
 }

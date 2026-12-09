@@ -36,9 +36,15 @@ func validOpenVPNForManager() string {
 dev tun
 proto udp
 remote vpn.example.com 1194
-ca ca.crt
-cert client.crt
-key client.key
+<ca>
+ca-data
+</ca>
+<cert>
+cert-data
+</cert>
+<key>
+key-data
+</key>
 `
 }
 
@@ -56,8 +62,8 @@ func TestManagerValidateTunnel(t *testing.T) {
 	if err := manager.ValidateTunnel(context.Background(), ValidateRequest{Type: "openvpn", Config: validOpenVPNForManager() + "up /bin/sh\n"}); err == nil {
 		t.Fatal("dangerous openvpn config validated successfully")
 	}
-	if err := manager.ValidateTunnel(context.Background(), ValidateRequest{Type: "openvpn", Config: validOpenVPNForManager() + "up /bin/sh\n", AllowDangerous: []string{"up"}}); err != nil {
-		t.Fatalf("explicitly allowlisted openvpn directive rejected: %v", err)
+	if err := manager.ValidateTunnel(context.Background(), ValidateRequest{Type: "openvpn", Config: validOpenVPNForManager() + "up /bin/sh\n", AllowDangerous: []string{"up"}}); !errors.Is(err, ErrInvalidRequest) {
+		t.Fatalf("validation bypassed operator allowlist: %v", err)
 	}
 }
 
@@ -159,5 +165,70 @@ func TestManagerWorkDirPermissions(t *testing.T) {
 	}
 	if st.Mode().Perm() != 0o700 {
 		t.Fatalf("workdir mode = %o, want 700", st.Mode().Perm())
+	}
+}
+
+func TestManagerRejectsSymlinkWorkDir(t *testing.T) {
+	target := t.TempDir()
+	link := filepath.Join(t.TempDir(), "link")
+	if err := os.Symlink(target, link); err != nil {
+		t.Skip(err)
+	}
+	if _, err := NewManager(ManagerConfig{WorkDir: link}); err == nil {
+		t.Fatal("accepted symlink work directory")
+	}
+}
+
+func TestRejectUnsafeSocketParent(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0777); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := listenUnix0600(filepath.Join(dir, "sock")); err == nil || !strings.Contains(err.Error(), "unsafe control directory") {
+		t.Fatalf("unsafe parent: %v", err)
+	}
+}
+
+func TestDeleteAndClosePurgeRuntimeAndRestartState(t *testing.T) {
+	dir := t.TempDir()
+	manager, err := NewManager(ManagerConfig{WorkDir: dir, OpenVPNPath: filepath.Join(dir, "absent")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	for _, id := range []string{"retired", "shutdown"} {
+		info, err := manager.StartTunnel(ctx, StartTunnelRequest{ID: id, Type: "openvpn", Config: validOpenVPNForManager()})
+		if err != nil || info.State != "failed" || !info.Permanent {
+			t.Fatalf("preflight status: %+v, %v", info, err)
+		}
+		path := filepath.Join(dir, id+".ovpn")
+		if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("failed start retained runtime file: %v", err)
+		}
+		// Retain a runtime file as a successfully launched tunnel would.
+		if err := os.WriteFile(path, []byte("runtime"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		manager.tunnels[id].runtimeFile = path
+	}
+	orphan := filepath.Join(dir, "orphan.ovpn")
+	if err := os.WriteFile(orphan, []byte("runtime"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := manager.DeleteTunnel(ctx, "orphan"); err != nil {
+		t.Fatal(err)
+	}
+	if err := manager.DeleteTunnel(ctx, "retired"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := manager.RestartTunnel(ctx, "retired"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("restart after deletion: %v", err)
+	}
+	if err := manager.Close(ctx); err != nil {
+		t.Fatal(err)
+	}
+	files, err := os.ReadDir(dir)
+	if err != nil || len(files) != 0 {
+		t.Fatalf("runtime files after shutdown: %v, %v", files, err)
 	}
 }

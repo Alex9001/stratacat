@@ -135,7 +135,7 @@ func runCommand(ctx context.Context, o options, tool browser.Tool, params map[st
 		}
 		params["session_id"], _ = json.Marshal(o.session.ID)
 	}
-	ctx, cancel := context.WithTimeout(ctx, browser.CallTimeout(params))
+	ctx, cancel := browser.PrepareCall(ctx, tool.Method, params)
 	defer cancel()
 	conn, err := client.Connect(ctx, o.target, o.session.Token)
 	if err != nil {

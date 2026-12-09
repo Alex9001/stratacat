@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"io"
 	"reflect"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -22,7 +23,7 @@ func TestMCPToolsAndSessionCleanup(t *testing.T) {
 	var calls []string
 	var mu sync.Mutex
 	dialogHandled := make(chan struct{})
-	waitEntered := make(chan struct{})
+	waitEntered := make(chan struct{}, 16)
 	socket := testserver.Start(t, runtime, "aaaaaaaa", "example", func(req testserver.Request) (any, *protocol.Error) {
 		mu.Lock()
 		calls = append(calls, req.Method)
@@ -40,7 +41,7 @@ func TestMCPToolsAndSessionCleanup(t *testing.T) {
 				return map[string]any{"session_id": "job", "session_token": "job-token"}, nil
 			}
 		case "page.wait_for":
-			close(waitEntered)
+			waitEntered <- struct{}{}
 			select {
 			case <-dialogHandled:
 			case <-time.After(5 * time.Second):
@@ -101,19 +102,30 @@ func TestMCPToolsAndSessionCleanup(t *testing.T) {
 
 	h.exchange(t, "brands", "tools/call", tool("list_brands", nil))
 	h.exchange(t, "start", "tools/call", tool("session_start", map[string]any{"brand": "Example"}))
-	h.send(t, "wait", "tools/call", tool("wait_for", map[string]any{"tab_id": "tab", "text": "ready"}))
+	for i := 0; i < 16; i++ {
+		h.send(t, "wait"+strconv.Itoa(i), "tools/call", tool("wait_for", map[string]any{"tab_id": "tab", "text": "ready"}))
+		select {
+		case <-waitEntered:
+		case <-h.ctx.Done():
+			t.Fatal("wait_for never reached the browser")
+		}
+	}
+	h.send(t, "excess", "tools/call", tool("list_tabs", nil))
 	select {
-	case <-waitEntered:
+	case reply := <-h.replies:
+		if reply.ID != "excess" || reply.Error == nil {
+			t.Fatalf("excess call = %+v", reply)
+		}
 	case <-h.ctx.Done():
-		t.Fatal("wait_for never reached the browser")
+		t.Fatal("overload blocked the reader")
 	}
 	h.send(t, "dialog", "tools/call", tool("handle_dialog", map[string]any{"tab_id": "tab", "accept": true}))
 	completed := make(map[string]bool)
-	for i := 0; i < 2; i++ {
+	for i := 0; i < 17; i++ {
 		reply := h.receive(t)
 		completed[reply.ID] = true
 	}
-	if !completed["wait"] || !completed["dialog"] {
+	if len(completed) != 17 || !completed["dialog"] {
 		t.Fatalf("missing tool replies: %v", completed)
 	}
 
@@ -140,10 +152,47 @@ func TestMCPToolsAndSessionCleanup(t *testing.T) {
 	}
 	mu.Lock()
 	defer mu.Unlock()
-	wantCalls := []string{"auth", "brands.list", "session.start", "page.wait_for", "dialog.handle", "page.screenshot", "session.stop"}
+	wantCalls := []string{"auth", "brands.list", "session.start"}
+	for i := 0; i < 16; i++ {
+		wantCalls = append(wantCalls, "page.wait_for")
+	}
+	wantCalls = append(wantCalls, "dialog.handle", "page.screenshot", "session.stop")
 	if !reflect.DeepEqual(calls, wantCalls) {
 		t.Fatalf("browser calls = %v, want %v", calls, wantCalls)
 	}
+}
+
+func TestSessionStopUnderGeneralSlotSaturation(t *testing.T) {
+	h := startMCP(t)
+	entered := make(chan struct{}, 16)
+	release := make(chan struct{})
+	socket := testserver.Start(t, testserver.Runtime(t), "aaaaaaaa", "example", func(req testserver.Request) (any, *protocol.Error) {
+		switch req.Method {
+		case "auth":
+			return map[string]bool{"ok": true}, nil
+		case "brands.list":
+			entered <- struct{}{}
+			<-release
+			return map[string]any{"brands": []string{}}, nil
+		case "session.stop":
+			if req.String("session_id") == "job" {
+				return map[string]bool{"ok": true}, nil
+			}
+		}
+		return nil, &protocol.Error{Code: -32602, Message: "unexpected browser request"}
+	})
+	defer close(release)
+	t.Setenv("STRATACAT_AGENT_SOCK", socket)
+	h.run(t)
+	for i := 0; i < cap(entered); i++ {
+		h.send(t, strconv.Itoa(i), "tools/call", tool("list_brands", nil))
+		select {
+		case <-entered:
+		case <-h.ctx.Done():
+			t.Fatal("general call never reached the browser")
+		}
+	}
+	h.exchange(t, "stop", "tools/call", tool("session_stop", map[string]any{"session_id": "job"}))
 }
 
 func TestMCPToolSchemas(t *testing.T) {
@@ -275,7 +324,7 @@ func TestOptimalToolContracts(t *testing.T) {
 	requireEnum(t, property(t, fetch, "response_type"), "text", "json", "headers_only")
 
 	batch := expectTool(t, "batch_actions", "input.batch", true, []string{"tab_id", "steps"}, map[string]string{
-		"tab_id": "string", "steps": "array", "continue_on_error": "boolean", "snapshot_after": "boolean",
+		"tab_id": "string", "steps": "array", "timeout_ms": "integer", "continue_on_error": "boolean", "snapshot_after": "boolean",
 		"interactive_only": "boolean",
 	})
 	steps := property(t, batch, "steps")
@@ -381,15 +430,15 @@ func TestMCPOptimalToolRoundTrips(t *testing.T) {
 	h.send(t, "", "notifications/initialized", nil)
 	h.exchange(t, "start", "tools/call", tool("session_start", map[string]any{"brand": "Example"}))
 	extractResult := h.exchange(t, "extract", "tools/call", tool("extract", map[string]any{
-		"tab_id": "tab-1", "mode": "markdown", "scope_ref": "e12", "max_chars": 1200,
+		"tab_id": "tab-1", "mode": "markdown", "scope_ref": "@f0e12", "max_chars": 1200,
 	}))
 	fetchResult := h.exchange(t, "fetch", "tools/call", tool("brand_fetch", map[string]any{
 		"tab_id": "tab-1", "url": "https://example.com/data", "method": "POST",
 		"headers": map[string]any{"x-test": "yes"}, "cache": "no-cache", "response_type": "json", "max_bytes": 2048,
 	}))
 	steps := []map[string]any{
-		{"action": "click", "ref": "e1", "button": "left", "click_count": 1, "modifiers": []string{"Shift"}},
-		{"action": "fill", "ref": "e2", "text": "hello", "clear": true},
+		{"action": "click", "ref": "@f0e1", "button": "left", "click_count": 1, "modifiers": []string{"Shift"}},
+		{"action": "fill", "ref": "@f0e2", "text": "hello", "clear": true},
 	}
 	batchResult := h.exchange(t, "batch", "tools/call", tool("batch_actions", map[string]any{
 		"tab_id": "tab-1", "steps": steps, "snapshot_after": true,
@@ -436,7 +485,7 @@ func TestMCPOptimalToolRoundTrips(t *testing.T) {
 	extract, fetch, batch, release, open, snapshot := requests[1], requests[2], requests[3], requests[4], requests[5], requests[6]
 	requireJSONEqual(t, extract.Params["tab_id"], `"tab-1"`, "extract tab_id")
 	requireJSONEqual(t, extract.Params["mode"], `"markdown"`, "extract mode")
-	requireJSONEqual(t, extract.Params["scope_ref"], `"e12"`, "extract scope_ref")
+	requireJSONEqual(t, extract.Params["scope_ref"], `"@f0e12"`, "extract scope_ref")
 	requireJSONEqual(t, extract.Params["max_chars"], `1200`, "extract max_chars")
 	requireJSONEqual(t, fetch.Params["url"], `"https://example.com/data"`, "fetch url")
 	requireJSONEqual(t, fetch.Params["method"], `"POST"`, "fetch method")
@@ -446,7 +495,11 @@ func TestMCPOptimalToolRoundTrips(t *testing.T) {
 	requireJSONEqual(t, fetch.Params["max_bytes"], `2048`, "fetch max_bytes")
 	requireJSONEqual(t, batch.Params["tab_id"], `"tab-1"`, "batch tab_id")
 	requireJSONEqual(t, batch.Params["session_id"], `"job"`, "batch session_id")
-	requireJSONEqual(t, batch.Params["steps"], `[{"action":"click","ref":"e1","button":"left","click_count":1,"modifiers":["Shift"]},{"action":"fill","ref":"e2","text":"hello","clear":true}]`, "batch steps")
+	requireJSONEqual(t, batch.Params["steps"], `[{"action":"click","ref":"@f0e1","button":"left","click_count":1,"modifiers":["Shift"]},{"action":"fill","ref":"@f0e2","text":"hello","clear":true}]`, "batch steps")
+	var deadline int64
+	if err := json.Unmarshal(batch.Params["deadline_ms"], &deadline); err != nil || deadline <= 0 {
+		t.Fatalf("missing overall batch deadline: %s", batch.Params)
+	}
 	requireJSONEqual(t, batch.Params["snapshot_after"], `true`, "batch snapshot_after")
 	requireJSONEqual(t, release.Params["tab_id"], `"tab-1"`, "release tab_id")
 	requireJSONEqual(t, open.Params["url"], `"https://example.com"`, "open url")

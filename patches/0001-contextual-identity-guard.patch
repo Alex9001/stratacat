@@ -66,7 +66,7 @@
      if (!this._saver) {
        this._saverCallback = () => this._saver.finalize();
  
-@@ -356,21 +378,146 @@
+@@ -356,21 +378,145 @@
    },
  
    save() {
@@ -127,16 +127,15 @@
 +  },
 +
 +  async flushNow() {
-+    if (this._saver) {
-+      this._saver.disarm();
-+      await this.save();
-+      return;
-+    }
-+    if (this._writePromise) {
-+      await this._writePromise;
-+    }
-+    if (this._writeFailed) {
-+      await this.save();
++    while (this._saver || this._writePromise || this._writeFailed) {
++      if (this._saver) {
++        this._saver.disarm();
++        await this.save();
++      } else if (this._writePromise) {
++        await this._writePromise.catch(() => {});
++      } else {
++        await this.save();
++      }
 +    }
 +  },
 +
@@ -222,7 +221,7 @@
    },
  
    create(name, icon, color) {
-@@ -522,7 +669,11 @@
+@@ -522,7 +668,11 @@
    parseData(bytes) {
      let data = JSON.parse(lazy.gTextDecoder.decode(bytes));
      if (data.version == 1) {
@@ -235,7 +234,7 @@
        return;
      }
  
-@@ -558,6 +709,12 @@
+@@ -558,6 +708,12 @@
        return;
      }
  
@@ -248,7 +247,7 @@
      this._identities = data.identities;
      this._lastUserContextId = data.lastUserContextId;
  
-@@ -580,7 +737,11 @@
+@@ -580,7 +736,11 @@
        // reset the service to its default state and return early.
        let file = new lazy.FileUtils.File(this._path);
        if (!file.exists()) {

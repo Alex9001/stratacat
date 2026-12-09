@@ -9,6 +9,8 @@ import (
 	"io"
 )
 
+const MaxRequestBytes = 1 << 20
+
 const MaxFrame = 32 << 20
 
 func Scanner(r io.Reader) *bufio.Scanner {

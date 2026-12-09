@@ -1039,6 +1039,15 @@ function contextId(tab) {
   return Number(tab.getAttribute("usercontextid"));
 }
 
+function contrastRatio(first, second) {
+  const luminance = color => [0.2126, 0.7152, 0.0722].reduce((sum, weight, index) => {
+    const component = Number.parseInt(color.slice(1 + index * 2, 3 + index * 2), 16) / 255;
+    return sum + weight * (component <= 0.04045 ? component / 12.92 : ((component + 0.055) / 1.055) ** 2.4);
+  }, 0);
+  const [a, b] = [luminance(first) + 0.05, luminance(second) + 0.05];
+  return Math.max(a, b) / Math.min(a, b);
+}
+
 test("native search keeps Ctrl+K and Ctrl+E while Ctrl+Alt+K opens Brand search", async t => {
   const { controller, window } = await setupController();
   t.after(() => controller.destroy());
@@ -1352,6 +1361,44 @@ test("address bar profile chip shows a monogram or a 16px logo and keeps the ful
   assert.equal(icons.hasAttribute("data-stratacat-profile"), false);
   assert.equal(label.classList.contains("stratacat-profile-monogram"), false);
   assert.equal(indicator.classList.contains("stratacat-profile-logo"), false);
+});
+
+test("address bar monogram ink meets AA contrast on light and dark profile accents", async t => {
+  const brands = baseBrands();
+  brands[0].accent = "#ffffff";
+  brands[1].accent = "#192031";
+  const { controller, window } = await setupController({ brands });
+  t.after(() => controller.destroy());
+  const { style } = window.document.documentElement;
+  const ink = () => style.getPropertyValue("--brandbrowser-accent-ink");
+  const accent = () => style.getPropertyValue("--brandbrowser-monogram-accent");
+  assert.equal(ink(), "#000000");
+  assert.ok(contrastRatio(ink(), accent()) > 4.5);
+  controller.switchBrand("brand-b");
+  assert.equal(ink(), "#ffffff");
+  assert.ok(contrastRatio(ink(), accent()) > 4.5);
+  for (const color of ["#facc15", "#7c5cff", "#767676", "#777777"]) {
+    controller.activeBrand.accent = color;
+    controller.renderChrome();
+    assert.equal(accent(), color);
+    assert.ok(contrastRatio(ink(), accent()) >= 4.5, `${ink()} on ${color}`);
+  }
+  const css = readFileSync(path.join(CONTENT_DIR, "brandbrowser.css"), "utf8");
+  assert.match(css, /#userContext-label\.stratacat-profile-monogram\s*\{[^}]*color:\s*var\(--brandbrowser-accent-ink\);/);
+  controller.destroy();
+  assert.equal(ink(), "");
+  assert.equal(accent(), "");
+});
+
+test("both Stratacat theme variants give popup and sidebar highlights AA contrast", () => {
+  const manifest = JSON.parse(readFileSync(path.join(CONTENT_DIR, "../../../themes/addons/stratacat/manifest.json"), "utf8"));
+  for (const variant of ["theme", "dark_theme"]) {
+    for (const name of ["popup_highlight", "sidebar_highlight"]) {
+      const colors = manifest[variant].colors;
+      assert.equal(colors[name], "#6344e6");
+      assert.ok(contrastRatio(colors[name], colors[`${name}_text`]) >= 4.5, `${variant} ${name}`);
+    }
+  }
 });
 
 test("small MIME form POSTs protect tabs as active fetches without showing an upload badge", () => {
@@ -1782,12 +1829,12 @@ test("catalog rebases only profile-managed file roots and persists the migration
     {
       id: "alpha",
       upload_root: "/tmp/brand-catalog-test-old/brand-files/alpha/upload_root/",
-      download_root: "C:\\legacy\\brand-files\\alpha\\download_root",
+      download_root: "C:\\Users\\me\\AppData\\Roaming\\brandbrowser\\a1b2c3d4.default\\brand-files\\alpha\\download_root",
     },
     {
       id: "beta",
       upload_root: "/tmp/brand-catalog-test/brand-files/beta/upload_root",
-      download_root: "/mnt/custom-downloads",
+      download_root: "C:\\legacy\\brand-files\\beta\\download_root",
     },
     { id: "gamma", upload_root: "", download_root: null },
   ];
@@ -1806,6 +1853,7 @@ test("catalog rebases only profile-managed file roots and persists the migration
   await catalog._rebaseBrandFileRoots();
   assert.equal(rows[0].upload_root, "/tmp/brand-catalog-test/brand-files/alpha/upload_root");
   assert.equal(rows[0].download_root, "/tmp/brand-catalog-test/brand-files/alpha/download_root");
+  assert.equal(rows[1].download_root, "C:\\legacy\\brand-files\\beta\\download_root");
   await catalog._rebaseBrandFileRoots();
   assert.deepEqual(updates, ["alpha"]);
 });
@@ -1884,7 +1932,7 @@ test("theme initialization installs the Stratacat theme and respects later choic
   for (const [active, initialized, migrated, hasStratacat, alreadyActive, expected, expectedOps] of [
     [defaultTheme, false, false, true, false, stratacatTheme, ["ensure", "enable", "uninstall"]],
     [legacyTheme, true, false, true, false, stratacatTheme, ["ensure", "enable", "uninstall"]],
-    [darkTheme, false, true, true, false, stratacatTheme, ["ensure", "enable", "uninstall"]],
+    [darkTheme, false, true, true, false, darkTheme, ["uninstall"]],
     [legacyTheme, false, false, false, false, defaultTheme, ["ensure", "enable", "uninstall"]],
     [legacyTheme, false, false, false, true, defaultTheme, ["ensure", "uninstall"]],
     [stratacatTheme, false, false, true, true, stratacatTheme, ["ensure", "uninstall"]],
@@ -2039,20 +2087,29 @@ test("rail avatars ignore legacy container icons and use crisp monograms", async
   assert.equal(controller.avatar({ name: "Delta Bravo", icon: "circle", avatar }).children[0].src, avatar);
 });
 
-test("brand editor normalizes legacy container icons to monograms", async t => {
+test("the editor, rail, and address bar share profile symbol normalization", async t => {
   const { controller } = await setupController({
     brands: [{ uuid: "brand-a", name: "Alpha", userContextId: 1, accent: "#7c5cff", icon: "circle" }],
   });
   t.after(() => controller.destroy());
 
-  controller.dialogs.openEditor(controller.brands[0]);
-  const dialog = controller.dialogs.dialog;
-  assert.ok(dialog?.open);
-  const icon = findElement(dialog, element => element.localName === "select");
-  assert.ok(icon);
-  assert.equal(icon.value, "");
-  assert.equal(icon.children.some(option => option.value === "circle"), false);
-  assert.equal(icon.children[0].getAttribute("data-l10n-id"), "brandbrowser-icon-monogram");
+  const brand = controller.activeBrand;
+  for (const [stored, editor, displayed] of [["circle", "", "A"], ["  🐱★  ", "🐱★", "🐱★"], ["  ", "", "A"]]) {
+    brand.icon = stored;
+    controller.renderChrome();
+    controller.dialogs.openEditor(brand);
+    const dialog = controller.dialogs.dialog;
+    assert.ok(dialog?.open);
+    const icon = findElement(dialog, element => element.localName === "select");
+    assert.ok(icon);
+    assert.equal(icon.value, editor);
+    assert.equal(icon.children.some(option => option.value === "circle"), false);
+    assert.equal(icon.children[0].getAttribute("data-l10n-id"), "brandbrowser-icon-monogram");
+    const railButton = controller.rail.statusNodes.get(brand.uuid).parentElement;
+    assert.equal(railButton.firstElementChild.textContent, displayed);
+    assert.equal(controller.document.getElementById("userContext-label").textContent, displayed);
+    dialog.close();
+  }
 });
 
 test("brand editor pre-fills distinct palette colors and synchronizes color controls", async t => {
@@ -2317,12 +2374,15 @@ test("chrome surfaces are rectangular and the bottom tab bar stays flush", () =>
     "--urlbarview-border-radius",
     "--arrowpanel-border-radius",
     "--chrome-block-radius",
-    "--brandbrowser-button-radius",
     "--tab-block-margin",
     "--tab-overflow-clip-margin",
   ]) {
     assert.match(root, new RegExp(`${token}:\\s*0px;`), token);
   }
+  assert.doesNotMatch(css, /--brandbrowser-button-radius\b/);
+  const locale = readFileSync(path.join(CONTENT_DIR, "../locales/en-US/brandbrowser.ftl"), "utf8");
+  assert.doesNotMatch(locale, /^brandbrowser-agent-share-button\s*=/m);
+  assert.match(locale, /^brandbrowser-agent-share-menu\s*=/m);
   for (const token of [
     "--tab-selected-shadow:\\s*none;",
     "--tab-outline:\\s*none;",
@@ -2757,6 +2817,89 @@ test("drawer opens the active brand library, filters history, and reveals downlo
   controller.destroy();
 });
 
+test("status notifications update the Agent button without replacing library rows or moving focus", async t => {
+  const library = {
+    bookmarks: [{ id: 1, title: "Bookmark", url: "https://bookmark.example/" }],
+    history: [{ title: "Visit", url: "https://visit.example/", timestamp: 2000 }],
+    downloads: [{ id: 2, name: "File", timestamp: 3000 }],
+    downloadDir: "/tmp/brand-alpha",
+  };
+  const { controller, backend, window } = await setupController({ library });
+  t.after(() => controller.destroy());
+  const { drawer } = controller;
+  let agent = "idle";
+  let requests = 0;
+  backend.getBrandStatus = () => ({ agent });
+  const getLibrary = backend.getBrandLibrary;
+  backend.getBrandLibrary = async uuid => {
+    requests++;
+    return structuredClone(await getLibrary(uuid));
+  };
+  drawer.toggle();
+  await flushMicrotasks();
+
+  const firstRow = () => findElement(drawer.results, element => element.classList.contains("brandbrowser-library-row"));
+  const agentButton = drawer.buttons.get("agent");
+  for (const view of ["bookmarks", "history", "downloads"]) {
+    drawer.selectView(view);
+    const row = firstRow();
+    assert.ok(row);
+    const focused = view === "downloads" ? drawer.reveal : row;
+    focused.focus();
+    const before = requests;
+    for (agent of ["active", "idle"]) {
+      backend.notify("status");
+      flushAnimationFrames(window);
+      assert.equal(agentButton.hidden, agent === "idle");
+      assert.equal(firstRow(), row);
+      assert.equal(window.document.activeElement, focused);
+      assert.equal(requests, before);
+    }
+    backend.notify("library");
+    await flushMicrotasks();
+    assert.equal(firstRow(), row, "a fresh response with equal data leaves rows in place");
+    assert.equal(window.document.activeElement, focused);
+  }
+
+  drawer.selectView("history");
+  const previousRow = firstRow();
+  previousRow.focus();
+  library.history.unshift({ ...library.history[0], title: "Another visit", timestamp: 3000 });
+  library.history[1].title = "Updated visit";
+  backend.notify("library");
+  await flushMicrotasks();
+  assert.equal(previousRow.isConnected, false);
+  const updated = findElement(drawer.results, element => element.localName === "button" &&
+    element.textContent.startsWith("Updated visit"));
+  assert.ok(updated?.isConnected);
+  assert.equal(window.document.activeElement, updated, "focus follows the visit through a reorder and title update");
+});
+
+test("non-restorable history rows display their details without opening a tab", async t => {
+  const history = [
+    { title: "POST result", url: "https://example.com/form", timestamp: 1000, restorable: false },
+    { title: "GET result", url: "https://example.com/result", timestamp: 2000, restorable: true },
+  ];
+  const { controller, browser } = await setupController({ library: { history } });
+  t.after(() => controller.destroy());
+  const { drawer } = controller;
+  drawer.toggle();
+  drawer.selectView("history");
+  await flushMicrotasks();
+  const [post, get] = descendants(drawer.results).filter(element => element.classList.contains("brandbrowser-library-row"));
+  assert.equal(post.localName, "div");
+  assert.match(post.textContent, /POST result/);
+  assert.equal(post.children[1].localName, "time");
+  assert.equal(get.localName, "button");
+  const count = browser.tabs.length;
+  post.click();
+  await flushMicrotasks();
+  assert.equal(browser.tabs.length, count);
+  get.click();
+  await flushMicrotasks();
+  assert.equal(browser.selectedTab.linkedBrowser.currentURI.spec, history[1].url);
+});
+
 test("refreshing the open drawer without an active brand closes it without fetching", async t => {
   const { controller, backend } = await setupController();
   t.after(() => controller.destroy());
@@ -2820,6 +2963,54 @@ test("brand editor defaults agent access off and submits agent policy", async t 
   assert.equal(saved.name, "Agent Brand");
   assert.equal(saved.agentAllowed, true);
   assert.deepEqual([...saved.allowedOrigins], ["https://agent.example", "https://workspace.example/"]);
+});
+
+test("Direct profiles enable the kill switch when converted to either VPN", async t => {
+  const brands = baseBrands();
+  brands[0].route = { type: "direct", failClosed: false };
+  brands[1].route = { failClosed: false };
+  const { controller, backend } = await setupController({ brands });
+  t.after(() => controller.destroy());
+  for (const [uuid, protocol, leafName] of [
+    ["brand-a", "wireguard", "brand.conf"],
+    ["brand-b", "openvpn", "brand.ovpn"],
+  ]) {
+    controller.dialogs.openEditor(controller.brandsByUuid.get(uuid));
+    const dialog = controller.dialogs.dialog;
+    const route = findL10n(dialog, "route-type").parentElement.children[1];
+    const field = findL10n(dialog, "fail-closed").parentElement;
+    const checkbox = findElement(field, element => element.type === "checkbox");
+    assert.equal(route.value, "direct");
+    assert.equal(field.hidden, true);
+    assert.equal(checkbox.checked, true);
+    route.value = protocol;
+    route.dispatchEvent(new TestEvent("change"));
+    assert.equal(field.hidden, false);
+    assert.equal(checkbox.checked, true);
+    const file = { leafName };
+    controller.pickFile = async () => file;
+    findL10n(dialog, "import-config").click();
+    await flushMicrotasks();
+    findElement(dialog, element => element.localName === "form")
+      .dispatchEvent(new TestEvent("submit", { cancelable: true }));
+    await flushMicrotasks();
+    assert.equal(dialog.open, false);
+    assert.deepEqual({ ...backend.state.brands.find(brand => brand.uuid === uuid).route },
+      { type: protocol, failClosed: true, configFile: file });
+  }
+});
+
+test("the route editor preserves explicit kill switch opt-outs on every already routed profile", async t => {
+  const { controller } = await setupController();
+  t.after(() => controller.destroy());
+  for (const type of ["wireguard", "openvpn", "socks5", "http"]) {
+    for (const failClosed of [false, true, undefined]) {
+      const route = controller.dialogs.routeEditor({ type, failClosed, configId: "saved", host: "proxy.example", port: 1080 });
+      const checkbox = findElement(route.field, element => element.type === "checkbox");
+      assert.equal(checkbox.checked, failClosed !== false, `${type} ${failClosed}`);
+      assert.equal(route.getValue().failClosed, failClosed !== false, `${type} ${failClosed}`);
+    }
+  }
 });
 
 test("rail renders agent badges and context menu controls without switching brands", async t => {
@@ -2971,7 +3162,7 @@ test("every rail badge binds both tooltip attributes and the brand describes its
         [audio === "on", "badge-audio"],
         [capture === "on", "badge-capture"],
         [upload === "on", "badge-upload"],
-        [vpn !== "none", "vpn-" + vpn],
+        [vpn !== "none", vpn === "fallback" ? "rail-route-fallback" : "vpn-" + vpn],
         [state !== "idle", "badge-agent-" + state],
       ]) {
         if (enabled) {
@@ -2991,10 +3182,22 @@ test("every rail badge binds both tooltip attributes and the brand describes its
   const uploadText = "Upload in progress — a tab in this profile is actively uploading data";
   const seen = new Set();
   for (const [vpn, agent] of [
-    ["connected", "active"], ["blocked", "paused"], ["disconnected", "handoff"], [null, "idle"],
+    ["connected", "active"], ["blocked", "paused"], ["fallback", "idle"],
+    ["disconnected", "handoff"], [null, "idle"],
   ]) {
+    controller.activeBrand.route.failClosed = vpn !== "fallback";
     Object.assign(status, { vpn, agent, agentReason: "Confirm sign-in" });
     controller.rail.updateStatus();
+    if (vpn === "blocked" || vpn === "fallback") {
+      const badge = node.children.find(child => child.classList.contains(`is-${vpn}`));
+      const title = vpn === "blocked" ? "Network access blocked by kill switch" :
+        "VPN unavailable — using normal network route";
+      assert.equal(badge?.getAttribute("title"), title);
+      assert.ok(node.parentElement.getAttribute("aria-label").includes(title));
+      if (vpn === "fallback") {
+        assert.doesNotMatch(node.parentElement.getAttribute("aria-label"), /kill switch/);
+      }
+    }
     for (const badge of node.children) {
       const title = badge.getAttribute("title");
       assert.ok(title);
@@ -3010,7 +3213,7 @@ test("every rail badge binds both tooltip attributes and the brand describes its
       }
     }
   }
-  assert.equal(seen.size, 10);
+  assert.equal(seen.size, 11);
 });
 
 test("rail updates skip unchanged status signatures and refresh changed badge text", async t => {
@@ -3241,7 +3444,7 @@ test("passive watch tolerates missing optional backend methods", async t => {
   await flushMicrotasks();
 
   assert.equal(controller.drawer.isOpen, true);
-  assert.equal(findL10n(controller.drawer.results, "agent-watch-unavailable") !== null, true);
+  assert.ok(findL10n(controller.drawer.results, "agent-watch-idle"));
   assert.equal(findL10n(controller.drawer.results, "agent-watch-take-over").disabled, true);
   assert.equal(findL10n(controller.drawer.results, "agent-watch-pause").disabled, true);
   assert.equal(findL10n(controller.drawer.results, "agent-watch-stop").disabled, true);
@@ -3257,6 +3460,51 @@ test("passive watch tolerates missing optional backend methods", async t => {
   await flushMicrotasks();
   assert.equal(libraryRequests, 1, "leaving passive watch still populates the library view");
   assert.equal(findL10n(controller.drawer.results, "bookmarks-empty") !== null, true);
+});
+
+test("Agent Watch waits only for a selected live tab's first frame and clears the preview at idle", async t => {
+  const { controller, backend } = await setupController();
+  t.after(() => controller.destroy());
+  const { drawer } = controller;
+  const liveTab = { tab_id: "tab-1", title: "Live tab" };
+  let snapshot = { agent: "active", tabs: [] };
+  backend.getAgentBrandSnapshot = async () => snapshot;
+  drawer.openAgentWatch("brand-a");
+  await flushMicrotasks();
+  assert.ok(findL10n(drawer.results, "agent-watch-no-tabs"));
+  assert.equal(findL10n(drawer.results, "agent-watch-loading"), null);
+
+  snapshot = { agent: "active", tabs: [liveTab] };
+  backend.notify("status");
+  await flushMicrotasks();
+  assert.ok(findL10n(drawer.results, "agent-watch-unavailable"));
+
+  const frame = Promise.withResolvers();
+  backend.captureAgentWatchFrame = () => frame.promise;
+  backend.notify("status");
+  await flushMicrotasks();
+  assert.ok(findL10n(drawer.results, "agent-watch-loading"));
+  frame.resolve("data:image/png;base64,aGVsbG8=");
+  await flushMicrotasks();
+  assert.ok(findL10n(drawer.results, "agent-watch-image"));
+  assert.equal(findL10n(drawer.results, "agent-watch-loading"), null);
+
+  backend.captureAgentWatchFrame = async () => null;
+  backend.notify("status");
+  await flushMicrotasks();
+  assert.ok(findL10n(drawer.results, "agent-watch-image"));
+  assert.equal(findL10n(drawer.results, "agent-watch-loading"), null);
+
+  let captures = 0;
+  backend.captureAgentWatchFrame = async () => { captures++; };
+  snapshot = { agent: "idle", tabs: [liveTab] };
+  backend.notify("status");
+  await flushMicrotasks();
+  assert.ok(findL10n(drawer.results, "agent-watch-idle"));
+  assert.equal(findL10n(drawer.results, "agent-watch-image"), null);
+  assert.equal(findL10n(drawer.results, "agent-watch-loading"), null);
+  assert.equal(findL10n(drawer.results, "agent-watch-take-over").disabled, true);
+  assert.equal(captures, 0);
 });
 
 test("global moz-extension tabs stay visible and selectable across brands without leaking container 0", async t => {
@@ -3311,4 +3559,93 @@ test("global moz-extension tabs stay visible and selectable across brands withou
   assert.equal(extTab.hasAttribute("brand-extension-tab"), false);
   assert.equal(extTab.getAttribute("brand-hidden"), "true");
   assert.equal(controller.brandOfTab(browser.selectedTab), "brand-b");
+});
+
+test("unmarked pre-existing and restoring extension tabs are refiltered after top-level navigation", async t => {
+  const mocks = installTestGlobals();
+  const window = createBrowserWindow();
+  mocks.windows.push(window);
+  const browser = window.gBrowser;
+  const extensionURL = "moz-extension://abc/options.html";
+  const marker = "brand-extension-tab";
+  const preExisting = browser.addTrustedTab(extensionURL);
+  const savedData = { index: 2, entries: [{ url: "https://old.example/" }, { url: extensionURL }] };
+  const preExistingWeb = browser.addWebTab("https://example.org/");
+  preExistingWeb.linkedBrowser.__SS_data = savedData;
+  const controller = new BrandWindowController(window, createBackend());
+  t.after(() => controller.destroy());
+  assert.equal(preExisting.hasAttribute(marker), false);
+  await controller.init();
+  assert.equal(preExisting.getAttribute(marker), "true");
+  assert.equal(preExisting.hasAttribute("brand-hidden"), false);
+  assert.equal(preExistingWeb.hasAttribute(marker), false);
+  assert.equal(preExistingWeb.getAttribute("brand-hidden"), "true");
+
+  const restored = browser.addTrustedTab("about:blank");
+  restored.setAttribute("pending", "true");
+  restored.linkedBrowser.__SS_data = savedData;
+  browser.tabContainer.dispatchEvent(new TestEvent("SSTabRestoring", { target: restored }));
+  assert.equal(restored.getAttribute(marker), "true");
+  assert.equal(restored.hasAttribute("brand-hidden"), false);
+
+  const progress = controller.progressListener;
+  const web = { scheme: "https", spec: "https://new.example/" };
+  progress.onLocationChange(restored.linkedBrowser, { isTopLevel: false }, null, web);
+  assert.equal(restored.getAttribute(marker), "true");
+  assert.equal(restored.hasAttribute("brand-hidden"), false);
+
+  for (const tab of [preExisting, restored]) {
+    browser.selectedTab = tab;
+    tab.removeAttribute(marker);
+    tab.linkedBrowser.currentURI = web;
+    progress.onLocationChange(tab.linkedBrowser, { isTopLevel: true }, null, web);
+    assert.equal(tab.hasAttribute(marker), false);
+    assert.equal(tab.getAttribute("brand-hidden"), "true");
+    assert.equal(controller.brandOfTab(browser.selectedTab), "brand-a");
+  }
+  const blank = { scheme: "about", spec: "about:blank" };
+  restored.linkedBrowser.currentURI = blank;
+  progress.onLocationChange(restored.linkedBrowser, { isTopLevel: true }, null, blank);
+  controller.switchBrand("brand-b");
+  assert.equal(restored.hasAttribute(marker), false, "stale restore data cannot reclassify a navigated tab");
+  assert.equal(restored.getAttribute("brand-hidden"), "true");
+});
+
+test("initial attach keeps a lone pending extension tab with a blank live URI", async t => {
+  installTestGlobals();
+  const window = createBrowserWindow();
+  const { gBrowser: browser } = window;
+  const initial = browser.selectedTab;
+  initial.setAttribute("pending", "true");
+  initial.linkedBrowser.__SS_data = { entries: [{ url: "moz-extension://abc/options.html" }] };
+  const controller = await BrandWindowController.attach(window, createBackend());
+  t.after(() => controller.destroy());
+
+  assert.ok(browser.tabs.includes(initial));
+  assert.equal(initial.getAttribute("brand-extension-tab"), "true");
+  assert.equal(initial.hasAttribute("brand-hidden"), false);
+
+  const progress = controller.progressListener;
+  const topLevel = { isTopLevel: true };
+  progress.onLocationChange(initial.linkedBrowser, topLevel, null, initial.linkedBrowser.currentURI);
+  assert.equal(initial.getAttribute("brand-extension-tab"), "true");
+  const web = { scheme: "https", spec: "https://example.com/" };
+  initial.linkedBrowser.currentURI = web;
+  progress.onLocationChange(initial.linkedBrowser, topLevel, null, web);
+  assert.equal(initial.hasAttribute("brand-extension-tab"), false);
+  assert.equal(initial.getAttribute("brand-hidden"), "true");
+});
+
+test("newly opened moz-extension tab stays visible and selected while initial about:blank loads", async t => {
+  const { window, controller } = await setupController();
+  t.after(() => controller.destroy());
+  const { gBrowser: browser } = window;
+  const tab = browser.addTab("about:blank", { userContextId: 0 });
+  tab.setAttribute("brand-extension-tab", "true");
+  controller.onTabEvent({ type: "TabOpen", target: tab });
+  browser.selectedTab = tab;
+  controller.onTabEvent({ type: "TabSelect", target: tab });
+  assert.equal(tab.hasAttribute("brand-hidden"), false);
+  assert.equal(tab.getAttribute("brand-extension-tab"), "true");
+  assert.equal(browser.selectedTab, tab);
 });

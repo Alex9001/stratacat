@@ -177,9 +177,9 @@ CREATE TABLE IF NOT EXISTS operations (
 );
 `;
 
-export const ACTIVITY_DDL = `
+const VISITS_DDL = `
 CREATE TABLE IF NOT EXISTS visits (
-  id TEXT PRIMARY KEY,
+  id INTEGER PRIMARY KEY,
   brand_id TEXT NOT NULL,
   user_context_id INTEGER NOT NULL,
   url_hash TEXT NOT NULL,
@@ -189,7 +189,21 @@ CREATE TABLE IF NOT EXISTS visits (
   restorable INTEGER NOT NULL DEFAULT 1,
   visited_at INTEGER NOT NULL
 );
+`;
 
+export const ACTIVITY_MIGRATION_0_TO_1 = `
+ALTER TABLE visits RENAME TO visits_v0;
+${VISITS_DDL}
+INSERT INTO visits (id, brand_id, user_context_id, url_hash, sanitized_url,
+                    title, transition_type, restorable, visited_at)
+  SELECT rowid, brand_id, user_context_id, url_hash, sanitized_url,
+         title, transition_type, restorable, visited_at
+  FROM visits_v0;
+DROP TABLE visits_v0;
+`;
+
+export const ACTIVITY_DDL = `
+${VISITS_DDL}
 CREATE INDEX IF NOT EXISTS visits_brand_time_idx ON visits (brand_id, visited_at);
 CREATE INDEX IF NOT EXISTS visits_url_hash_idx ON visits (url_hash);
 

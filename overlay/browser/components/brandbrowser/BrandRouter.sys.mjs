@@ -14,6 +14,12 @@ function numberOrZero(value) {
   return Number.isFinite(numeric) ? numeric : 0;
 }
 
+function explicitContextId(input) {
+  return numberOrZero(input.initiatingUserContextId) ||
+    numberOrZero(input.userContextId) ||
+    numberOrZero(input.triggeringUserContextId);
+}
+
 function contextIdFromBrowsingContext(browsingContext) {
   let seen = new Set();
   let current = browsingContext;
@@ -354,11 +360,7 @@ export const BrandRouter = {
   },
 
   async resolveOpenTarget(input = {}) {
-    let explicit = numberOrZero(
-      input.initiatingUserContextId ??
-        input.userContextId ??
-        input.triggeringUserContextId,
-    );
+    let explicit = explicitContextId(input);
     let source = explicit ? "explicit" : "default";
     let userContextId = explicit;
 
@@ -400,11 +402,7 @@ export const BrandRouter = {
   },
 
   resolveUserContextId(input = {}) {
-    let explicit = numberOrZero(
-      input.initiatingUserContextId ??
-        input.userContextId ??
-        input.triggeringUserContextId,
-    );
+    let explicit = explicitContextId(input);
     let userContextId =
       explicit ||
       contextIdFromBrowsingContext(input.browsingContext) ||
@@ -513,24 +511,34 @@ export const BrandRouter = {
       return !brand?.deletionState;
     };
 
+    const scrubCookies = state => {
+      if (Array.isArray(state.cookies)) {
+        replaceArrayContents(
+          state.cookies,
+          state.cookies.filter(cookie =>
+            cookie && keepContext(cookie.originAttributes?.userContextId),
+          ),
+        );
+      }
+    };
+    scrubCookies(sessionState);
+
+    const keepGroup = group => {
+      if (!Array.isArray(group?.tabs)) {
+        return false;
+      }
+      group.tabs = group.tabs.filter(tab => keepContext(tabStateContextId(tab)));
+      return group.tabs.length > 0;
+    };
     const scrubWindow = (windowState, keepEmptyWindow) => {
       if (!windowState || typeof windowState != "object") {
         return null;
       }
-      if (Array.isArray(windowState.cookies)) {
-        windowState.cookies = windowState.cookies.filter((cookie) =>
-          keepContext(cookie.originAttributes?.userContextId),
-        );
+      if (windowState !== sessionState) {
+        scrubCookies(windowState);
       }
       if (Array.isArray(windowState.closedGroups)) {
-        for (const group of windowState.closedGroups) {
-          group.tabs = group.tabs.filter((tab) =>
-            keepContext(tabStateContextId(tab)),
-          );
-        }
-        windowState.closedGroups = windowState.closedGroups.filter(
-          (group) => group.tabs.length,
-        );
+        windowState.closedGroups = windowState.closedGroups.filter(keepGroup);
       }
       if (Array.isArray(windowState.tabs)) {
         const selected = windowState.tabs[windowState.selected - 1];
@@ -570,16 +578,7 @@ export const BrandRouter = {
     };
 
     if (Array.isArray(sessionState.savedGroups)) {
-      for (const group of sessionState.savedGroups) {
-        if (Array.isArray(group.tabs)) {
-          group.tabs = group.tabs.filter((tab) =>
-            keepContext(tabStateContextId(tab)),
-          );
-        }
-      }
-      sessionState.savedGroups = sessionState.savedGroups.filter(
-        (group) => group.tabs?.length !== 0,
-      );
+      sessionState.savedGroups = sessionState.savedGroups.filter(keepGroup);
     }
     if (Array.isArray(sessionState.tabs)) {
       scrubWindow(sessionState, true);
@@ -601,14 +600,6 @@ export const BrandRouter = {
             .filter(Boolean),
         );
       }
-    }
-    if (Array.isArray(sessionState.cookies)) {
-      replaceArrayContents(
-        sessionState.cookies,
-        sessionState.cookies.filter((cookie) =>
-          keepContext(cookie?.originAttributes?.userContextId ?? 0),
-        ),
-      );
     }
     return sessionState;
   },

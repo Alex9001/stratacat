@@ -17,7 +17,7 @@ var BrandDrawer = class {
     this.agentSelectedTabId = null;
     this.agentSnapshot = null;
     this.agentSnapshotBrandUuid = null;
-    this.agentFrame = null;
+    this.agentPreviewURL = null;
     this.agentFrameError = false;
     this.agentImageElement = null;
     this.agentRenderedSignature = null;
@@ -25,6 +25,7 @@ var BrandDrawer = class {
     this.agentWatchGeneration = 0;
     this.dataBrandUuid = null;
     this.libraryRequestBrand = null;
+    this.librarySignature = null;
     this.root = controller.element("aside", "brandbrowser-drawer");
     this.root.id = "brandbrowser-drawer";
     this.root.inert = true;
@@ -61,7 +62,6 @@ var BrandDrawer = class {
       } finally {
         this.clearingHistory.delete(uuid);
         if (uuid === controller.active_brand_uuid) {
-          this.data = null;
           await this.refresh();
         }
       }
@@ -115,9 +115,11 @@ var BrandDrawer = class {
     this.version++;
     this.data = null;
     this.dataBrandUuid = null;
+    this.libraryRequestBrand = null;
+    this.librarySignature = null;
     this.agentSnapshot = null;
     this.agentSnapshotBrandUuid = null;
-    this.agentFrame = null;
+    this.agentPreviewURL = null;
     this.agentFrameError = false;
     this.agentImageElement = null;
     this.agentRenderedSignature = null;
@@ -150,8 +152,14 @@ var BrandDrawer = class {
     if (this.agentWatchVisible()) {
       this.startAgentWatch();
     } else if (this.isOpen) {
-      this.render();
+      this.updateAgentButton();
     }
+  }
+
+  updateAgentButton() {
+    const uuid = this.controller.active_brand_uuid;
+    const state = uuid ? this.agentState(uuid) : "idle";
+    this.buttons.get("agent").hidden = this.view !== "agent" && state === "idle";
   }
 
   async refresh() {
@@ -180,14 +188,14 @@ var BrandDrawer = class {
         this.render();
       }
     } catch {
-      if (version === this.version) {
+      if (version === this.version && brand.uuid === controller.active_brand_uuid) {
         this.data = null;
         this.dataBrandUuid = null;
         this.failed = true;
         this.render();
       }
     } finally {
-      if (this.libraryRequestBrand === brand.uuid) {
+      if (version === this.version) {
         this.libraryRequestBrand = null;
       }
     }
@@ -205,7 +213,7 @@ var BrandDrawer = class {
       if (this.agentSnapshotBrandUuid !== this.watchBrandUuid) {
         this.agentSnapshot = null;
         this.agentSnapshotBrandUuid = null;
-        this.agentFrame = null;
+        this.agentPreviewURL = null;
         this.agentFrameError = false;
         this.agentSelectedTabId = null;
       }
@@ -244,7 +252,7 @@ var BrandDrawer = class {
       this.agentSelectedTabId = null;
       this.agentSnapshot = null;
       this.agentSnapshotBrandUuid = null;
-      this.agentFrame = null;
+      this.agentPreviewURL = null;
       this.agentFrameError = false;
     }
     this.view = "agent";
@@ -330,7 +338,7 @@ var BrandDrawer = class {
       this.applyAgentWatchSnapshot(brand, latest.value);
       const frameTabId = frame.value?.tab_id ?? frame.value?.tabId;
       if (isCurrentTarget() && (frameTabId == null || String(frameTabId) === String(targetTabId))) {
-        this.agentFrame = frame.value;
+        this.agentPreviewURL = this.agentFrameURL(frame.value) ?? this.agentPreviewURL;
         this.agentFrameError = Boolean(frame.error);
         this.updateAgentWatchDisplay();
       }
@@ -354,7 +362,7 @@ var BrandDrawer = class {
 
   selectAgentWatchTab(tabId) {
     this.agentSelectedTabId = tabId;
-    this.agentFrame = null;
+    this.agentPreviewURL = null;
     this.agentFrameError = false;
   }
 
@@ -400,7 +408,8 @@ var BrandDrawer = class {
     }
     const reason = snapshot?.agentReason ?? snapshot?.handoff_reason ?? snapshot?.handoff?.reason ??
       snapshot?.reason ?? status.agentReason ?? "";
-    const tabs = (Array.isArray(snapshot?.tabs) ? snapshot.tabs : []).flatMap((tab, index) => {
+    const liveTabs = state !== "idle" && Array.isArray(snapshot?.tabs) ? snapshot.tabs : [];
+    const tabs = liveTabs.flatMap((tab, index) => {
       const id = tab?.tab_id ?? tab?.tabId ?? tab?.id;
       return id == null ? [] : [{
         value: id,
@@ -460,7 +469,7 @@ var BrandDrawer = class {
     if (!brand) {
       return;
     }
-    const frameURL = this.agentFrameURL(this.agentFrame);
+    const frameURL = this.agentPreviewURL;
     const signature = this.agentWatchSignature(brand, frameURL);
     if (signature !== this.agentRenderedSignature || !this.results.childElementCount) {
       this.render();
@@ -492,38 +501,61 @@ var BrandDrawer = class {
       this.clearingHistory.has(activeBrand.uuid);
     this.reveal.hidden = this.view !== "downloads";
     this.reveal.disabled = !this.data || !this.downloadDirectory;
-    const activeAgentState = activeBrand ? this.agentState(activeBrand.uuid) : "idle";
-    this.buttons.get("agent").hidden = !(watchingAgent || activeAgentState !== "idle");
+    this.updateAgentButton();
     for (const [view, button] of this.buttons) {
       button.setAttribute("aria-pressed", String(view === this.view));
     }
-    this.results.replaceChildren();
     if (watchingAgent) {
+      this.librarySignature = null;
+      this.results.replaceChildren();
       this.renderAgentWatch(brand);
-      return;
+    } else {
+      this.renderLibrary(brand);
     }
-    if (!this.data) {
-      this.results.append(this.empty(this.failed ? "library-error" : "library-loading"));
-      return;
-    }
+  }
 
-    switch (this.view) {
-      case "bookmarks":
-        this.addSection(this.data.pinnedApps ?? [], "pinned-apps", "pinned-empty");
-        this.addSection(this.data.bookmarks ?? [], "bookmarks-title", "bookmarks-empty");
-        break;
-      case "history": {
-        const query = this.search.value.trim().toLocaleLowerCase();
-        const history = (this.data.history ?? []).filter(item =>
-          [item.title, item.url].some(value => value?.toLocaleLowerCase().includes(query))
-        );
-        this.addSection(history, null, query ? "history-no-results" : "history-empty");
-        break;
+  renderLibrary(brand) {
+    const view = this.view;
+    const query = view === "history" ? this.search.value.trim().toLocaleLowerCase() : "";
+    const sections = [];
+    const data = this.dataBrandUuid === brand.uuid ? this.data : null;
+    const status = data ? null : this.failed ? "library-error" : "library-loading";
+    if (data) {
+      switch (view) {
+        case "bookmarks":
+          sections.push([data.pinnedApps ?? [], "pinned-apps", "pinned-empty"],
+            [data.bookmarks ?? [], "bookmarks-title", "bookmarks-empty"]);
+          break;
+        case "history": {
+          const history = (data.history ?? []).filter(item =>
+            [item.title, item.url].some(value => value?.toLocaleLowerCase().includes(query))
+          );
+          sections.push([history, null, query ? "history-no-results" : "history-empty"]);
+          break;
+        }
+        case "downloads":
+          sections.push([data.downloads ?? [], null, "downloads-empty"]);
+          break;
       }
-      case "downloads":
-        this.addSection(this.data.downloads ?? [], null, "downloads-empty");
-        break;
     }
+    const signature = JSON.stringify([brand.uuid, view, query, status, sections]);
+    if (this.librarySignature === signature) {
+      return;
+    }
+    this.librarySignature = signature;
+
+    const focused = this.controller.document.activeElement;
+    const focusedKey = this.results.contains(focused) ? focused.dataset.libraryKey : null;
+    this.results.replaceChildren();
+    if (status) {
+      this.results.append(this.empty(status));
+      return;
+    }
+    const rows = new Map();
+    for (const [entries, heading, emptyId] of sections) {
+      this.addSection(entries, heading, emptyId, rows);
+    }
+    rows.get(focusedKey)?.focus({ preventScroll: true });
   }
 
   renderAgentWatch(brand) {
@@ -570,8 +602,9 @@ var BrandDrawer = class {
       container.append(field);
     }
 
+    const targetTabId = tabs.length ? this.agentSelectedTabId : null;
     const preview = controller.element("div", "brandbrowser-agent-watch-frame");
-    const frameURL = this.agentFrameURL(this.agentFrame);
+    const frameURL = this.agentPreviewURL;
     if (frameURL) {
       const image = controller.element("img", "brandbrowser-agent-watch-image");
       controller.label(image, "agent-watch-image", { brand: brand.name });
@@ -583,13 +616,21 @@ var BrandDrawer = class {
       this.agentImageElement = null;
       const missingCapture = typeof backend.captureAgentWatchFrame !== "function" ||
         typeof backend.getAgentBrandSnapshot !== "function";
-      preview.append(this.empty(missingCapture ? "agent-watch-unavailable" :
-        this.agentFrameError ? "agent-watch-error" : "agent-watch-loading"));
+      let message = "agent-watch-loading";
+      if (state === "idle") {
+        message = "agent-watch-idle";
+      } else if (targetTabId == null) {
+        message = "agent-watch-no-tabs";
+      } else if (missingCapture) {
+        message = "agent-watch-unavailable";
+      } else if (this.agentFrameError) {
+        message = "agent-watch-error";
+      }
+      preview.append(this.empty(message));
     }
     container.append(preview);
 
     const actions = controller.element("div", "brandbrowser-agent-watch-actions");
-    const targetTabId = tabs.length ? this.agentSelectedTabId : null;
     const takeOver = controller.button("agent-watch-take-over", () => controller.run(async () => {
       if (targetTabId != null && typeof backend.takeOverBrandAgent === "function") {
         await backend.takeOverBrandAgent(brand.uuid, targetTabId, controller.window);
@@ -627,7 +668,7 @@ var BrandDrawer = class {
     return message;
   }
 
-  addSection(entries, heading, emptyId) {
+  addSection(entries, heading, emptyId, rows) {
     const { controller } = this;
     if (heading) {
       this.results.append(controller.label(controller.element("h3"), heading));
@@ -640,9 +681,14 @@ var BrandDrawer = class {
     const list = controller.element("ul", "brandbrowser-library-list");
     for (const entry of entries) {
       const item = controller.element("li");
-      const url = this.view !== "downloads" && controller.webURL(entry.url);
+      const url = this.view !== "downloads" &&
+        (this.view !== "history" || entry.restorable !== false) && controller.webURL(entry.url);
       const row = controller.element(url ? "button" : "div", "brandbrowser-library-row");
       if (url) {
+        const key = JSON.stringify([uuid, this.view, heading, entry.id ?? url,
+          this.view === "history" ? entry.timestamp : null]);
+        row.dataset.libraryKey = key;
+        rows.set(key, row);
         row.type = "button";
         row.title = url;
         row.addEventListener("click", () => controller.run(() => {

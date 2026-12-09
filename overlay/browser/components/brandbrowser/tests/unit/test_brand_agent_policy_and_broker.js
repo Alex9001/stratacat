@@ -166,14 +166,39 @@ add_task(async function stagingCleanupOnlyRemovesPrivateSessionCopies() {
   const session = { id: "session-a", uploadRoot };
   const stage = await broker.ensureSessionStaging(session);
   const other = await broker.ensureSessionStaging({ ...session, id: "session-b" });
+  Assert.equal(PathUtils.parent(stage), broker.stagingRoot);
+  Assert.equal((await IOUtils.stat(broker.stagingRoot)).permissions & 0o777, 0o700);
   Assert.notEqual(stage, other);
   Assert.equal(await broker.ensureSessionStaging(session), stage);
   Assert.equal((await IOUtils.stat(stage)).permissions & 0o777, 0o700);
+  const absentAsset = { stagingDir: PathUtils.join(stage, "asset-missing") };
+  await broker.removeAsset(session.id, absentAsset);
+  await IOUtils.remove(stage);
+  await broker.removeAsset(session.id, absentAsset);
+  await broker.cleanupSession(session.id);
+  Assert.ok(!broker._stagingDirs.has(session.id));
   await broker.cleanupSession(session.id);
   Assert.ok(!(await IOUtils.exists(stage)));
   Assert.ok(await IOUtils.exists(other));
   Assert.equal(await IOUtils.readUTF8(original), "original");
-  await broker.cleanupSession("session-b");
+  const entry = broker._stagingDirs.get("session-b");
+  entry.path = uploadRoot;
+  try {
+    await Assert.rejects(broker.cleanupSession("session-b"), /Invalid staging directory/);
+    Assert.equal(broker._stagingDirs.get("session-b"), entry);
+    Assert.equal(await IOUtils.readUTF8(original), "original");
+  } finally {
+    entry.path = other;
+  }
+  await broker.shutdown();
+  const stale = await IOUtils.createUniqueDirectory(broker.stagingRoot, "agent-stage-", 0o700);
+  await IOUtils.writeUTF8(PathUtils.join(stale, "copy"), "stale");
+  const init = broker.init();
+  Assert.equal(broker.init(), init);
+  await init;
+  Assert.ok(!(await IOUtils.exists(other)));
+  Assert.ok(!(await IOUtils.exists(stale)));
+  Assert.equal(await IOUtils.readUTF8(original), "original");
 });
 
 function connectAgent(path) {
@@ -358,7 +383,7 @@ add_task(async function rejectedPopupClosesAfterTabOpenDispatch() {
       gBrowser: { removeTab(closing) { Assert.equal(closing, tab); calls.push("close"); } },
     },
   };
-  manager.registerOpenedPopupTab(tab);
+  Assert.equal(manager.registerOpenedPopupTab(tab), null);
   Assert.deepEqual(calls, ["stop"]);
   await Promise.resolve();
   Assert.deepEqual(calls, ["stop", "close"]);
@@ -422,6 +447,65 @@ add_task({ skip_if: () => Services.appinfo.OS !== "Linux" }, async function nati
   }
 });
 
+add_task(async function failedUploadsRollBackOnlyTheirNewCopies() {
+  const agent = Object.create(manager);
+  const session = { id: "rollback", uploadRoot: PathUtils.profileDir, status: "active", stagedAssets: new Map() };
+  const stage = await broker.ensureSessionStaging(session);
+  const existing = { asset_id: "existing", size: 1 };
+  session.stagedAssets.set(existing.asset_id, existing);
+  const record = { snapshotGen: 1 };
+  agent._tab = () => record;
+  let multiple = false;
+  agent._actorForTab = () => ({
+    inspectRef: () => ({ outcome: "ready", is_file_input: true, multiple }),
+    directUpload: () => ({ outcome: "stale_ref" }),
+  });
+  agent._assetPayload = () => ({});
+  const staged = [];
+  agent.stageFile = async (_, path) => {
+    if (path === "missing") {
+      throw new Error("Missing candidate");
+    }
+    const stagingDir = await IOUtils.createUniqueDirectory(stage, "asset-", 0o700);
+    staged.push(stagingDir);
+    const asset = { asset_id: path, stagingDir, size: 1 };
+    session.stagedAssets.set(path, asset);
+    return asset;
+  };
+  const upload = paths => agent.uploadFiles(session, { tab_id: "tab", ref: "@f0e1", asset_ids: ["existing"], paths });
+  try {
+    Assert.equal((await upload(["first"])).outcome, "multiple_not_allowed");
+    Assert.equal(staged.length, 0);
+    multiple = true;
+    await Assert.rejects(upload(["first", "missing"]), /Missing candidate/);
+    Assert.equal((await upload(["second"])).outcome, "stale_ref");
+    Assert.deepEqual([...session.stagedAssets.keys()], ["existing"]);
+    Assert.equal(staged.length, 2);
+    for (const path of staged) {
+      Assert.ok(!(await IOUtils.exists(path)));
+    }
+    const removeAsset = broker.removeAsset;
+    try {
+      broker.removeAsset = async () => { throw new Error("Rollback failed"); };
+      await Assert.rejects(upload(["third", "missing"]), /Missing candidate/);
+      Assert.ok(session.stagedAssets.has("third"));
+    } finally {
+      broker.removeAsset = removeAsset;
+    }
+    await broker.removeAsset(session.id, session.stagedAssets.get("third"));
+    session.stagedAssets.delete("third");
+    existing.size = 512 * 1024 * 1024;
+    await Assert.rejects(manager.stageFile(session, "one-more"), /quota/);
+    existing.size = 0;
+    for (let i = 1; i < 64; i++) {
+      session.stagedAssets.set(i, { size: 0 });
+    }
+    await Assert.rejects(manager.stageFile(session, "one-more"), /quota/);
+  } finally {
+    await broker.cleanupSession(session.id);
+  }
+});
+
 add_task(async function adoptLiveTabsAndReturnThemWithoutNavigation() {
   const policyOrigin = "https://policy.example";
   const brand = await backend.saveBrand({
@@ -475,22 +559,38 @@ add_task(async function adoptLiveTabsAndReturnThemWithoutNavigation() {
   const started = await agent.startSession({ brand: brand.uuid });
   const session = agent.sessionForToken(started.session_token);
   function checkOrigins(...sharedOrigins) {
-    const expected = [policyOrigin, ...sharedOrigins];
+    const expected = [policyOrigin];
     Assert.deepEqual(session.policyOrigins, [policyOrigin]);
     Assert.deepEqual(session.allowedOrigins, expected);
     const policies = Services.ppmm.sharedData.get("BrandBrowser:AgentPolicies");
-    Assert.deepEqual(policies.get(session.jobOwnerId).origins, expected);
+    const policy = policies.get(session.jobOwnerId);
+    Assert.deepEqual(policy.origins, expected);
+    Assert.deepEqual([...new Set(policy.sharedOrigins.values())], sharedOrigins);
   }
   try {
     Assert.equal(started.tabs.length, 1);
     Assert.ok(started.tabs[0].shared_by_user);
     Assert.deepEqual(started.tabs[0].viewport, { width: 931, height: 674 });
-    Assert.deepEqual(started.allowed_origins, [policyOrigin, "https://first.example"]);
+    Assert.deepEqual(started.allowed_origins, [policyOrigin]);
+    await Assert.rejects(agent.openTab(session, { url: "https://first.example" }), /outside the session allowlist/);
     checkOrigins("https://first.example");
     Assert.equal(first.linkedBrowser.browsingContext.agentJobOwnerId, session.jobOwnerId);
     Assert.ok(first.linkedBrowser._brandAgentKeepAlive);
     Assert.deepEqual(await agent.toggleTabAgentShare(second), { shared: true, state: "active" });
     checkOrigins("https://first.example", "https://second.example");
+    const { agentContentLoadDecision } = ChromeUtils.importESModule(
+      "resource:///modules/brandbrowser/actors/BrandAgentChild.sys.mjs"
+    );
+    for (const tab of [first, second]) {
+      const top = tab.linkedBrowser.browsingContext;
+      top.top = top;
+      const cp = Ci.nsIContentPolicy;
+      const info = { targetBrowsingContext: { top }, externalContentPolicyType: cp.TYPE_SUBDOCUMENT };
+      const uri = first.linkedBrowser.currentURI;
+      const expected = tab === first ? cp.ACCEPT : cp.REJECT_REQUEST;
+      Assert.equal(agent.shouldLoad(uri, info), expected);
+      Assert.equal(agentContentLoadDecision(uri, info, Services.ppmm.sharedData), expected);
+    }
     Assert.deepEqual(agent.listTabs(session.id).tabs[1].viewport, { width: 1280, height: 800 });
     agent.pauseBrandAgent(brand.uuid);
     Assert.equal(agent.getTabAgentState(first), "paused");
@@ -558,6 +658,9 @@ add_task(async function fetchRequiresAllowedOriginsAndTheSameLeasedBrand() {
     },
   });
   try {
+    Assert.equal(agent.registerOpenedPopupTab(record.tab), record);
+    await Assert.rejects(agent.dispatch("tab.release", params), /Only user-shared tabs/);
+    Assert.equal(session.tabs.get(record.id), record);
     const fetch = url => agent.dispatch("page.fetch", { ...params, url });
     Assert.deepEqual(await fetch("https://denied.example"), { outcome: "origin_not_allowed" });
     Assert.equal(calls, 0);
@@ -574,18 +677,28 @@ add_task(async function fetchRequiresAllowedOriginsAndTheSameLeasedBrand() {
         isConnected: true,
         currentURI: Services.io.newURI("https://temporary.example/page"),
         browsingContext: {
-          agentJobOwnerId: 0, originAttributes: { userContextId: brand.userContextId, privateBrowsingId: 0 },
+          id: 11, agentJobOwnerId: 0, originAttributes: { userContextId: brand.userContextId, privateBrowsingId: 0 },
         },
       },
     };
     await agent.toggleTabAgentShare(temporaryTab);
+    const shared = [...session.tabs.values()].find(item => item.tab === temporaryTab);
+    agent._actorForTab = () => ({
+      fetchPage(request, context) {
+        Assert.ok(context.allowedOrigins.includes("https://temporary.example"));
+        return { outcome: "done", url: request.url };
+      },
+    });
+    const url = "https://temporary.example/page";
+    Assert.equal((await agent.dispatch("page.fetch", { ...params, tab_id: shared.id, url })).outcome, "done");
+    Assert.deepEqual(await fetch(url), { outcome: "origin_not_allowed" });
     agent._actorForTab = () => ({
       fetchPage() {
         agent._noteTabClosed(temporaryTab);
-        return { outcome: "done", url: "https://read.example/result", body: "body" };
+        return { outcome: "done", url };
       },
     });
-    Assert.deepEqual(await fetch("https://temporary.example/page"), { outcome: "origin_not_allowed" });
+    Assert.deepEqual(await agent.dispatch("page.fetch", { ...params, tab_id: shared.id, url }), { outcome: "lease_revoked" });
   } finally {
     session.tabs.delete(record.id);
     await agent.stopSession(session.id);
@@ -656,6 +769,10 @@ add_task(async function batchHonorsFailureAndCapturesOnlyTheRequestedSnapshot() 
       { action: "wait_for", state: "complete" }],
   };
   const session = { status: "active" };
+  const expired = await agent._inputBatch(session, {
+    ...request, deadline_ms: Date.now() - 1, continue_on_error: true, snapshot_after: true,
+  });
+  Assert.deepEqual(expired, { outcome: "timeout", completed_steps: 0, total_steps: 3, results: [] });
   const stopped = await agent._inputBatch(session, request);
   Assert.deepEqual(stopped, { outcome: "stale_ref", completed_steps: 0, total_steps: 3, results: [{ outcome: "stale_ref" }] });
   const continued = await agent._inputBatch(session, {
@@ -665,6 +782,42 @@ add_task(async function batchHonorsFailureAndCapturesOnlyTheRequestedSnapshot() 
   Assert.equal(continued.results.length, 3);
   Assert.deepEqual(continued.snapshot, { interactive: true });
   Assert.deepEqual(calls, [["click", "one"], ["click", "one"], ["fill", "one"]]);
+});
+
+add_task(async function batchDeadlineAfterStep() {
+  const agent = Object.create(manager);
+  agent._tab = () => ({});
+  agent.capturePageSnapshot = () => { throw new Error("Snapshot started after deadline"); };
+  const clock = Cu.getGlobalForObject(manager._inputBatch).Date;
+  const originalNow = clock.now;
+  const deadline = originalNow() + 1000;
+  let now;
+  try {
+    clock.now = () => now;
+    for (const [outcome, count, snapshot, expected] of [
+      ["done", 1, false, "done"],
+      ["done", 2, false, "timeout"],
+      ["done", 1, true, "timeout"],
+      ["stale_ref", 1, false, "stale_ref"],
+      ["stale_ref", 2, true, "stale_ref"],
+    ]) {
+      now = deadline - 1;
+      agent.performInput = () => {
+        now = deadline;
+        return { outcome };
+      };
+      const response = await agent._inputBatch({ status: "active" }, {
+        steps: Array(count).fill({ action: "click", ref: "@f0e1" }), tab_id: "one",
+        deadline_ms: deadline, continue_on_error: true, snapshot_after: snapshot,
+      });
+      Assert.deepEqual(response, {
+        outcome: expected, results: [{ outcome }], total_steps: count,
+        completed_steps: outcome === "done" ? 1 : 0,
+      });
+    }
+  } finally {
+    clock.now = originalNow;
+  }
 });
 
 add_task(function extractBoundsTextAndOnlyDisclosesCookieNames() {
@@ -687,7 +840,7 @@ add_task(function extractBoundsTextAndOnlyDisclosesCookieNames() {
   Assert.deepEqual(extract({}), { outcome: "navigated" });
 });
 
-add_task(function extractReadableContentAndRedactPasswords() {
+add_task(async function extractReadableContentAndRedactPasswords() {
   const { BrandAgentChild } = ChromeUtils.importESModule(
     "resource:///modules/brandbrowser/actors/BrandAgentChild.sys.mjs"
   );
@@ -730,6 +883,58 @@ add_task(function extractReadableContentAndRedactPasswords() {
     }]);
     Assert.deepEqual(all.tables, [{ caption: "Orders", rows: [["Item", "Total"], ["Book", "12"]] }]);
     Assert.ok(!JSON.stringify(all).includes("private-password-value"));
+    const { BrandAgentParent } = ChromeUtils.importESModule(
+      "resource:///modules/brandbrowser/actors/BrandAgentParent.sys.mjs"
+    );
+    const child = BrandAgentChild.prototype;
+    const field = doc.querySelector("input");
+    Object.assign(actor, {
+      _elementIds: new WeakMap(), _refFor: child._refFor, _serializeElement: child._serializeElement,
+      snapshotMetadata: child.snapshotMetadata, browsingContext: { id: 1 },
+      resolveRef: () => ({ element: field }), _focusEditable: () => ({ element: field, outcome: "ready" }),
+      _nextFrame() {},
+    });
+    const parent = {
+      _snapshotGen: 0, _assertAgentContext() {},
+      _collectTree: gen => child.captureSnapshot.call(actor, { snapshotGen: gen, scopeRef: "@f0e1" }),
+    };
+    for (const autocomplete of ["", "section-login current-password", "new-password"]) {
+      field.type = autocomplete ? "text" : "password";
+      field.setAttribute("autocomplete", autocomplete);
+      const secret = field.value = "private-password-value";
+      Assert.equal(child.inspectRef.call(actor, { ref: "@f0e1" }).value, "");
+      for (const format of ["json", "compact"]) {
+        const snapshot = await BrandAgentParent.prototype.captureSnapshot.call(parent, { format });
+        Assert.ok(!JSON.stringify(snapshot).includes(secret));
+        if (format === "json") {
+          Assert.equal(snapshot.tree.value, "");
+        } else {
+          Assert.ok(snapshot.compact_tree.includes("Passphrase"));
+          Assert.ok(!snapshot.compact_tree.includes("val="));
+        }
+      }
+      for (const method of ["fill", "insertText"]) {
+        for (const outcome of ["done", "value_mismatch", "input_failed"]) {
+          field.value = secret;
+          field.setSelectionRange(secret.length, secret.length);
+          actor._textInputProcessor = () => ({
+            commitCompositionWith(text) {
+              if (outcome === "input_failed") {
+                throw new Error(secret);
+              }
+              if (outcome === "done") {
+                field.value += text;
+              }
+            },
+          });
+          const reply = await child[method].call(actor, { ref: "@f0e1", text: "x", clear: false });
+          Assert.equal(reply.outcome, outcome);
+          Assert.equal(reply.value_after, "");
+          Assert.ok(!JSON.stringify(reply).includes(secret));
+        }
+      }
+    }
+
   } finally {
     if (elementProto) {
       elementProto.getBoundingClientRect = originalGetBoundingClientRect;

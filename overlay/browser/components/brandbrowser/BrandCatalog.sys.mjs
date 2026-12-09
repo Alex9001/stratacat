@@ -23,6 +23,15 @@ import { normalizeAllowedOrigins } from "resource:///modules/brandbrowser/core/B
 const PRIVACY_PREF = "stratacat.privacy.overrides";
 const PRIVACY_PARTS = "stratacat.privacy.overrideParts";
 const PREF_IPC_LIMIT = 4096;
+const MAX_PRIVACY_OVERRIDE_PARTS = 4096;
+
+function privacyOverridePartCount(json) {
+  const parts = Math.ceil(json.length / PREF_IPC_LIMIT);
+  if (parts > MAX_PRIVACY_OVERRIDE_PARTS) {
+    throw new Error(`Brand privacy overrides exceed the ${MAX_PRIVACY_OVERRIDE_PARTS}-part limit`);
+  }
+  return parts > 1 ? parts : 0;
+}
 
 // Navigator's WebIDL exposure gates are global. Remember a disabled gate
 // while a Brand needs the interface, so native contexts retain their
@@ -55,6 +64,10 @@ const DATABASE_FILE = "brands.sqlite";
 const RECOVERY_PREF = "stratacat.catalog.recoveryContexts";
 const AVATAR_DIRECTORY = "avatars";
 const ROUTE_DIRECTORY = "routes";
+const TUNNEL_CONFIG_EXTENSIONS = new Map([
+  ["wireguard", ".conf"],
+  ["openvpn", ".ovpn"],
+]);
 const BRAND_FILES_DIRECTORY = "brand-files";
 const DEFAULT_BRAND_NAME = "Default Profile";
 export const BRAND_COLOR_PALETTE = Object.freeze([
@@ -250,19 +263,30 @@ function defaultDownloadRoot(uuid) {
   );
 }
 
-function rebaseBrandFileRoot(root) {
-  const profileDir = PathUtils.profileDir;
-  if (
-    typeof root !== "string" || !root ||
-    root.startsWith(`${profileDir}/`) || root.startsWith(`${profileDir}\\`)
-  ) {
+function rebaseBrandFileRoot(root, brandId, rootType) {
+  if (typeof root !== "string") {
     return root;
   }
   const match = /[/\\]brand-files[/\\]([^/\\]+)[/\\](upload_root|download_root)[/\\]?$/.exec(root);
-  if (!match || match[1] === "." || match[1] === "..") {
+  if (!match || match[1] !== brandId || match[2] !== rootType) {
     return root;
   }
-  return PathUtils.join(profileDir, BRAND_FILES_DIRECTORY, match[1], match[2]);
+  const profileDir = PathUtils.profileDir;
+  const currentProfile = profileDir.replaceAll("\\", "/").replace(/\/$/, "");
+  const oldProfile = root.slice(0, match.index).replaceAll("\\", "/");
+  if (!/^(?:[a-z]:)?\//i.test(oldProfile) ||
+      /(?:^|\/)\.{1,2}(?:\/|$)/.test(oldProfile) ||
+      oldProfile === currentProfile || oldProfile.startsWith(currentProfile + "/")) {
+    return root;
+  }
+  // Recognize launcher migrations, standard browser profiles and a profile
+  // renamed in place. A brand-files suffix alone says nothing about ownership.
+  if (oldProfile !== currentProfile + "-old" &&
+      !/\/(?:brandbrowser|stratacat)\/(?:profile|(?:profiles\/)?[a-z0-9]{8}\.[^/]+)$/i.test(oldProfile) &&
+      !/\/(?:\.?mozilla|application support)\/firefox\/(?:profiles\/[^/]+|[a-z0-9]{8}\.[^/]+)$/i.test(oldProfile)) {
+    return root;
+  }
+  return PathUtils.join(profileDir, BRAND_FILES_DIRECTORY, brandId, rootType);
 }
 
 function parseAgentAllowedOrigins(value) {
@@ -326,7 +350,7 @@ async function persistRoute(route) {
   }
   const { configFile, ...saved } = route;
   if (configFile) {
-    const extension = { wireguard: ".conf", openvpn: ".ovpn" }[route.type];
+    const extension = TUNNEL_CONFIG_EXTENSIONS.get(route.type);
     if (!extension || !configFile.leafName.toLowerCase().endsWith(extension)) {
       throw new Error("Tunnel configuration type and extension must match");
     }
@@ -339,6 +363,13 @@ async function persistRoute(route) {
     ).hash;
   }
   return saved;
+}
+
+function routeBlobName(route) {
+  const extension = TUNNEL_CONFIG_EXTENSIONS.get(route?.type);
+  return extension && typeof route.configId === "string" && /^[a-f0-9]{64}$/.test(route.configId)
+    ? route.configId + extension
+    : null;
 }
 
 export const BrandCatalog = {
@@ -395,7 +426,7 @@ export const BrandCatalog = {
     const defaults = Services.prefs.getDefaultBranch("");
     defaults.setStringPref(PRIVACY_PREF, "{}");
     const parts = Math.abs(Services.prefs.getIntPref(PRIVACY_PARTS, 0));
-    for (let i = 0; i < Math.min(parts, 256); i++) {
+    for (let i = 0; i < Math.min(parts, MAX_PRIVACY_OVERRIDE_PARTS); i++) {
       defaults.setStringPref(`${PRIVACY_PARTS}.${i}`, "");
     }
     let connection = null;
@@ -475,6 +506,8 @@ export const BrandCatalog = {
       await this._db.execute(`CREATE TABLE IF NOT EXISTS retirement_jobs (
         uuid TEXT PRIMARY KEY, state TEXT NOT NULL, snapshot TEXT NOT NULL,
         failed_flags INTEGER NOT NULL DEFAULT 0, last_error TEXT, attempts INTEGER NOT NULL DEFAULT 0)`);
+      // Claims from the previous browser process are eligible for retry.
+      await this._db.execute("UPDATE retirement_jobs SET state='pending' WHERE state='deleting'");
       await this._rebaseBrandFileRoots();
     });
     const retired = await this._db.execute(
@@ -516,14 +549,15 @@ export const BrandCatalog = {
   async _rebaseBrandFileRoots() {
     const rows = await this._db.execute("SELECT id, upload_root, download_root FROM brands");
     for (const row of rows) {
+      const id = row.getResultByName("id");
       const oldUpload = row.getResultByName("upload_root");
       const oldDownload = row.getResultByName("download_root");
-      const upload = rebaseBrandFileRoot(oldUpload);
-      const download = rebaseBrandFileRoot(oldDownload);
+      const upload = rebaseBrandFileRoot(oldUpload, id, "upload_root");
+      const download = rebaseBrandFileRoot(oldDownload, id, "download_root");
       if (upload !== oldUpload || download !== oldDownload) {
         await this._db.execute(
           "UPDATE brands SET upload_root=:upload, download_root=:download WHERE id=:id",
-          { id: row.getResultByName("id"), upload, download },
+          { id, upload, download },
         );
       }
     }
@@ -658,27 +692,33 @@ export const BrandCatalog = {
         }
       }
       const settings = Object.freeze(normalizeBrandPrivacy(merged));
+      const entries = this._privacyOverrideEntries(brand.uuid, settings);
+      const json = serializeBrandPrivacyOverrides(entries);
+      privacyOverridePartCount(json);
       await this._db.execute(
         `INSERT INTO brand_privacy(brand_uuid,settings_json,updated_at) VALUES(:uuid,:json,:time)
          ON CONFLICT(brand_uuid) DO UPDATE SET settings_json=excluded.settings_json,updated_at=excluded.updated_at`,
         { uuid: brand.uuid, json: JSON.stringify(settings), time: Date.now() },
       );
       this._privacyByBrand.set(brand.uuid, settings);
-      this.syncPrivacyOverrides();
+      this.syncPrivacyOverrides(entries, json);
       Services.obs.notifyObservers(null, "brandbrowser-privacy-changed", brand.uuid);
       return settings;
     });
   },
 
-  syncPrivacyOverrides() {
-    const entries = this.getCachedBrands().map(({ uuid, userContextId }) => ({
-      userContextId, settings: this.getCachedBrandPrivacy(uuid),
+  _privacyOverrideEntries(updatedUuid, updatedSettings) {
+    return this.getCachedBrands().map(({ uuid, userContextId }) => ({
+      userContextId,
+      settings: uuid === updatedUuid ? updatedSettings : this.getCachedBrandPrivacy(uuid),
     }));
-    const json = serializeBrandPrivacyOverrides(entries);
+  },
+
+  syncPrivacyOverrides(entries = this._privacyOverrideEntries(), json = serializeBrandPrivacyOverrides(entries)) {
+    const parts = privacyOverridePartCount(json);
     const defaults = Services.prefs.getDefaultBranch("");
     defaults.setStringPref(PRIVACY_PREF, "{}");
     const previous = Services.prefs.getIntPref(PRIVACY_PARTS, 0);
-    const parts = json.length > PREF_IPC_LIMIT ? Math.ceil(json.length / PREF_IPC_LIMIT) : 0;
     // libpref skips strings larger than 4 KiB when sending preferences to
     // children. Publish complete chunks before changing the signed count.
     for (let i = 0; i < parts; i++) {
@@ -693,7 +733,7 @@ export const BrandCatalog = {
     if (!parts && previous) {
       Services.prefs.clearUserPref(PRIVACY_PARTS);
     }
-    for (let i = parts; i < Math.min(Math.abs(previous), 256); i++) {
+    for (let i = parts; i < Math.min(Math.abs(previous), MAX_PRIVACY_OVERRIDE_PARTS); i++) {
       Services.prefs.clearUserPref(`${PRIVACY_PARTS}.${i}`);
     }
     syncExposurePref("geo.enabled", "geoEnabled",
@@ -786,6 +826,11 @@ export const BrandCatalog = {
     brand.userContextId =
       old?.userContextId ??
       allocateNextUserContextId(identities, this._retiredContextIds);
+    if (!old) {
+      const entries = this._privacyOverrideEntries();
+      entries.push({ userContextId: brand.userContextId, settings: DEFAULT_BRAND_PRIVACY });
+      privacyOverridePartCount(serializeBrandPrivacyOverrides(entries));
+    }
     brand.route = await persistRoute(brand.route);
     brand.agentAllowed = brand.agentAllowed === true;
     brand.allowedOrigins = normalizeAllowedOrigins(
@@ -853,7 +898,9 @@ export const BrandCatalog = {
             route: brand.route ? id : null,
             state: brand.archived ? "archived" : "active",
             upload: brand.uploadDir || defaultUploadRoot(id),
-            download: brand.downloadDir || defaultDownloadRoot(id),
+            download: old && brand.downloadDir === null
+              ? null
+              : brand.downloadDir || defaultDownloadRoot(id),
             last: brand.uploadLastDir ?? null,
             time,
           },
@@ -872,6 +919,20 @@ export const BrandCatalog = {
           { id, position, presentation },
         );
         await writeAgentPolicy(db, id, brand.agentAllowed, brand.allowedOrigins, time);
+        if (old && draft.socialTemplates !== undefined) {
+          const retained = new Set((brand.socialTemplates ?? []).map(template => template.id));
+          for (const template of old.socialTemplates ?? []) {
+            if (!template.url || retained.has(template.id)) {
+              continue;
+            }
+            await db.execute(
+              `DELETE FROM brand_items WHERE brand_id=:id AND item_type='pin' AND item_id=:templateId
+               AND (json_extract(payload_json,'$.templateId')=:templateId OR
+                 (json_extract(payload_json,'$.id')=:templateId AND json_extract(payload_json,'$.url')=:url))`,
+              { id, templateId: template.id, url: template.url },
+            );
+          }
+        }
         for (const template of brand.socialTemplates ?? []) {
           if (
             template.url &&
@@ -885,6 +946,7 @@ export const BrandCatalog = {
                 ...template,
                 title: template.title ?? template.name ?? template.id,
                 type: "pin",
+                templateId: template.id,
               },
               template.id,
             );
@@ -1080,6 +1142,8 @@ export const BrandCatalog = {
   writeRetirementTombstone(brand, { reason = "operator-request" } = {}) {
     return this._run(async () => {
       const uuid = brand.uuid;
+      // A queued edit may have changed the route since the caller read it.
+      brand = this.getCachedBrand(uuid) ?? brand;
       this._protectForRecovery("retired", brand.userContextId);
       await this._db.executeTransaction(async () => {
         await this._db.execute(
@@ -1088,7 +1152,7 @@ export const BrandCatalog = {
           { uuid, id: brand.userContextId, time: Date.now(), reason },
         );
         await this._db.execute(
-          "INSERT OR IGNORE INTO retirement_jobs(uuid,state,snapshot) VALUES(:uuid,'deleting',:snapshot)",
+          "INSERT OR IGNORE INTO retirement_jobs(uuid,state,snapshot) VALUES(:uuid,'pending',:snapshot)",
           { uuid, snapshot: JSON.stringify(brand) },
         );
         await this._db.execute(
@@ -1107,14 +1171,21 @@ export const BrandCatalog = {
         "SELECT * FROM retirement_jobs ORDER BY rowid",
       );
       return rows
+        .filter((r) => {
+          const state = r.getResultByName("state");
+          return !states || states.includes(state) ||
+            (state === "pending" && states.includes("deleting"));
+        })
         .map((r) => ({
           ...JSON.parse(r.getResultByName("snapshot")),
-          state: r.getResultByName("state"),
+          // Keep the public tombstone state stable for unclaimed jobs.
+          state: r.getResultByName("state") === "pending"
+            ? "deleting"
+            : r.getResultByName("state"),
           failedFlags: r.getResultByName("failed_flags"),
           attempts: r.getResultByName("attempts"),
           lastError: r.getResultByName("last_error"),
-        }))
-        .filter((r) => !states || states.includes(r.state));
+        }));
     });
   },
   async getRetirementTombstone(uuid) {
@@ -1124,6 +1195,17 @@ export const BrandCatalog = {
       ) ?? null
     );
   },
+  claimRetirementTombstone(uuid, { incrementAttempts = false } = {}) {
+    return this._run(async () => {
+      const [row] = await this._db.execute(
+        `UPDATE retirement_jobs SET state='deleting', last_error=NULL, failed_flags=0,
+         attempts=attempts+:attempt WHERE uuid=:uuid AND state IN ('pending','failed')
+         RETURNING snapshot`,
+        { uuid, attempt: Number(incrementAttempts) },
+      );
+      return row ? JSON.parse(row.getResultByName("snapshot")) : null;
+    });
+  },
   markRetirementTombstoneState(
     uuid,
     state,
@@ -1132,7 +1214,7 @@ export const BrandCatalog = {
     return this._run(() =>
       this._db.execute(
         `UPDATE retirement_jobs SET state=:state,last_error=:lastError,
-      failed_flags=:failedFlags,attempts=attempts+:attempt WHERE uuid=:uuid`,
+      failed_flags=:failedFlags,attempts=attempts+:attempt WHERE uuid=:uuid AND state!='deleted'`,
         {
           uuid,
           state,
@@ -1145,9 +1227,29 @@ export const BrandCatalog = {
   },
   finalizeBrandRemoval(uuid) {
     return this._run(async () => {
+      const [job] = await this._db.execute(
+        "SELECT snapshot FROM retirement_jobs WHERE uuid=:uuid AND state='deleting'",
+        { uuid },
+      );
+      const brand = this.getCachedBrand(uuid);
+      const snapshot = job ? JSON.parse(job.getResultByName("snapshot")) : null;
+      const blob = routeBlobName(snapshot?.route) ?? routeBlobName(brand?.route);
+      if (blob && !this.getCachedBrands().some(other =>
+        other.uuid !== uuid && !this.isDeletionPendingCached(other.uuid) &&
+        routeBlobName(other.route) === blob
+      )) {
+        // Route imports run on the same queue. A failed unlink leaves the
+        // route and snapshot available to retry, even after a partial cleanup.
+        await IOUtils.remove(PathUtils.join(PathUtils.profileDir, ROUTE_DIRECTORY, blob), {
+          ignoreAbsent: true,
+        });
+      }
       await this._db.executeTransaction(async () => {
         await this._db.execute("DELETE FROM brands WHERE id=:uuid", { uuid });
-        await this._db.execute("DELETE FROM routes WHERE id=:uuid", { uuid });
+        await this._db.execute(
+          "DELETE FROM routes WHERE id=:uuid AND NOT EXISTS (SELECT 1 FROM brands WHERE route_id=:uuid)",
+          { uuid },
+        );
         await this._db.execute(
           `UPDATE retirement_jobs SET state='deleted',last_error=NULL,failed_flags=0,
           snapshot=json_object('uuid',uuid,'userContextId',json_extract(snapshot,'$.userContextId')) WHERE uuid=:uuid`,

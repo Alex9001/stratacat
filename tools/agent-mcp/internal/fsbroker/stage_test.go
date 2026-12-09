@@ -70,12 +70,15 @@ func TestStageRejectsUnsafeSources(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	if err := os.Link(outsideFile, filepath.Join(root, "hard-link")); err != nil {
+		t.Fatal(err)
+	}
 	if err := syscall.Mkfifo(filepath.Join(root, "fifo"), 0600); err != nil {
 		t.Fatal(err)
 	}
 	for _, path := range []string{
 		"../outside/file", "directory/../regular", outsideFile, "link-file",
-		"link-directory/file", "internal-link", "directory", "fifo",
+		"link-directory/file", "internal-link", "directory", "fifo", "hard-link",
 	} {
 		t.Run(path, func(t *testing.T) {
 			if asset, err := StageFile(root, path, dest); err == nil {
@@ -88,6 +91,12 @@ func TestStageRejectsUnsafeSources(t *testing.T) {
 	}
 	if err := os.Symlink(root, filepath.Join(base, "root-link")); err != nil {
 		t.Fatal(err)
+	}
+	if err := os.Symlink(base, filepath.Join(base, "parent-link")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := StageFile(filepath.Join(base, "parent-link", "root"), "regular", dest); err == nil {
+		t.Fatal("staged through a symlink in the upload root path")
 	}
 	if _, err := StageFile(filepath.Join(base, "root-link")+"/", "regular", dest); err == nil {
 		t.Fatal("staged through a symlink upload root")

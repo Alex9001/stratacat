@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -159,7 +160,10 @@ func vethNames(namespace string) (string, string) {
 	return "bbh" + suffix, "bbp" + suffix
 }
 
+var ErrPrerequisite = errors.New("OpenVPN prerequisite unavailable")
+
 type CommandRunner interface {
+	RunOpenVPN(ctx context.Context, command Command, ready func()) error
 	Run(ctx context.Context, name string, args ...string) error
 }
 
@@ -167,6 +171,40 @@ type systemRunner struct{}
 
 func (systemRunner) Run(ctx context.Context, name string, args ...string) error {
 	cmd := childprocess.Command(ctx, name, args...)
+	return cmd.Run()
+}
+
+// Consume OpenVPN's initialization notification without retaining its logs.
+// Keep only a bounded prefix of each line, including on malformed output.
+type readinessLog struct {
+	line      []byte
+	truncated bool
+	ready     func()
+}
+
+func (l *readinessLog) Write(p []byte) (int, error) {
+	for _, c := range p {
+		if c == '\n' {
+			if !l.truncated && l.ready != nil && strings.TrimSpace(string(l.line)) == "Initialization Sequence Completed" {
+				l.ready()
+				l.ready = nil
+			}
+			l.line = l.line[:0]
+			l.truncated = false
+		} else if len(l.line) < 512 {
+			l.line = append(l.line, c)
+		} else {
+			l.truncated = true
+		}
+	}
+	return len(p), nil
+}
+
+func (systemRunner) RunOpenVPN(ctx context.Context, command Command, ready func()) error {
+	args := append(append([]string{}, command.Args...), "--verb", "3", "--suppress-timestamps")
+	cmd := childprocess.Command(ctx, command.Name, args...)
+	log := &readinessLog{ready: ready}
+	cmd.Stdout, cmd.Stderr = log, log
 	return cmd.Run()
 }
 
@@ -182,12 +220,16 @@ type Supervisor struct {
 	skipPre    bool
 	startProxy func(context.Context) (func() error, error)
 
-	mu      sync.Mutex
-	state   string
-	lastErr string
-	started time.Time
-	cancel  context.CancelFunc
-	done    chan struct{}
+	// Serialize Start and Stop while allowing status reads during rollback.
+	operations sync.Mutex
+	mu         sync.Mutex
+	state      string
+	lastErr    string
+	started    time.Time
+	cancel     context.CancelFunc
+	done       chan struct{}
+	cleanup    []Command
+	cleanupErr error
 }
 
 func NewSupervisor(plan *LaunchPlan, opts SupervisorOptions) (*Supervisor, error) {
@@ -202,27 +244,29 @@ func NewSupervisor(plan *LaunchPlan, opts SupervisorOptions) (*Supervisor, error
 }
 
 func (s *Supervisor) Start(ctx context.Context) error {
+	s.operations.Lock()
+	defer s.operations.Unlock()
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.done != nil {
+	if s.done != nil || len(s.cleanup) != 0 {
 		return errors.New("openvpn tunnel is already running")
 	}
 	s.started = time.Time{}
 	if !s.skipPre {
 		if err := s.Preflight(); err != nil {
 			s.setFailed(err.Error())
-			return err
+			return fmt.Errorf("%w: %w", ErrPrerequisite, err)
 		}
 	}
-	var cleanup []Command
+	s.state = "starting"
 	for i, command := range s.plan.Setup {
 		if err := s.runner.Run(ctx, command.Name, command.Args...); err != nil {
-			s.rollback(cleanup)
+			s.cleanupErr = s.rollbackLocked()
 			s.setFailed("failed preparing network namespace")
-			return errors.New(s.lastErr)
+			return errors.Join(errors.New(s.lastErr), s.cleanupErr)
 		}
 		if undo, ok := s.plan.undo[i]; ok {
-			cleanup = append(cleanup, undo)
+			s.cleanup = append(s.cleanup, undo)
 		}
 	}
 
@@ -233,44 +277,47 @@ func (s *Supervisor) Start(ctx context.Context) error {
 		waitProxy, err = s.startProxy(runCtx)
 		if err != nil {
 			cancel()
-			s.rollback(cleanup)
+			s.cleanupErr = s.rollbackLocked()
 			s.setFailed("failed starting OpenVPN SOCKS proxy")
-			return errors.New(s.lastErr)
+			return errors.Join(errors.New(s.lastErr), s.cleanupErr)
 		}
 	}
 	done := make(chan struct{})
 	s.cancel = cancel
 	s.done = done
-	s.state = "running"
 	s.lastErr = ""
-	s.started = time.Now()
+	ready := func() {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if s.done == done && s.state == "starting" {
+			s.state = "running"
+			s.started = time.Now()
+		}
+	}
 	go func() {
-		exited := "openvpn"
-		if waitProxy == nil {
-			_ = s.runner.Run(runCtx, s.plan.OpenVPN.Name, s.plan.OpenVPN.Args...)
-		} else {
-			exits := make(chan string, 2)
-			go func() {
-				_ = s.runner.Run(runCtx, s.plan.OpenVPN.Name, s.plan.OpenVPN.Args...)
-				exits <- "openvpn"
-			}()
-			go func() {
-				_ = waitProxy()
-				exits <- "OpenVPN SOCKS proxy"
-			}()
-			exited = <-exits
-			cancel()
+		exits := make(chan string, 2)
+		go func() {
+			_ = s.runner.RunOpenVPN(runCtx, s.plan.OpenVPN, ready)
+			exits <- "openvpn"
+		}()
+		if waitProxy != nil {
+			go func() { _ = waitProxy(); exits <- "OpenVPN SOCKS proxy" }()
+		}
+		exited := <-exits
+		s.mu.Lock()
+		if s.state != "stopping" {
+			s.setFailed(exited + " exited unexpectedly")
+		}
+		s.mu.Unlock()
+		cancel()
+		if waitProxy != nil {
 			<-exits
 		}
-		cancel()
-		cleaned := s.rollback(cleanup)
 		s.mu.Lock()
-		switch {
-		case !cleaned:
-			s.setFailed("failed cleaning up OpenVPN network namespace")
-		case s.state != "stopping":
-			s.setFailed(exited + " exited unexpectedly")
-		default:
+		s.cleanupErr = s.rollbackLocked()
+		if s.cleanupErr != nil {
+			s.setFailed(s.cleanupErr.Error())
+		} else if s.state == "stopping" {
 			s.state = "stopped"
 		}
 		s.cancel = nil
@@ -282,22 +329,32 @@ func (s *Supervisor) Start(ctx context.Context) error {
 }
 
 func (s *Supervisor) Stop(ctx context.Context) error {
+	s.operations.Lock()
+	defer s.operations.Unlock()
 	s.mu.Lock()
 	cancel := s.cancel
 	done := s.done
 	if cancel == nil || done == nil {
-		if s.state != "failed" {
+		retry := len(s.cleanup) != 0
+		s.cleanupErr = s.rollbackLocked()
+		err := s.cleanupErr
+		if err != nil {
+			s.setFailed(err.Error())
+		} else if retry || s.state != "failed" {
 			s.state = "stopped"
+			s.lastErr = ""
 		}
 		s.mu.Unlock()
-		return nil
+		return err
 	}
 	s.state = "stopping"
 	s.mu.Unlock()
 	cancel()
 	select {
 	case <-done:
-		return nil
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		return s.cleanupErr
 	case <-ctx.Done():
 		return ctx.Err()
 	}
@@ -351,6 +408,11 @@ func (s *Supervisor) preflightLinux(euid int) error {
 	if err := check(openvpnBinary, "openvpn"); err != nil {
 		return err
 	}
+	if !s.plan.needsForwarding {
+		if _, err := os.Stat(filepath.Join("/var/run/netns", s.plan.Namespace)); err != nil {
+			return errors.New("required OpenVPN network namespace is unavailable")
+		}
+	}
 	if s.plan.needsForwarding {
 		forwarding, err := os.ReadFile("/proc/sys/net/ipv4/ip_forward")
 		if err != nil || strings.TrimSpace(string(forwarding)) != "1" {
@@ -366,23 +428,40 @@ type Status struct {
 	StartedAt time.Time `json:"started_at,omitempty"`
 }
 
+// Done returns nil if the child has already exited.
+func (s *Supervisor) Done() <-chan struct{} {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.done
+}
+
 func (s *Supervisor) Status() Status {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return Status{State: s.state, LastError: s.lastErr, StartedAt: s.started}
 }
 
-func (s *Supervisor) rollback(cleanup []Command) bool {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	ok := true
-	for i := len(cleanup) - 1; i >= 0; i-- {
-		command := cleanup[i]
-		if err := s.runner.Run(ctx, command.Name, command.Args...); err != nil {
-			ok = false
+// Called with mu held. Start and Stop are serialized, and done stays open
+// throughout asynchronous cleanup, so exactly one caller owns this batch.
+func (s *Supervisor) rollbackLocked() error {
+	commands := s.cleanup
+	s.mu.Unlock()
+	var failed []Command
+	var errs []error
+	for i := len(commands) - 1; i >= 0; i-- {
+		command := commands[i]
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		err := s.runner.Run(ctx, command.Name, command.Args...)
+		cancel()
+		if err != nil {
+			failed = append(failed, command)
+			errs = append(errs, fmt.Errorf("failed cleaning up OpenVPN network namespace with %s: %w", command.Name, err))
 		}
 	}
-	return ok
+	slices.Reverse(failed)
+	s.mu.Lock()
+	s.cleanup = failed
+	return errors.Join(errs...)
 }
 
 func (s *Supervisor) setFailed(message string) {

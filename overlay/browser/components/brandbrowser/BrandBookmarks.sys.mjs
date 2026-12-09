@@ -553,6 +553,9 @@ export const BrandBookmarks = {
   async deleteBrandFolder(uuid) {
     await this.init();
     return serialize(async () => {
+      if (!indexed) {
+        throw new Error("Places bookmark roots are not indexed");
+      }
       const guid = roots.get(uuid);
       if (parents.has(guid)) {
         if (!containerGuid || !parents.has(containerGuid)) {

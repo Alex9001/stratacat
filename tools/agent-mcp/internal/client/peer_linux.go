@@ -7,7 +7,7 @@ import (
 	"syscall"
 )
 
-func verifyPeer(conn *net.UnixConn) error {
+func verifyPeer(conn *net.UnixConn, pid int) error {
 	raw, err := conn.SyscallConn()
 	if err != nil {
 		return err
@@ -24,6 +24,9 @@ func verifyPeer(conn *net.UnixConn) error {
 	}
 	if cred.Uid != uint32(os.Getuid()) {
 		return errors.New("agent socket peer is owned by a different user")
+	}
+	if pid != 0 && int(cred.Pid) != pid {
+		return errors.New("agent socket peer PID differs from discovery record")
 	}
 	return nil
 }

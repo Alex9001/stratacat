@@ -52,7 +52,7 @@ func Connect(ctx context.Context, target Target, sessionToken string) (*Client, 
 	if err != nil {
 		return nil, fmt.Errorf("connect to Stratacat agent: %w", err)
 	}
-	if err := verifyPeer(conn.(*net.UnixConn)); err != nil {
+	if err := verifyPeer(conn.(*net.UnixConn), d.PID); err != nil {
 		conn.Close()
 		return nil, err
 	}
@@ -156,7 +156,7 @@ func (c *Client) Call(ctx context.Context, method string, params, result any) er
 	if err != nil {
 		return err
 	}
-	if len(frame) > protocol.MaxFrame {
+	if len(frame) > protocol.MaxRequestBytes {
 		return errors.New("agent request exceeds frame size limit")
 	}
 	if err := c.write(ctx, append(frame, '\n')); err != nil {

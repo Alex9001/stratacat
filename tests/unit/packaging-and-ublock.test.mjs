@@ -26,6 +26,20 @@ const extensions = [
   { name: 'localcdn', prefix: 'LOCALCDN', content: 'valid LocalCDN xpi' },
 ];
 
+function isolatedEnv(dir) {
+  const env = { ...process.env, PATH: `${join(dir, 'bin')}:${process.env.PATH}` };
+  for (const [key, subdir] of Object.entries({
+    HOME: 'home', XDG_CONFIG_HOME: 'config-home', XDG_DATA_HOME: 'data-home', XDG_CACHE_HOME: 'cache-home',
+  })) {
+    env[key] = join(dir, subdir);
+    mkdirSync(env[key]);
+  }
+  for (const key of Object.keys(env)) {
+    if (/^(STRATACAT|BRANDBROWSER)_/.test(key)) delete env[key];
+  }
+  return env;
+}
+
 function fixture(fn) {
   const dir = mkdtempSync(join(tmpdir(), 'ublock-packaging-'));
   try {
@@ -40,7 +54,7 @@ function fixture(fn) {
       lock = lock.replace(new RegExp(`^${prefix}_SHA256=.*$`, 'm'), `${prefix}_SHA256="${digest(content)}"`);
     }
     writeFileSync(join(dir, 'upstream.lock'), lock);
-    const env = { ...process.env, PATH: `${join(dir, 'bin')}:${process.env.PATH}` };
+    const env = isolatedEnv(dir);
     fn(dir, env);
   } finally {
     rmSync(dir, { recursive: true, force: true });
@@ -59,6 +73,7 @@ function buildFixture(t) {
   const marker = join(binDir, 'browser', '.purgecaches');
   mkdirSync(join(binDir, 'browser'), { recursive: true });
   mkdirSync(join(dir, 'scripts'));
+  mkdirSync(join(dir, 'bin'));
   for (const file of ['build.sh', 'package.sh']) {
     copyFileSync(join(root, 'scripts', file), join(dir, 'scripts', file));
   }
@@ -67,6 +82,7 @@ function buildFixture(t) {
 repo_dir=$PWD
 build_dir="$repo_dir/build"
 obj_dir="$build_dir/obj"
+desktop_icon_sizes=(16 22 24 32 48 64 128 256)
 UBLOCK_ORIGIN_XPI='${expected.UBLOCK_ORIGIN_XPI}'
 ublock_xpi="$build_dir/$UBLOCK_ORIGIN_XPI"
 LOCALCDN_XPI='${expected.LOCALCDN_XPI}'
@@ -74,8 +90,11 @@ localcdn_xpi="$build_dir/$LOCALCDN_XPI"
 die() { printf '%s\\n' "$*" >&2; exit 1; }
 enter_source() { :; }
 require_build() { :; }
+latest_build_pointer() { printf '%s/latest-obj-dir\\n' "$build_dir"; }
 ensure_ublock_xpi() { printf '%s' '${extensions[0].content}' > "$ublock_xpi"; }
 ensure_localcdn_xpi() { printf '%s' '${extensions[1].content}' > "$localcdn_xpi"; }
+verify_ublock_xpi() { printf '%s  %s\\n' '${digest(extensions[0].content)}' "$1" | sha256sum --check --status; }
+verify_localcdn_xpi() { printf '%s  %s\\n' '${digest(extensions[1].content)}' "$1" | sha256sum --check --status; }
 install() {
     if [[ \${4-} == */distribution/extensions/* ]]; then
         command install "$@"
@@ -87,19 +106,35 @@ run_mach() {
     fi
     if [[ $* == build ]]; then
         bash -c 'printf "build %s\\n" "$MOZ_BUILD_DATE"'
+        if [[ \${FIX_BUILD_IDS:-1} == 1 ]]; then
+            printf '#define MOZ_BUILDID %s\\n' "$MOZ_BUILD_DATE" > "$obj_dir/buildid.h"
+            printf '[App]\\nBuildID=%s\\n' "$MOZ_BUILD_DATE" > "$obj_dir/dist/bin/application.ini"
+            cp -- "$BASH" "$obj_dir/dist/bin/stratacat"
+            printf '\\0%s\\0' "$MOZ_BUILD_DATE" >> "$obj_dir/dist/bin/stratacat"
+            printf '\\0%s\\0' "$MOZ_BUILD_DATE" > "$obj_dir/dist/bin/libxul.so"
+        fi
     else
+        if [[ $1 == package ]]; then
+            printf 'replaced cache' > "$ublock_xpi"
+            printf 'replaced cache' > "$localcdn_xpi"
+        fi
         printf '%s\\n' "$*"
     fi
 }
 `);
-  const env = { ...process.env, STRATACAT_PREBUILT_AGENT: '1', STRATACAT_PREBUILT_VPN_BRIDGE: '1' };
+  writeFileSync(join(dir, 'bin', 'go'), `#!/bin/bash
+while [[ "$1" != -o ]]; do shift; done
+printf 'go build %s\\n' "$3"
+cp -- "$BASH" "$2"
+`, { mode: 0o755 });
+  const env = { ...isolatedEnv(dir), STRATACAT_PREBUILT_AGENT: '1', STRATACAT_PREBUILT_VPN_BRIDGE: '1' };
   delete env.MOZ_BUILD_DATE;
   const run = (args, overrides = {}) => execFileSync('bash', args, {
     cwd: dir,
     env: { ...env, ...overrides },
     encoding: 'utf8',
   }).trim().split('\n');
-  return { dir, objDir, binDir, marker, run };
+  return { dir, objDir, binDir, marker, run, env };
 }
 
 test('lock pins the official uBlock Origin and LocalCDN releases', () => {
@@ -119,13 +154,20 @@ test('packaging scripts have valid bash syntax', () => {
   }
 });
 
+test('common.sh resolves the repository with CDPATH set', () => fixture((dir, env) => {
+  const result = bash(dirname(dir), { ...env, CDPATH: '.' }, `source "${dir.split('/').at(-1)}/scripts/common.sh"; printf '%s\\n' "$repo_dir"`);
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout.trim(), dir);
+}));
+
 test('faster builds mark the Gecko cache for purging and full builds clear the marker', t => {
-  const { marker, run } = buildFixture(t);
+  const { dir, objDir, marker, run } = buildFixture(t);
   assert.deepEqual(run(['scripts/build.sh', '--faster']), ['build faster']);
   assert.ok(existsSync(marker));
   const [build] = run(['scripts/build.sh']);
   assert.match(build, /^build [0-9]{14}$/);
   assert.equal(existsSync(marker), false);
+  assert.equal(readFileSync(join(dir, 'build/latest-obj-dir'), 'utf8').trim(), objDir);
   const buildDate = '20261205010101';
   assert.deepEqual(run(['scripts/build.sh'], { MOZ_BUILD_DATE: buildDate }), [`build ${buildDate}`]);
 });
@@ -135,7 +177,8 @@ test('packaging checks BuildIDs, installs both XPIs, and excludes the Gecko cach
   const olderId = '20261204010101';
   for (const [name, options] of Object.entries({
     'matching BuildIDs': {},
-    'application.ini fallback': { omitHeader: true },
+    'missing BuildID header': { omitHeader: true, rebuild: true },
+    'application.ini mismatch': { staleIni: true, rebuild: true },
     'cache marker': { markCache: true, rebuild: true },
     'stale executable': { staleBinary: 'stratacat', rebuild: true },
     'stale libxul with a caller-supplied build date': {
@@ -143,19 +186,24 @@ test('packaging checks BuildIDs, installs both XPIs, and excludes the Gecko cach
     },
     'missing BuildID': { omitHeader: true, omitIniId: true, rebuild: true },
     'missing BuildID files': { omitHeader: true, omitIni: true, rebuild: true },
+    'rebuild still leaves mismatched IDs': { staleIni: true, markCache: true, failRebuild: true },
+    'prebuilt flags set to zero build both helpers': { buildHelpers: true },
+    'nonexecutable prebuilt helper': { invalidHelper: true },
   })) {
     await t.test(name, t => {
-      const { dir, objDir, binDir, marker, run } = buildFixture(t);
-      const applicationIni = options.omitIniId ? '[App]\n' : `[App]\nBuildID=${buildId}\n`;
+      const { dir, objDir, binDir, marker, run, env } = buildFixture(t);
+      const applicationIni = options.omitIniId ? '[App]\n' : `[App]\nBuildID=${options.staleIni ? olderId : buildId}\n`;
       if (!options.omitIni) {
         writeFileSync(join(binDir, 'application.ini'), applicationIni);
       }
       if (!options.omitHeader) {
         writeFileSync(join(objDir, 'buildid.h'), `#define MOZ_BUILDID ${buildId}\n`);
       }
-      for (const binary of ['stratacat', 'libxul.so']) {
-        writeFileSync(join(binDir, binary), `\0${binary === options.staleBinary ? olderId : buildId}\0`);
-      }
+      const nativeElf = readFileSync('/bin/true');
+      writeFileSync(join(binDir, 'stratacat'), Buffer.concat([
+        nativeElf, Buffer.from(`\0${options.staleBinary === 'stratacat' ? olderId : buildId}\0`),
+      ]), { mode: 0o755 });
+      writeFileSync(join(binDir, 'libxul.so'), `\0${options.staleBinary === 'libxul.so' ? olderId : buildId}\0`);
       if (options.markCache) {
         writeFileSync(marker, '');
       }
@@ -176,18 +224,37 @@ test('packaging checks BuildIDs, installs both XPIs, and excludes the Gecko cach
         existsSync(svgSource) ? readFileSync(svgSource) : '<svg xmlns="http://www.w3.org/2000/svg"/>',
       );
       mkdirSync(join(dir, 'build', 'bin'));
-      for (const binary of ['stratacat-agent', 'stratacat-vpn-bridge']) {
-        writeFileSync(join(dir, 'build', 'bin', binary), '');
+      if (!options.buildHelpers) {
+        for (const binary of ['stratacat-agent', 'stratacat-vpn-bridge']) {
+          writeFileSync(join(dir, 'build', 'bin', binary), nativeElf, { mode: options.invalidHelper ? 0o644 : 0o755 });
+        }
       }
       const payload = join(dir, 'payload');
       const app = join(payload, 'stratacat');
       mkdirSync(join(app, 'browser'), { recursive: true });
       writeFileSync(join(app, 'application.ini'), applicationIni);
+      writeFileSync(join(app, 'stratacat'), nativeElf, { mode: 0o755 });
       writeFileSync(join(app, 'browser', '.purgecaches'), '');
       const inputTarball = join(objDir, 'dist', 'stratacat-fixture.tar.xz');
       execFileSync('tar', ['-cJf', inputTarball, '-C', payload, 'stratacat']);
 
       const overrides = options.buildDate ? { MOZ_BUILD_DATE: options.buildDate } : {};
+      if (options.failRebuild || options.invalidHelper) {
+        const result = bash(dir, { ...env, FIX_BUILD_IDS: '0' }, 'bash scripts/package.sh');
+        assert.notEqual(result.status, 0, result.stderr);
+        if (options.failRebuild) {
+          assert.match(result.stderr, /BuildID mismatch after rebuilding/);
+          assert.doesNotMatch(result.stdout, /^package$/m);
+          assert.ok(existsSync(marker));
+        } else {
+          assert.match(result.stderr, /must be an executable ELF/);
+        }
+        assert.equal(existsSync(join(dir, 'dist/SHA256SUMS')), false);
+        return;
+      }
+      if (options.buildHelpers) {
+        Object.assign(overrides, { STRATACAT_PREBUILT_AGENT: '0', STRATACAT_PREBUILT_VPN_BRIDGE: '0' });
+      }
       const output = run(['scripts/package.sh'], overrides);
       const artifact = output.pop();
       if (options.rebuild) {
@@ -198,7 +265,9 @@ test('packaging checks BuildIDs, installs both XPIs, and excludes the Gecko cach
           assert.match(build, /^build [0-9]{14}$/);
         }
       }
-      assert.deepEqual(output, ['package']);
+      assert.deepEqual(output, options.buildHelpers
+        ? ['package', 'go build ./cmd/brandbrowser-vpn-bridge', 'go build ./cmd/brandbrowser-agent']
+        : ['package']);
       assert.equal(existsSync(marker), false);
       const files = execFileSync('tar', ['-tJf', artifact], { encoding: 'utf8' }).trim().split('\n');
       assert.ok(files.includes('stratacat/application.ini'));

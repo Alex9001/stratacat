@@ -82,6 +82,16 @@ func (f *fakeController) StopTunnel(_ context.Context, id string) (Tunnel, error
 	return tunnel, nil
 }
 
+func (f *fakeController) DeleteTunnel(_ context.Context, id string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if _, ok := f.tunnels[id]; !ok {
+		return ErrNotFound
+	}
+	delete(f.tunnels, id)
+	return nil
+}
+
 func (f *fakeController) TunnelStatus(_ context.Context, id string) (Tunnel, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -208,6 +218,15 @@ func TestControlServerTunnelLifecycleEndpoints(t *testing.T) {
 	if status != http.StatusOK || !strings.Contains(string(body), `"state":"running"`) {
 		t.Fatalf("action start response = %d %s", status, body)
 	}
+	status, body = doJSON(t, client, http.MethodDelete, "/tunnels/vpn2", nil, testToken)
+	if status != http.StatusNoContent {
+		t.Fatalf("delete: %d %s", status, body)
+	}
+	status, _ = doJSON(t, client, http.MethodGet, "/tunnels/vpn2", nil, testToken)
+	if status != http.StatusNotFound {
+		t.Fatalf("status after delete: %d", status)
+	}
+
 }
 
 func TestControlServerValidateEndpoint(t *testing.T) {
@@ -337,7 +356,12 @@ func TestRemoveStaleUnixSocketReturnsEarlyWhenProbeCannotSeePath(t *testing.T) {
 		}
 		return nil, &os.SyscallError{Syscall: "connect", Err: syscall.ENOENT}
 	}
-	if err := removeStaleUnixSocketWithDial(path, dial); err != nil {
+	parent, err := openDirectory(filepath.Dir(path), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer parent.file.Close()
+	if err := removeStaleUnixSocketWithDial(parent, path, dial); err != nil {
 		t.Fatal(err)
 	}
 	current, err := os.Lstat(path)
@@ -353,7 +377,7 @@ func TestListenUnix0600RefusesActiveSocket(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	listener, _, _, err := listenUnix0600(path)
+	listener, err := listenUnix0600(path)
 	if err == nil {
 		listener.Close()
 		t.Fatal("replacing an active UNIX socket unexpectedly succeeded")
@@ -390,7 +414,7 @@ func TestListenUnix0600PreservesNonSockets(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			listener, _, _, err := listenUnix0600(path)
+			listener, err := listenUnix0600(path)
 			if err == nil {
 				listener.Close()
 				t.Fatal("replacing a non-socket unexpectedly succeeded")
@@ -494,5 +518,29 @@ func TestControlServerRejectsNonLoopbackTCP(t *testing.T) {
 	}
 	if err := server.Start(); err == nil {
 		t.Fatal("non-loopback bind unexpectedly succeeded")
+	}
+}
+
+func TestJSONEnvelopeLimit(t *testing.T) {
+	handler := controlHandler(t)
+	const prefix = `{"config":"`
+	const suffix = `"}`
+	payload := strings.Repeat("x", (2<<20)-len(prefix)-len(suffix))
+	body := prefix + payload + suffix
+	for _, tc := range []struct {
+		body string
+		want int
+	}{
+		{body, http.StatusOK},
+		{body + " ", http.StatusRequestEntityTooLarge},
+		{prefix + payload + "x" + suffix, http.StatusRequestEntityTooLarge},
+	} {
+		req := httptest.NewRequest(http.MethodPost, "/validate", strings.NewReader(tc.body))
+		req.Header.Set("Authorization", "Bearer "+testToken)
+		response := httptest.NewRecorder()
+		handler.ServeHTTP(response, req)
+		if response.Code != tc.want {
+			t.Errorf("%d byte envelope: HTTP %d, want %d", len(tc.body), response.Code, tc.want)
+		}
 	}
 }

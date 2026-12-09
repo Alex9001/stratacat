@@ -207,7 +207,7 @@ func TestWriteFileUses0600(t *testing.T) {
 
 func TestSupervisorFailsClosedWhenBinaryMissing(t *testing.T) {
 	missing := filepath.Join(t.TempDir(), "definitely-not-wireproxy")
-	sup := NewSupervisor(missing, filepath.Join(t.TempDir(), "config.conf"))
+	sup := NewSupervisor(missing, filepath.Join(t.TempDir(), "config.conf"), "127.0.0.1:1234")
 	if err := sup.Start(context.Background()); err == nil {
 		t.Fatal("Start unexpectedly succeeded")
 	}

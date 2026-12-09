@@ -16,6 +16,7 @@ const (
 
 func Command(ctx context.Context, binary string, args ...string) *exec.Cmd {
 	cmd := exec.CommandContext(ctx, binary, args...)
+	bindToParent(cmd)
 	cmd.Env = slices.DeleteFunc(cmd.Environ(), func(entry string) bool {
 		key, _, _ := strings.Cut(entry, "=")
 		return strings.EqualFold(key, ControlTokenEnv) || strings.EqualFold(key, legacyControlTokenEnv)

@@ -64,14 +64,16 @@
    BrowserSearchTelemetry:
      "moz-src:///browser/components/search/BrowserSearchTelemetry.sys.mjs",
    BrowserUtils: "resource://gre/modules/BrowserUtils.sys.mjs",
-@@ -2909,6 +2912,14 @@
+@@ -2909,6 +2912,16 @@
     */
    showAndFormatVisualSearchContextItem() {
      let menuitem = this.window.document.getElementById("context-visual-search");
 +    if (
 +      this.onImage &&
 +      lazy.BrandWindowController.forWindow(this.window)?.chromeReady &&
-+      lazy.BrandImageSearch.getEnabledServices().length
++      [this.imageInfo?.currentSrc, this.mediaURL].some(url =>
++        lazy.BrandImageSearch.canSearchImageUrl(url)
++      )
 +    ) {
 +      menuitem.hidden = true;
 +      return;

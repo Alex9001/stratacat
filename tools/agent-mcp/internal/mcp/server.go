@@ -81,9 +81,15 @@ func Serve(ctx context.Context, in io.Reader, out io.Writer, opts Options) (err 
 		}
 		readErr <- scanner.Err()
 	}()
-	replies := make(chan response)
+	type completedCall struct {
+		reply response
+		slots chan struct{}
+	}
+	replies := make(chan completedCall)
 	encoder := json.NewEncoder(out)
 	var drain <-chan time.Time
+	general := make(chan struct{}, 16)
+	control := make(chan struct{}, 4)
 	pending := 0
 	for {
 		select {
@@ -101,8 +107,9 @@ func Serve(ctx context.Context, in io.Reader, out io.Writer, opts Options) (err 
 			timer := time.NewTimer(time.Second)
 			defer timer.Stop()
 			drain = timer.C
-		case reply := <-replies:
-			if err := encoder.Encode(reply); err != nil {
+		case call := <-replies:
+			<-call.slots
+			if err := encoder.Encode(call.reply); err != nil {
 				return err
 			}
 			pending--
@@ -122,11 +129,27 @@ func Serve(ctx context.Context, in io.Reader, out io.Writer, opts Options) (err 
 				continue
 			}
 			if req.Method == "tools/call" {
+				var params struct {
+					Name string `json:"name"`
+				}
+				json.Unmarshal(req.Params, &params)
+				slots := general
+				if params.Name == "session_stop" || params.Name == "handle_dialog" {
+					slots = control
+				}
+				select {
+				case slots <- struct{}{}:
+				default:
+					if err := encoder.Encode(failure(req.ID, -32000, "Too many concurrent tool calls")); err != nil {
+						return err
+					}
+					continue
+				}
 				pending++
 				go func(req request) {
 					reply := callTool(ctx, s, req)
 					select {
-					case replies <- reply:
+					case replies <- completedCall{reply, slots}:
 					case <-ctx.Done():
 					}
 				}(req)
@@ -209,7 +232,7 @@ func callTool(ctx context.Context, s *session, req request) response {
 	if params.Args == nil {
 		params.Args = make(map[string]json.RawMessage)
 	}
-	ctx, cancel := context.WithTimeout(ctx, browser.CallTimeout(params.Args))
+	ctx, cancel := browser.PrepareCall(ctx, tool.Method, params.Args)
 	defer cancel()
 	result, err := s.call(ctx, tool, params.Args)
 	if err != nil {
