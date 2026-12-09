@@ -9,7 +9,7 @@ diff --git a/browser/themes/BuiltInThemeConfig.sys.mjs b/browser/themes/BuiltInT
 +  [
 +    "cyber-brand@cyberbrand.net",
 +    {
-+      version: "1.0.0",
++      version: "1.1.0",
 +      path: "resource://builtin-themes/cyberbrand/",
 +    },
 +  ],
@@ -61,3 +61,20 @@ diff --git a/toolkit/mozapps/extensions/test/browser/browser_verify_l10n_strings
      for (let prop of ["name", "description"]) {
        let defaultFluentId = `extension-${l10nId}-${prop}`;
        let fluentId =
+diff --git a/toolkit/components/extensions/parent/ext-theme.js b/toolkit/components/extensions/parent/ext-theme.js
+--- a/toolkit/components/extensions/parent/ext-theme.js
++++ b/toolkit/components/extensions/parent/ext-theme.js
+@@ -56,7 +56,12 @@
+     if (
+-      startupData?.lwtData?.dataVersion == LightweightThemeManager.DATA_VERSION
++      startupData?.lwtData?.dataVersion ==
++        LightweightThemeManager.DATA_VERSION &&
++      (!startupData.lwtData.theme?.version ||
++        startupData.lwtData.theme.version == extension.version) &&
++      (!startupData.lwtData.darkTheme?.version ||
++        startupData.lwtData.darkTheme.version == extension.version)
+     ) {
+       // Parsed theme from a previous load() already available in startupData
+       // of parsed theme. We assume that reparsing the theme will yield the same
+       // result as long as DATA_VERSION matches, and therefore reuse the value
+       // of startupData.

@@ -1545,7 +1545,7 @@ index 80722b9..32fe237 100644
  }
  
  /* Bug 2002963 - payments and addresses are in a groupbox together, but they probably shouldn't be */
-@@ -1683,3 +1684,128 @@ setting-pane[onsearchpane] {
+@@ -1683,3 +1684,158 @@ setting-pane[onsearchpane] {
      grid-template-columns: 1fr;
    }
  }
@@ -1566,7 +1566,7 @@ index 80722b9..32fe237 100644
 +  color: var(--text-color);
 +  background: var(--background-color-box);
 +  border: 1px solid var(--border-color);
-+  border-radius: var(--border-radius-medium);
++  border-radius: 0;
 +  padding: var(--space-small) var(--space-medium);
 +}
 +
@@ -1593,7 +1593,7 @@ index 80722b9..32fe237 100644
 +
 +.brandbrowser-brand-dot {
 +  background: var(--text-color-deemphasized);
-+  border-radius: 50%;
++  border-radius: 0;
 +  inline-size: .75rem;
 +  block-size: .75rem;
 +  border: 1px solid var(--border-color);
@@ -1612,7 +1612,7 @@ index 80722b9..32fe237 100644
 +
 +.brandbrowser-brand-pill {
 +  border: 1px solid var(--border-color);
-+  border-radius: 1em;
++  border-radius: 0;
 +  padding-inline: var(--space-small);
 +  font-size: var(--font-size-small);
 +}
@@ -1673,4 +1673,34 @@ index 80722b9..32fe237 100644
 +
 +:is(#brandbrowser-settings-brand-bar, #brandbrowser-privacy-card, #brandbrowser-image-search-card) [role="status"]:empty {
 +  display: none;
++}
++
++:root {
++  --border-radius-xsmall: 0px;
++  --border-radius-small: 0px;
++  --border-radius-medium: 0px;
++  --border-radius-large: 0px;
++  --border-radius-xlarge: 0px;
++  --border-radius-xxlarge: 0px;
++  --border-radius-circle: 0px;
++  --button-border-radius: 0px;
++  --card-border-radius: 0px;
++  --checkbox-border-radius: 0px;
++  --input-text-border-radius: 0px;
++  --panel-border-radius: 0px;
++  --menuitem-border-radius: 0px;
++}
++
++button,
++input,
++select,
++textarea,
++menulist,
++card,
++moz-card,
++.card,
++.category,
++#categories > .category,
++.navigation {
++  border-radius: 0;
 +}

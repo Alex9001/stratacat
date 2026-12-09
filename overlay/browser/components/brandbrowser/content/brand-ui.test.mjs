@@ -1772,8 +1772,10 @@ test("Brand Browser chrome uses sidebar theme tokens, tinting, and hidden stock 
   assert.match(css, /:root\[brandbrowser-active\]\[brandbrowser-tint-chrome\]\s+#tabbrowser-tabs\s+\.tab-background\[selected\],/);
   const selectedTabRule = extractRuleBody(/:root\[brandbrowser-active\]\[brandbrowser-tint-chrome\]\s+#tabbrowser-tabs\s+\.tab-background\[selected\],\s*:root\[brandbrowser-active\]\[brandbrowser-tint-chrome\]\s+#tabbrowser-tabs\s+\.tabbrowser-tab\[selected\]\s+\.tab-background\s*\{/);
   assert.match(selectedTabRule, /background-color:.*var\(--brandbrowser-tint-ink\)/);
-  assert.match(selectedTabRule, /border-color:\s*var\(--brandbrowser-accent\);/);
-  assert.match(selectedTabRule, /outline-color:\s*var\(--brandbrowser-accent\);/);
+  assert.match(selectedTabRule, /background-image:\s*linear-gradient\(transparent,/);
+  assert.doesNotMatch(selectedTabRule, /border-color:\s*var\(--brandbrowser-accent\)/);
+  assert.doesNotMatch(selectedTabRule, /outline-color:\s*var\(--brandbrowser-accent\)/);
+  assert.doesNotMatch(selectedTabRule, /box-shadow:\s*inset/);
   const navBarRule = extractRuleBody(/:root\[brandbrowser-active\]\[brandbrowser-tint-chrome\]\s+#nav-bar\s*\{/);
   assert.match(navBarRule, /background-image:\s*linear-gradient\(/);
   assert.doesNotMatch(navBarRule, /backdrop-filter/);
@@ -1784,12 +1786,17 @@ test("Brand Browser chrome uses sidebar theme tokens, tinting, and hidden stock 
   assert.match(agentBorderRule, /border-radius:\s*inherit/);
   assert.match(agentBorderRule, /box-shadow:.*var\(--brandbrowser-agent-glow\)/);
   const urlbarFocusRule = extractRuleBody(/:root\[brandbrowser-active\]\[brandbrowser-tint-chrome\]\s+#urlbar\[focused\]\s+#urlbar-background\s*\{/);
+  assert.match(urlbarFocusRule, /border-color:\s*var\(--brandbrowser-accent\)\s*!important;/);
   assert.match(urlbarFocusRule, /outline-color:\s*var\(--brandbrowser-accent\);/);
   assert.match(urlbarFocusRule, /--focus-outline-color:\s*var\(--brandbrowser-accent\);/);
+  assert.match(urlbarFocusRule, /box-shadow:\s*inset 0 0 0 1px var\(--brandbrowser-accent\);/);
+  assert.doesNotMatch(urlbarFocusRule, /18px/);
 
   const forcedColors = css.slice(css.indexOf("@media (forced-colors: active)"));
   assert.match(forcedColors, /#tabbrowser-tabs\s+\.tab-background\[selected\]/);
+  assert.match(forcedColors, /outline:\s*2px solid Highlight/);
   assert.match(forcedColors, /#urlbar-background\s*\{\s*background-color:\s*Field\s*!important;\s*background-image:\s*none\s*!important;\s*color:\s*FieldText;/);
+  assert.doesNotMatch(css, /inset 0 -2px var\(--brandbrowser-accent\)/);
 
   const bottomTabsRule = extractRuleBody(/@media -moz-pref\('brandbrowser\.tabsOnBottom'\)\s*\{/);
   for (const [selector, order] of [
@@ -1809,6 +1816,133 @@ test("Brand Browser chrome uses sidebar theme tokens, tinting, and hidden stock 
   assert.match(css, /\.brandbrowser-drawer\s+\.brandbrowser-library-row\s*\{[^}]*background-color:\s*var\(--brandbrowser-surface\)\s*;/);
   assert.doesNotMatch(css, /image\(var\(--/);
   assert.doesNotMatch(css, /#(?:e9e9ef|202129)\b/i);
+});
+
+test("chrome surfaces are rectangular and the bottom tab bar stays flush", () => {
+  const css = readFileSync(path.join(CONTENT_DIR, "brandbrowser.css"), "utf8");
+  const root = css.match(/:root\s*\{([\s\S]*?)\n\}/)?.[1];
+  assert.ok(root, "root token block");
+  for (const token of [
+    "--border-radius-xsmall",
+    "--border-radius-small",
+    "--border-radius-medium",
+    "--border-radius-large",
+    "--border-radius-xlarge",
+    "--border-radius-xxlarge",
+    "--button-border-radius",
+    "--card-border-radius",
+    "--checkbox-border-radius",
+    "--input-text-border-radius",
+    "--panel-border-radius",
+    "--panel-menuitem-border-radius",
+    "--menuitem-border-radius",
+    "--toolbarbutton-border-radius",
+    "--tab-border-radius",
+    "--urlbar-border-radius",
+    "--urlbar-inner-border-radius",
+    "--urlbar-background-border-radius",
+    "--urlbar-icon-border-radius",
+    "--urlbarview-border-radius",
+    "--arrowpanel-border-radius",
+    "--chrome-block-radius",
+    "--brandbrowser-button-radius",
+    "--tab-block-margin",
+    "--tab-overflow-clip-margin",
+  ]) {
+    assert.match(root, new RegExp(`${token}:\\s*0px;`), token);
+  }
+  for (const token of [
+    "--tab-selected-shadow:\\s*none;",
+    "--tab-outline:\\s*none;",
+    "--tab-outline-color:\\s*transparent;",
+    "--tab-hover-outline-color:\\s*transparent;",
+    "--tab-selected-outline-color:\\s*transparent;",
+  ]) {
+    assert.match(root, new RegExp(token), token);
+  }
+
+  const rectangular = css.slice(css.indexOf(".urlbar,\n.urlbar-background,"), css.indexOf("#firefox-view-button"));
+  assert.match(rectangular, /border-radius:\s*0 !important;/);
+  for (const selector of [
+    ".urlbar,",
+    ".urlbar-background,",
+    ".urlbar-input-container,",
+    "#urlbar,",
+    "#urlbar-background,",
+    "#urlbar-input-container,",
+    ".urlbarView,",
+    ".urlbarView-row,",
+    ".urlbarView-row-inner,",
+    ".urlbarView-button,",
+    "#urlbar-search-mode-indicator,",
+    ".searchmode-switcher,",
+    ".searchmode-switcher-chicklet,",
+    "#identity-box,",
+    ".identity-box-button,",
+    "#tracking-protection-icon-container,",
+    ".urlbar-page-action,",
+    "#page-action-buttons > *,",
+    "#searchbar,",
+    "#searchbar-new,",
+    ".searchbar-textbox,",
+    "#search-container,",
+    ".search-panel-one-offs,",
+    ".searchbar-engine-one-off-item,",
+    ".toolbarbutton-1,",
+    ".toolbarbutton-1 > .toolbarbutton-icon,",
+    ".toolbarbutton-1 > .toolbarbutton-badge-stack,",
+    "#PersonalToolbar .bookmark-item,",
+    "#brandbrowser-agent-share-button,",
+    ".tab-close-button,",
+    ".tab-audio-button,",
+    "panel,",
+    "menupopup,",
+    "menuitem,",
+    "\nmenu,",
+    "findbar,",
+    ".findbar-textbox,",
+    ".findbar-button,",
+    ".infobar,",
+    "notification-message,",
+    ".brandbrowser-rail-brand,",
+    ".brandbrowser-rail-action,",
+    ".brandbrowser-rail-brand[aria-current='true']::before,",
+    ".brandbrowser-rail-brand[data-drop]::after,",
+    ".brandbrowser-avatar,",
+    ".brandbrowser-badge,",
+    ".tabbrowser-tab[brand-agent-state] .tab-content::after,",
+    ".brandbrowser-dialog,",
+    ".brandbrowser-fieldset,",
+    ".brandbrowser-dialog :is(input, select, textarea, button),",
+    ".brandbrowser-drawer :is(input, select, textarea, button),",
+    ".brandbrowser-swatch,",
+    ".brandbrowser-agent-pill,",
+    ".brandbrowser-agent-watch-frame {",
+  ]) {
+    assert.ok(rectangular.includes(selector), selector);
+  }
+
+  assert.match(
+    css,
+    /#tabbrowser-tabs\[orient='horizontal'\]::before,\s*#tabbrowser-tabs\[orient='horizontal'\]::after\s*\{\s*display:\s*none !important;\s*content:\s*none !important;\s*border:\s*0 !important;\s*padding:\s*0 !important;\s*margin:\s*0 !important;/
+  );
+  assert.match(
+    css,
+    /#TabsToolbar,\s*#TabsToolbar > \.toolbar-items,\s*#TabsToolbar-customization-target,\s*#tabbrowser-tabs\[orient='horizontal'\],\s*#tabbrowser-arrowscrollbox\s*\{[^}]*padding-inline:\s*0 !important;[^}]*margin-inline:\s*0 !important;[^}]*border-inline:\s*0 !important;/
+  );
+  assert.match(css, /@media -moz-pref\('brandbrowser\.tabsOnBottom'\)\s*\{[\s\S]*#TabsToolbar > \.titlebar-spacer\s*\{\s*display:\s*none !important;/);
+  assert.match(
+    css,
+    /#tabbrowser-tabs\[orient='horizontal'\] \.tabbrowser-tab:not\(\[brand-hidden='true'\]\) ~ \.tabbrowser-tab:not\(\[brand-hidden='true'\]\) > \.tab-stack > \.tab-background\s*\{\s*border-inline-start:\s*1px solid color-mix\(in srgb, currentColor 14%, transparent\) !important;/
+  );
+  const tabsToolbar = css.match(/#TabsToolbar\s*\{\s*--tab-selected-shadow:\s*none;[\s\S]*?\}/)?.[0];
+  assert.ok(tabsToolbar);
+  assert.match(tabsToolbar, /background-color:\s*light-dark\(rgb\(0 0 0 \/ 6%\), rgb\(0 0 0 \/ 26%\)\);/);
+  assert.match(tabsToolbar, /border-block-start:\s*1px solid color-mix\(in srgb, currentColor 16%, transparent\);/);
+  assert.match(tabsToolbar, /border-block-end:\s*1px solid color-mix\(in srgb, currentColor 16%, transparent\);/);
+  assert.match(tabsToolbar, /box-shadow:\s*none !important;/);
+  assert.match(css, /\.tabbrowser-tab\[brand-agent-state\] > \.tab-stack > \.tab-background::after\s*\{[^}]*border-radius:\s*inherit/);
+  assert.match(css, /\.tabbrowser-tab\[brand-agent-state\] \.tab-content::after\s*\{[^}]*border-radius:\s*0/);
 });
 
 test("the bookmarks toolbar gives the search bar a bounded width at the end", () => {
@@ -1831,7 +1965,11 @@ test("tabs are square and stock sidebar and Picture-in-Picture controls are hidd
   const css = readFileSync(path.join(CONTENT_DIR, "brandbrowser.css"), "utf8");
   assert.match(css, /#tabbrowser-tabs \.tabbrowser-tab,\s*#tabbrowser-tabs \.tab-background\s*\{\s*border-radius:\s*0 !important;\s*margin:\s*0 !important;\s*box-shadow:\s*none !important;/);
   assert.match(css, /#tabbrowser-tabs \.tabbrowser-tab\s*\{\s*padding-inline:\s*0 !important;/);
-  assert.match(css, /#tabs-newtab-button,\s*#TabsToolbar \.toolbarbutton-1 > \.toolbarbutton-icon\s*\{\s*border-radius:\s*0 !important;\s*padding:\s*0 !important;\s*margin:\s*0 !important;/);
+  assert.match(css, /#tabs-newtab-button,\s*#TabsToolbar #new-tab-button\s*\{\s*border-radius:\s*0 !important;\s*padding:\s*0 !important;\s*margin:\s*0 !important;\s*align-self:\s*stretch;/);
+  assert.match(
+    css,
+    /#TabsToolbar \.toolbarbutton-1 > \.toolbarbutton-icon\s*\{\s*border-radius:\s*0 !important;\s*box-sizing:\s*border-box !important;\s*width:\s*28px !important;\s*height:\s*var\(--tab-min-height,\s*29px\) !important;\s*padding:\s*calc\(\(var\(--tab-min-height,\s*29px\) - 14px\) \/ 2\) 7px !important;\s*margin:\s*0 !important;/
+  );
   const hiddenIds = css.match(/((?:#[\w-]+,\s*)*#context-video-pictureinpicture)\s*\{\s*display:\s*none !important;/)?.[1];
   assert.deepEqual(hiddenIds?.split(/,\s*/), [
     "#sidebar-button",

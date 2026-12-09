@@ -454,8 +454,41 @@ add_task(async function test_image_search_context_menu_toolbar_tabs_and_disabled
     is(tabBgStyle.borderTopRightRadius, "0px", "Tab top-right corner is square (0px)");
     is(tabBgStyle.marginTop, "0px", "Tab top margin is 0px");
     is(tabBgStyle.marginBottom, "0px", "Tab bottom margin is 0px");
+    const tabsBeforeStyle = getComputedStyle(document.getElementById("tabbrowser-tabs"), "::before");
+    is(tabsBeforeStyle.display, "none", "No hidden-button divider or left padding before leftmost tab");
+    const tabsToolbarStyle = getComputedStyle(document.getElementById("TabsToolbar"));
+    is(tabsToolbarStyle.boxShadow, "none", "TabsToolbar sits contained with no popping box-shadow");
+    const visibleTabs = Array.from(gBrowser.tabs).filter(t => t.getAttribute("brand-hidden") !== "true");
+    if (visibleTabs.length) {
+      is(
+        getComputedStyle(visibleTabs[0].querySelector(".tab-background")).borderLeftWidth,
+        "0px",
+        "Very leftmost visible tab has zero left border",
+      );
+      is(
+        getComputedStyle(visibleTabs.at(-1).querySelector(".tab-background")).borderRightWidth,
+        "0px",
+        "Very rightmost visible tab has zero right border",
+      );
+    }
+    const newTabIcon = document.querySelector("#tabs-newtab-button > .toolbarbutton-icon");
+    if (newTabIcon) {
+      const iconStyle = getComputedStyle(newTabIcon);
+      is(iconStyle.borderTopLeftRadius, "0px", "New tab button icon is square");
+      is(iconStyle.width, "28px", "New tab button icon box stays compact (28px)");
+      is(iconStyle.paddingLeft, "7px", "New tab button icon keeps inner padding so + glyph stays compact");
+    }
 
-    // 3. Verify Search Bar placed in Bookmarks Toolbar is right-confined and bounded.
+    // 2b. Verify rectangular chrome across address bar and Brand bar.
+    const urlbarBgEl = document.querySelector("#urlbar > .urlbar-background, #urlbar-background");
+    ok(urlbarBgEl, "Address bar background element exists");
+    is(getComputedStyle(urlbarBgEl).borderTopLeftRadius, "0px", "Address bar background has square corners (0px)");
+    const brandAvatar = document.querySelector("#brandbrowser-rail .brandbrowser-avatar");
+    if (brandAvatar) {
+      is(getComputedStyle(brandAvatar).borderTopLeftRadius, "0px", "Brand bar avatar is a clean rectangle (0px)");
+    }
+
+    // 3. Verify Search Bar placed in Bookmarks Toolbar is right-confined, bounded, and rectangular.
     await SpecialPowers.pushPrefEnv({
       set: [["browser.toolbars.bookmarks.visibility", "always"]],
     });
@@ -469,6 +502,10 @@ add_task(async function test_image_search_context_menu_toolbar_tabs_and_disabled
     is(searchStyle.flexGrow, "0", "Search container in Bookmarks Toolbar does not flex-grow");
     const maxW = parseFloat(searchStyle.maxWidth);
     ok(maxW > 0 && maxW <= 260, `Search container max-width is confined (${searchStyle.maxWidth})`);
+    const searchBox = searchContainer.querySelector("#searchbar, #searchbar-new .urlbar-background, .urlbar-background");
+    if (searchBox) {
+      is(getComputedStyle(searchBox).borderTopLeftRadius, "0px", "Search bar has square corners (0px)");
+    }
 
     // 4. Verify right-click Image Search context menu (single service -> direct item; 2+ -> submenu).
     imageSearch.resetDefaults();

@@ -327,6 +327,11 @@ add_task(async function cyberBrandStudioIsRegisteredAsDefaultUnlockedTheme() {
     await glue._ensureDefaultTheme();
     is(addon.isActive, true, "CYBER BRAND Studio activates from default theme");
     is(
+      addon.version,
+      "1.1.0",
+      "The active CYBER BRAND Studio add-on is version 1.1.0",
+    );
+    is(
       Services.prefs.getBoolPref("brandbrowser.defaultThemeApplied", false),
       true,
       "brandbrowser.defaultThemeApplied is recorded after activation",
@@ -334,6 +339,37 @@ add_task(async function cyberBrandStudioIsRegisteredAsDefaultUnlockedTheme() {
     await BrowserTestUtils.waitForCondition(
       () => document.documentElement.hasAttribute("brandbrowser-tint-chrome"),
       "CYBER BRAND Studio enables dynamic brand chrome tinting",
+    );
+    const { LightweightThemeManager } = ChromeUtils.importESModule(
+      "resource://gre/modules/LightweightThemeManager.sys.mjs",
+    );
+    const sameColor = (actual, expected) => {
+      if (!actual) {
+        return false;
+      }
+      const a = InspectorUtils.colorToRGBA(actual);
+      const b = InspectorUtils.colorToRGBA(expected);
+      return Boolean(a && b && a.r === b.r && a.g === b.g && a.b === b.b && a.a === b.a);
+    };
+    await BrowserTestUtils.waitForCondition(() => {
+      const themeData = LightweightThemeManager.themeData;
+      return (
+        themeData?.theme?.version === "1.1.0" &&
+        themeData?.darkTheme?.version === "1.1.0" &&
+        sameColor(themeData?.theme?.accentcolor, "#f3f2f7") &&
+        sameColor(themeData?.darkTheme?.accentcolor, "#111015")
+      );
+    }, "CYBER BRAND Studio 1.1.0 loads obsidian and pearl frames");
+    const themeData = LightweightThemeManager.themeData;
+    is(themeData.theme.version, "1.1.0", "Loaded light theme data is version 1.1.0");
+    is(themeData.darkTheme.version, "1.1.0", "Loaded dark theme data is version 1.1.0");
+    ok(
+      sameColor(themeData.theme.accentcolor, "#f3f2f7"),
+      `The light frame is pearl #f3f2f7 rather than the stale 1.0.0 neon theme (got ${themeData.theme.accentcolor})`,
+    );
+    ok(
+      sameColor(themeData.darkTheme.accentcolor, "#111015"),
+      `The dark frame is obsidian #111015 rather than the stale 1.0.0 neon theme (got ${themeData.darkTheme.accentcolor})`,
     );
     ok(
       document.documentElement.hasAttribute("brandbrowser-tint-chrome"),
@@ -376,7 +412,7 @@ add_task(async function cyberBrandStudioIsRegisteredAsDefaultUnlockedTheme() {
     "CYBER BRAND Studio is registered as a built-in theme",
   );
   const themeInfo = BuiltInThemeConfig.get("cyber-brand@cyberbrand.net");
-  is(themeInfo.version, "1.0.0", "CYBER BRAND Studio has the expected version");
+  is(themeInfo.version, "1.1.0", "CYBER BRAND Studio has the expected version");
   is(
     themeInfo.path,
     "resource://builtin-themes/cyberbrand/",
