@@ -6,6 +6,12 @@ source "$(dirname -- "${BASH_SOURCE[0]}")/common.sh"
 
 enter_source
 require_build
+test_xdg_dir=$(mktemp -d)
+trap 'rm -rf -- "$test_xdg_dir"' EXIT
+export XDG_CONFIG_HOME="$test_xdg_dir/config"
+export XDG_CACHE_HOME="$test_xdg_dir/cache"
+mkdir -- "$XDG_CONFIG_HOME" "$XDG_CACHE_HOME"
+
 if (( $# > 0 )); then
     run_mach test "$@"
 else

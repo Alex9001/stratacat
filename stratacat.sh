@@ -192,7 +192,8 @@ rebind_migrated_profiles_ini() {
 
     rm -f -- "$installs_ini"
 
-    local tmp_ini="$root/.profiles.ini.migrating.$$"
+    local tmp_ini
+    tmp_ini=$(mktemp "$root/.profiles.ini.migrating.XXXXXXXX")
     local -a sec_lines=()
     local sec_path= sec_rel=1 default_dir=
     flush_profile_section() {
@@ -221,7 +222,6 @@ rebind_migrated_profiles_ini() {
         printf '\n' >> "$tmp_ini"
     }
 
-    : > "$tmp_ini"
     section=
     sec_lines=()
     sec_path=
@@ -254,35 +254,78 @@ rebind_migrated_profiles_ini() {
     mv -fT -- "$tmp_ini" "$profiles_ini"
 
     if [[ -n "$default_dir" && -d "$default_dir" ]]; then
-        printf '[Compatibility]\nLastVersion=0\n' > "$default_dir/compatibility.ini"
+        local copied_root
+        copied_root=$(realpath -e -- "$root")
+        default_dir=$(realpath -e -- "$default_dir")
+        if [[ "$default_dir" == "$copied_root" || "$default_dir" == "$copied_root/"* ]]; then
+            printf '[Compatibility]\nLastVersion=0\n' > "$default_dir/compatibility.ini"
+        fi
     fi
 }
 
-# Copy a legacy brandbrowser profile tree to stratacat once. The original
-# directory is left in place. Stale startupCache directories are removed and
-# profiles.ini/compatibility.ini are rebound so Stratacat opens the existing
-# profile while rescanning extensions and themes.
-migrate_profile_root() {
-    local root=$1 legacy dest tmp
-    [[ -n "$root" && -d "$root/brandbrowser" && ! -e "$root/stratacat" ]] || return 0
-    legacy="$root/brandbrowser"
-    dest="$root/stratacat"
-    tmp="$root/stratacat.migrating.$$"
-    rm -rf -- "$tmp"
-    if ! cp -a -- "$legacy" "$tmp"; then
-        rm -rf -- "$tmp"
-        return 0
+# Stage a clean copy before moving the destination aside, leaving the legacy
+# tree in place. Lock the profile root to serialize concurrent launchers.
+migrate_profile_root() (
+    local root=$1 force=${2:-0} tmp previous= entry timestamp
+    [[ -n "$root" && -d "$root/brandbrowser" ]] || return 0
+    local legacy="$root/brandbrowser" dest="$root/stratacat"
+    exec 9< "$root"
+    flock -x 9
+
+    if (( ! force )); then
+        [[ ! -e "$dest/profiles.ini" ]] || return 0
+        # Only replace a directory stub during automatic migration.
+        if [[ -L "$dest" || ( -e "$dest" && ! -d "$dest" ) ]]; then
+            return 0
+        fi
+        if [[ ! -e "$legacy/profiles.ini" && -d "$dest" ]]; then
+            entry=$(find "$dest" -mindepth 1 -maxdepth 1 -print -quit)
+            [[ -z "$entry" ]] || return 0
+        fi
     fi
-    find "$tmp" \( -name compatibility.ini -o -name startupCache \) -prune -exec rm -rf -- {} +
+
+    tmp=$(mktemp -d "$root/stratacat.migrating.XXXXXXXX")
+    trap 'rm -rf -- "$tmp"' EXIT
+    cp -a -- "$legacy/." "$tmp"
+    find "$tmp" \( -name compatibility.ini -o -name startupCache -o -name lock -o -name .parentlock \) -prune -exec rm -rf -- {} +
     rebind_migrated_profiles_ini "$tmp"
-    if ! mv -T -- "$tmp" "$dest"; then
-        rm -rf -- "$tmp"
-        return 0
+
+    if [[ -e "$dest" || -L "$dest" ]]; then
+        if (( force )); then
+            timestamp=$(date +%Y%m%d-%H%M%S)
+            previous="$root/stratacat.backup.$timestamp.$$"
+        else
+            previous="$root/stratacat.stub.$$"
+        fi
+        if [[ -e "$previous" || -L "$previous" ]]; then
+            printf 'Cannot move %s aside because %s already exists.\n' "$dest" "$previous" >&2
+            return 1
+        fi
+        mv -T -- "$dest" "$previous"
     fi
-}
+
+    if ! mv -nT -- "$tmp" "$dest" || [[ -d "$tmp" ]]; then
+        if [[ -n "$previous" ]]; then
+            if ! mv -nT -- "$previous" "$dest" || [[ -e "$previous" || -L "$previous" ]]; then
+                printf 'Previous Stratacat profile remains at %s.\n' "$previous" >&2
+            fi
+        fi
+        printf 'Could not install the migrated profile at %s.\n' "$dest" >&2
+        return 1
+    fi
+    if (( force )); then
+        printf 'Migrated legacy Brand Browser profiles from %s to %s.\n' "$legacy" "$dest"
+        if [[ -n "$previous" ]]; then
+            printf 'Previous Stratacat profile backed up to %s.\n' "$previous"
+        fi
+    elif [[ -n "$previous" ]]; then
+        rm -rf -- "$previous"
+    fi
+)
 
 migrate_legacy_profiles() {
-    local arg
+    local force=$1 arg root config_root= found=0
+    shift
     for arg in "$@"; do
         case "$arg" in
             --profile|--profile=*|-profile|-profile=*)
@@ -291,17 +334,31 @@ migrate_legacy_profiles() {
         esac
     done
     if [[ -n "${XDG_CONFIG_HOME:-}" ]]; then
-        migrate_profile_root "$XDG_CONFIG_HOME/mozilla"
+        config_root="$XDG_CONFIG_HOME/mozilla"
     elif [[ -n "${HOME:-}" && -d "$HOME" ]]; then
-        migrate_profile_root "$HOME/.config/mozilla"
+        config_root="$HOME/.config/mozilla"
     fi
-    if [[ -n "${HOME:-}" && -d "$HOME" ]]; then
-        migrate_profile_root "$HOME/.mozilla"
+    local -a roots=("$config_root")
+    if [[ -n "${HOME:-}" && -d "$HOME" && ! "$HOME/.mozilla" -ef "$config_root" ]]; then
+        roots+=("$HOME/.mozilla")
+    fi
+    for root in "${roots[@]}"; do
+        if [[ -n "$root" && -d "$root/brandbrowser" ]]; then
+            migrate_profile_root "$root" "$force"
+            found=1
+        fi
+    done
+    if (( force && ! found )); then
+        printf 'No legacy Brand Browser profile directory found.\n'
     fi
 }
 
 if [[ "${1:-}" == "--install-desktop" ]]; then
     install_desktop_integration || true
+    exit 0
+fi
+if [[ "${1:-}" == "--migrate-legacy" ]]; then
+    migrate_legacy_profiles 1
     exit 0
 fi
 
@@ -348,6 +405,6 @@ if (( fresh_extract )) || [[ -n "$desktop_file" && ! -f "$desktop_file" ]] || \
     install_desktop_integration || true
 fi
 
-migrate_legacy_profiles "$@"
+migrate_legacy_profiles 0 "$@"
 
 exec "$browser_bin" "$@"

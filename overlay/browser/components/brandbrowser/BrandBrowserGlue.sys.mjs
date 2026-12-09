@@ -19,11 +19,14 @@ ChromeUtils.defineESModuleGetters(lazy, {
     "resource:///modules/brandbrowser/BrandUrlbarProvider.sys.mjs",
   BrandWindowController:
     "resource:///modules/brandbrowser/BrandWindowController.sys.mjs",
+  hydrateChromeBeforeShow:
+    "resource:///modules/brandbrowser/BrandWindowController.sys.mjs",
   BrandAgentManager:
     "resource:///modules/brandbrowser/BrandAgentManager.sys.mjs",
   BrandAgentServer:
     "resource:///modules/brandbrowser/BrandAgentServer.sys.mjs",
 });
+const beforeShowTopic = "browser-window-before-show";
 const windowTopic = "browser-delayed-startup-finished";
 const LEGACY_PREF_PREFIX = "brandbrowser.";
 const STRATACAT_PREF_PREFIX = "stratacat.";
@@ -153,6 +156,7 @@ export const BrandBrowserGlue = {
     }
     BrandTunnelManager.registerFilter();
     BrandCatalog.primeRetiredContexts();
+    Services.obs.addObserver(this, beforeShowTopic);
     Services.obs.addObserver(this, windowTopic);
     AsyncShutdown.profileChangeTeardown.addBlocker(
       "Stratacat services",
@@ -229,6 +233,9 @@ export const BrandBrowserGlue = {
     }
   },
   _migrateLegacyPrefs() {
+    this._hadLegacyThemeMigration = Services.prefs.prefHasUserValue(
+      LEGACY_PREF_PREFIX + "defaultThemeApplied",
+    );
     for (const key of MIGRATED_PREF_KEYS) {
       this._copyLegacyPref(
         LEGACY_PREF_PREFIX + key,
@@ -259,18 +266,41 @@ export const BrandBrowserGlue = {
   async _cleanupRemovedCyberBrandTheme() {
     const removedThemeId = "cyber-brand@cyberbrand.net";
     const defaultThemeId = "default-theme@mozilla.org";
-    const activeThemeId = Services.prefs.getStringPref(
+    const stratacatThemeId = "stratacat@cyberfracture.com";
+    const initializedPref = "stratacat.themeInitialized";
+    const prefs = Services.prefs;
+    await lazy.AddonManager.readyPromise;
+    const activeThemeId = prefs.getStringPref(
       "extensions.activeThemeID",
       defaultThemeId,
     );
-    await lazy.AddonManager.readyPromise;
-    if (activeThemeId === removedThemeId) {
-      await lazy.BuiltInThemes.ensureBuiltInThemes();
-      const defaultTheme = await lazy.AddonManager.getAddonByID(defaultThemeId);
-      if (defaultTheme && !defaultTheme.isActive) {
-        await defaultTheme.enable();
+    const initialized = prefs.getBoolPref(initializedPref, false);
+    if (
+      activeThemeId === removedThemeId ||
+      (!initialized &&
+        (activeThemeId === defaultThemeId ||
+          activeThemeId === stratacatThemeId ||
+          this._hadLegacyThemeMigration))
+    ) {
+      let theme = await lazy.AddonManager.getAddonByID(stratacatThemeId);
+      if (!theme) {
+        await lazy.BuiltInThemes.ensureBuiltInThemes();
+        theme = (await lazy.AddonManager.getAddonByID(stratacatThemeId)) ??
+          (await lazy.AddonManager.getAddonByID(defaultThemeId));
       }
-      Services.prefs.setStringPref("extensions.activeThemeID", defaultThemeId);
+      if (theme) {
+        if (!theme.isActive) {
+          await theme.enable();
+        }
+        const resolvedId = theme.id ??
+          (activeThemeId === removedThemeId ? defaultThemeId : stratacatThemeId);
+        if (prefs.getStringPref("extensions.activeThemeID", "") !== resolvedId) {
+          prefs.setStringPref("extensions.activeThemeID", resolvedId);
+        }
+        prefs.setBoolPref(initializedPref, true);
+      }
+    } else if (!initialized) {
+      prefs.setBoolPref(initializedPref, true);
     }
     const removedTheme = await lazy.AddonManager.getAddonByID(removedThemeId);
     if (
@@ -285,9 +315,14 @@ export const BrandBrowserGlue = {
     }
   },
   observe(win, topic) {
-    if (topic === windowTopic) {
+    if (topic === beforeShowTopic) {
+      this.onWindowBeforeShow(win);
+    } else if (topic === windowTopic) {
       this.onWindowDelayedStartup(win).catch(console.error);
     }
+  },
+  onWindowBeforeShow(win) {
+    lazy.hydrateChromeBeforeShow(win);
   },
   onWindowDelayedStartup(win) {
     if (!this._windows.has(win)) {
@@ -332,6 +367,7 @@ export const BrandBrowserGlue = {
     return (this._shutdownPromise ??= this._shutdown());
   },
   async _shutdown() {
+    Services.obs.removeObserver(this, beforeShowTopic);
     Services.obs.removeObserver(this, windowTopic);
     // Initialization can still be waiting for the browser's Places startup.
     BrandBookmarks.cancelBrowserPlacesWait();

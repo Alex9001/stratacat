@@ -426,6 +426,13 @@ class TestDocument extends TestEventTarget {
     }
     return null;
   }
+
+  querySelector(selector) {
+    const [, href] = /^link\[href="([^"]+)"\]$/.exec(selector);
+    return findElement(this.documentElement, element =>
+      element.localName === "link" && (element.getAttribute("href") ?? element.href) === href
+    );
+  }
 }
 
 const liveMutationObservers = new Set();
@@ -646,6 +653,7 @@ function createBrowserWindow({ shareControls = false } = {}) {
     return callbacks.length;
   };
   window.document = new TestDocument();
+  window.getComputedStyle = element => element.style;
   window.gBrowser = new TestBrowser(window);
   window.gURLBar = { select() {} };
   window.createImageBitmap = async () => {
@@ -915,10 +923,26 @@ function installTestGlobals() {
 installTestGlobals();
 const controllerSource = readFileSync(CONTROLLER_PATH, "utf8")
   .replace(/^import \{[^\n]+\n/gm, "")
-  .replace("export class BrandWindowController", "class BrandWindowController") +
-  "\nglobalThis.__brandUiTestModule = { BrandWindowController, initialBrands };";
+  .replace(/^export\s+/gm, "") +
+  "\nglobalThis.__brandUiTestModule = { BrandWindowController, hydrateChromeBeforeShow, initialBrands };";
 vm.runInThisContext(controllerSource, { filename: CONTROLLER_PATH });
-const { BrandWindowController, initialBrands } = globalThis.__brandUiTestModule;
+const { BrandWindowController, hydrateChromeBeforeShow, initialBrands } = globalThis.__brandUiTestModule;
+
+function loadGlue(services, modules = {}) {
+  const gluePath = path.resolve(CONTENT_DIR, "../BrandBrowserGlue.sys.mjs");
+  const source = readFileSync(gluePath, "utf8")
+    .replace(/^import\s+[\s\S]*?from\s+"[^"]+";\n/gm, "")
+    .replace(/^export\s+/gm, "");
+  return vm.runInNewContext(`${source}\nBrandBrowserGlue;`, {
+    Services: services,
+    ChromeUtils: {
+      defineESModuleGetters(target) {
+        Object.assign(target, { hydrateChromeBeforeShow, ...modules });
+      },
+    },
+    console,
+  }, { filename: gluePath });
+}
 
 function baseBrands() {
   return [
@@ -1246,7 +1270,7 @@ test("address bar profile chip shows a monogram or a 16px logo and keeps the ful
   assert.equal(icons.getAttribute("tooltiptext"), "Alpha");
   assert.equal(label.hidden, false);
   assert.equal(label.textContent, "A");
-  assert.equal(label.getAttribute("value"), "A");
+  assert.equal(label.hasAttribute("value"), false);
   assert.equal(label.classList.contains("stratacat-profile-monogram"), true);
   assert.equal(indicator.hidden, true);
   assert.equal(indicator.classList.contains("stratacat-profile-logo"), false);
@@ -1254,6 +1278,7 @@ test("address bar profile chip shows a monogram or a 16px logo and keeps the ful
   controller.activeBrand.name = "Delta Bravo";
   controller.renderChrome();
   assert.equal(label.textContent, "DB");
+  assert.equal(label.hasAttribute("value"), false);
   assert.equal(icons.getAttribute("tooltiptext"), "Delta Bravo");
 
   browser.tabContainer.addEventListener("TabSelect", () => {
@@ -1264,7 +1289,7 @@ test("address bar profile chip shows a monogram or a 16px logo and keeps the ful
   browser.tabContainer.dispatchEvent(new TestEvent("TabSelect", { target: browser.selectedTab }));
   await flushMicrotasks();
   assert.equal(label.textContent, "DB");
-  assert.equal(label.getAttribute("value"), "DB");
+  assert.equal(label.hasAttribute("value"), false);
   assert.equal(icons.getAttribute("tooltiptext"), "Delta Bravo");
 
   label.textContent = "Delta Bravo";
@@ -1312,6 +1337,12 @@ test("address bar profile chip shows a monogram or a 16px logo and keeps the ful
   }
   assert.equal(syncCount, 1, "MutationObserver sync settles in a single pass");
   assert.equal(label.textContent, "DB");
+
+  controller.activeBrand.name = "Delta Point";
+  label.setAttribute("value", "DP");
+  controller.renderChrome();
+  assert.equal(label.textContent, "DP");
+  assert.equal(label.hasAttribute("value"), false);
 
   controller.destroy();
   assert.equal(icons.hasAttribute("data-stratacat-profile"), false);
@@ -1741,6 +1772,178 @@ test("catalog palette chooses distinct studio colors and cycles by brand count",
   );
 });
 
+test("catalog rebases only profile-managed file roots and persists the migration once", async () => {
+  const { BrandCatalog: catalog } = loadCatalog();
+  const rows = [
+    {
+      id: "alpha",
+      upload_root: "/tmp/brand-catalog-test-old/brand-files/alpha/upload_root/",
+      download_root: "C:\\legacy\\brand-files\\alpha\\download_root",
+    },
+    {
+      id: "beta",
+      upload_root: "/tmp/brand-catalog-test/brand-files/beta/upload_root",
+      download_root: "/mnt/custom-downloads",
+    },
+    { id: "gamma", upload_root: "", download_root: null },
+  ];
+  const updates = [];
+  catalog._db = {
+    async execute(sql, params) {
+      if (sql.startsWith("SELECT")) {
+        return rows.map(row => ({ getResultByName: name => row[name] }));
+      }
+      assert.match(sql, /^UPDATE brands SET upload_root=:upload, download_root=:download WHERE id=:id$/);
+      const { id, upload, download } = params;
+      updates.push(id);
+      Object.assign(rows.find(row => row.id === id), { upload_root: upload, download_root: download });
+    },
+  };
+  await catalog._rebaseBrandFileRoots();
+  assert.equal(rows[0].upload_root, "/tmp/brand-catalog-test/brand-files/alpha/upload_root");
+  assert.equal(rows[0].download_root, "/tmp/brand-catalog-test/brand-files/alpha/download_root");
+  await catalog._rebaseBrandFileRoots();
+  assert.deepEqual(updates, ["alpha"]);
+});
+
+test("before-show hydration applies the saved accent synchronously to non-private windows", () => {
+  const { services } = installTestGlobals();
+  const glue = loadGlue(services);
+  globalThis.PrivateBrowsingUtils = { isWindowPrivate: window => window.isPrivate };
+  services.prefs.setStringPref("extensions.activeThemeID", "stratacat@cyberfracture.com");
+  services.prefs.setStringPref("stratacat.lastAccent", "#16877c");
+  const window = createBrowserWindow();
+  glue.observe(window, "browser-window-before-show");
+  const root = window.document.documentElement;
+  assert.equal(root.hasAttribute("brandbrowser-active"), true);
+  assert.equal(root.hasAttribute("brandbrowser-tint-chrome"), true);
+  assert.equal(root.hasAttribute("brandbrowser-ready"), false);
+  assert.equal(root.style.getPropertyValue("--brandbrowser-accent"), "#16877c");
+
+  services.prefs.setStringPref("extensions.activeThemeID", "third-party@example.com");
+  services.prefs.setStringPref("stratacat.lastAccent", "invalid");
+  glue.observe(window, "browser-window-before-show");
+  assert.equal(root.hasAttribute("brandbrowser-tint-chrome"), false);
+  assert.equal(root.style.getPropertyValue("--brandbrowser-accent"), "#7c5cff");
+
+  const throwingPrefs = {
+    getStringPref(name) {
+      if (name === "stratacat.lastAccent") {
+        throw new Error("wrong pref type");
+      }
+      return "stratacat@cyberfracture.com";
+    },
+  };
+  const fallbackGlue = loadGlue({ prefs: throwingPrefs });
+  const fallbackWindow = createBrowserWindow();
+  fallbackGlue.observe(fallbackWindow, "browser-window-before-show");
+  assert.equal(fallbackWindow.document.documentElement.hasAttribute("brandbrowser-active"), true);
+  assert.equal(fallbackWindow.document.documentElement.style.getPropertyValue("--brandbrowser-accent"), "#7c5cff");
+
+  const privateWindow = createBrowserWindow();
+  privateWindow.isPrivate = true;
+  glue.observe(privateWindow, "browser-window-before-show");
+  assert.equal(privateWindow.document.documentElement.hasAttribute("brandbrowser-active"), false);
+  assert.equal(privateWindow.document.documentElement.style.getPropertyValue("--brandbrowser-accent"), "");
+});
+
+test("controller reuses the static stylesheet and enables transitions after initial styling", async t => {
+  installTestGlobals();
+  const window = createBrowserWindow();
+  const { document } = window;
+  const link = document.createElementNS("http://www.w3.org/1999/xhtml", "link");
+  link.setAttribute("href", "chrome://browser/content/brandbrowser/brandbrowser.css");
+  document.head.append(link);
+  const controller = new BrandWindowController(window, createBackend());
+  t.after(() => controller.destroy());
+  let initialAccentApplied = false;
+  window.getComputedStyle = root => {
+    assert.equal(root.hasAttribute("brandbrowser-ready"), false);
+    assert.equal(root.style.getPropertyValue("--brandbrowser-accent"), "#7569e8");
+    initialAccentApplied = true;
+    return root.style;
+  };
+  await controller.init();
+  assert.equal(initialAccentApplied, true);
+  assert.equal(document.getElementById("brandbrowser-stylesheet"), null);
+  assert.equal(document.documentElement.hasAttribute("brandbrowser-ready"), true);
+  controller.destroy();
+  assert.equal(link.parentElement, document.head);
+  assert.equal(document.documentElement.hasAttribute("brandbrowser-ready"), false);
+});
+
+test("theme initialization installs the Stratacat theme and respects later choices", async () => {
+  const defaultTheme = "default-theme@mozilla.org";
+  const legacyTheme = "cyber-brand@cyberbrand.net";
+  const stratacatTheme = "stratacat@cyberfracture.com";
+  const darkTheme = "firefox-compact-dark@mozilla.org";
+  for (const [active, initialized, migrated, hasStratacat, alreadyActive, expected, expectedOps] of [
+    [defaultTheme, false, false, true, false, stratacatTheme, ["ensure", "enable", "uninstall"]],
+    [legacyTheme, true, false, true, false, stratacatTheme, ["ensure", "enable", "uninstall"]],
+    [darkTheme, false, true, true, false, stratacatTheme, ["ensure", "enable", "uninstall"]],
+    [legacyTheme, false, false, false, false, defaultTheme, ["ensure", "enable", "uninstall"]],
+    [legacyTheme, false, false, false, true, defaultTheme, ["ensure", "uninstall"]],
+    [stratacatTheme, false, false, true, true, stratacatTheme, ["ensure", "uninstall"]],
+    [darkTheme, false, false, true, false, darkTheme, ["uninstall"]],
+    [defaultTheme, true, true, true, false, defaultTheme, ["uninstall"]],
+  ]) {
+    const prefs = new Map([
+      ["extensions.activeThemeID", active],
+      ["stratacat.themeInitialized", initialized],
+    ]);
+    if (migrated) {
+      prefs.set("brandbrowser.defaultThemeApplied", true);
+    }
+    const operations = [];
+    let ensured = false;
+    const services = {
+      prefs: {
+        prefHasUserValue: name => prefs.has(name),
+        getChildList: () => [],
+        clearUserPref: name => prefs.delete(name),
+        getBoolPref: (name, fallback) => prefs.get(name) ?? fallback,
+        getStringPref: (name, fallback) => prefs.get(name) ?? fallback,
+        setBoolPref: (name, value) => prefs.set(name, value),
+        setStringPref: (name, value) => prefs.set(name, value),
+      },
+    };
+    const glue = loadGlue(services, {
+      BuiltInThemes: {
+        async ensureBuiltInThemes() {
+          ensured = true;
+          operations.push("ensure");
+        },
+      },
+      AddonManager: {
+        readyPromise: Promise.resolve(),
+        PERM_CAN_UNINSTALL: 1,
+        async getAddonByID(id) {
+          if (id === legacyTheme) {
+            return { id, permissions: 1, uninstall: async () => operations.push("uninstall") };
+          }
+          if (id === defaultTheme || (id === stratacatTheme && hasStratacat && ensured)) {
+            return {
+              id,
+              isActive: alreadyActive,
+              async enable() {
+                operations.push("enable");
+                prefs.set("extensions.activeThemeID", id);
+              },
+            };
+          }
+          return null;
+        },
+      },
+    });
+    glue._migrateLegacyPrefs();
+    await glue._ensureDefaultTheme();
+    assert.equal(prefs.get("extensions.activeThemeID"), expected);
+    assert.equal(prefs.get("stratacat.themeInitialized"), true);
+    assert.equal(prefs.has("brandbrowser.defaultThemeApplied"), false);
+    assert.deepEqual(operations, expectedOps);
+  }
+});
+
 test("active brand tint tracks brand switches and theme preference changes", async t => {
   const { controller, window, services } = await setupController();
   t.after(() => controller.destroy());
@@ -1748,10 +1951,12 @@ test("active brand tint tracks brand switches and theme preference changes", asy
   assert.equal(root.hasAttribute("brandbrowser-active"), true);
   assert.equal(root.hasAttribute("brandbrowser-tint-chrome"), true);
   assert.equal(root.style.getPropertyValue("--brandbrowser-accent"), "#7569e8");
+  assert.equal(services.prefs.getStringPref("stratacat.lastAccent"), "#7569e8");
   assert.equal(services.prefs.observerCount(), 1);
 
   assert.equal(controller.switchBrand("brand-b"), true);
   assert.equal(root.style.getPropertyValue("--brandbrowser-accent"), "#16877c");
+  assert.equal(services.prefs.getStringPref("stratacat.lastAccent"), "#16877c");
   assert.equal(root.hasAttribute("brandbrowser-tint-chrome"), true);
 
   services.prefs.setStringPref("extensions.activeThemeID", "third-party@example.com");
@@ -1760,6 +1965,7 @@ test("active brand tint tracks brand switches and theme preference changes", asy
     "firefox-compact-dark@mozilla.org",
     "firefox-compact-light@mozilla.org",
     "default-theme@mozilla.org",
+    "stratacat@cyberfracture.com",
   ]) {
     services.prefs.setStringPref("extensions.activeThemeID", theme);
     assert.equal(root.hasAttribute("brandbrowser-tint-chrome"), true, theme);
@@ -1999,6 +2205,10 @@ test("Brand Browser chrome uses sidebar theme tokens, tinting, and hidden stock 
   ]) {
     assert.ok(css.includes(required), `includes chrome tint fragment ${required}`);
   }
+  const prePaintTintRule = extractRuleBody(/:root\[brandbrowser-active\]\[brandbrowser-tint-chrome\]\s*\{/);
+  assert.doesNotMatch(prePaintTintRule, /transition:/);
+  const readyTintRule = extractRuleBody(/:root\[brandbrowser-active\]\[brandbrowser-tint-chrome\]\[brandbrowser-ready\]\s*\{/);
+  assert.match(readyTintRule, /transition:\s*--brandbrowser-accent 200ms ease;/);
 
   const baseTintRule = extractRuleBody(/:root\[brandbrowser-active\]\[brandbrowser-tint-chrome\]\s+#navigator-toolbox,\s*:root\[brandbrowser-active\]\[brandbrowser-tint-chrome\]\s+#brandbrowser-rail\s*\{/);
   assert.match(baseTintRule, /radial-gradient\(/);
@@ -2225,18 +2435,47 @@ test("chrome surfaces are rectangular and the bottom tab bar stays flush", () =>
 
 test("the bookmarks toolbar gives the search bar a bounded width at the end", () => {
   const css = readFileSync(path.join(CONTENT_DIR, "brandbrowser.css"), "utf8");
-  assert.match(css, /#PersonalToolbar #personal-bookmarks\s*\{\s*flex:\s*1 1 auto;\s*min-inline-size:\s*0;/);
+  const toolbarRule = css.match(/#PersonalToolbar:not\(\[collapsed\]\)\s*\{([^}]+)\}/)?.[1];
+  assert.match(toolbarRule, /display: flex;\s*align-items: center;\s*gap: 4px;/);
+  assert.match(toolbarRule, /min-height: 28px;[^}]*overflow: visible !important;/);
+  assert.match(css, /#PersonalToolbar\[collapsed\]\s*\{\s*overflow: clip;/);
+  assert.match(css, /#PersonalToolbar #personal-bookmarks\s*\{\s*flex: 1 1 0 !important;\s*min-inline-size: 0 !important;/);
+  assert.match(css, /#PersonalToolbar #personal-toolbar-empty\s*\{\s*flex: 1 1 0 !important;\s*min-inline-size: 0 !important;\s*overflow: hidden !important;/);
+  const hintRule = css.match(/#PersonalToolbar #personal-toolbar-empty-description\s*\{([^}]+)\}/)?.[1];
+  assert.match(hintRule, /opacity: 0\.72;\s*overflow: hidden;\s*text-overflow: ellipsis;\s*white-space: nowrap;/);
+
+  const tintRule = css.match(/:root\[brandbrowser-active\]\[brandbrowser-tint-chrome\] #PersonalToolbar\s*\{([^}]+)\}/)?.[1];
+  assert.match(tintRule, /background-color: color-mix\(in srgb, var\(--toolbar-background-color, Canvas\) 74%, transparent\)/);
+  assert.match(tintRule, /background-image: linear-gradient\([^}]*var\(--brandbrowser-tint-ink\)/);
+  assert.match(tintRule, /border-block-end: 1px solid color-mix\(in srgb, var\(--brandbrowser-tint-border\)/);
+  assert.match(css, /#PersonalToolbar \.bookmark-item\s*\{\s*padding: 2px 6px;\s*margin-block: 0;/);
+  assert.match(css, /#PersonalToolbar \.bookmark-item:hover[^\n]*\{\s*background-color: color-mix\(in srgb, var\(--brandbrowser-accent\) 18%, transparent\);/);
+  assert.match(css, /#PersonalToolbar \.bookmark-item:is\(:hover:active,[^\n]*\{\s*background-color: color-mix\(in srgb, var\(--brandbrowser-accent\) 28%, transparent\);/);
+
   const searchRule = css.match(/#PersonalToolbar :is\(#search-container, #wrapper-search-container\)\s*\{([^}]+)\}/)?.[1];
   assert.ok(searchRule);
   for (const declaration of [
+    "position: relative !important;",
     "flex: 0 0 auto !important;",
     "inline-size: clamp(160px, 18vw, 240px) !important;",
     "min-inline-size: 140px !important;",
     "max-inline-size: 260px !important;",
     "margin-inline-start: auto !important;",
+    "--urlbar-margin-inline: 0px;",
+    "--urlbar-min-height: 24px;",
+    "--urlbar-height: 24px;",
+    "--urlbar-container-height: 24px;",
   ]) {
     assert.ok(searchRule.includes(declaration), declaration);
   }
+  const nonBreakoutSearch = css.match(/#PersonalToolbar #searchbar-new:not\(\[breakout\]\)\s*\{([^}]+)\}/)?.[1];
+  assert.match(nonBreakoutSearch, /width: 100% !important;\s*max-width: 100% !important;/);
+  const restingSearch = css.match(/#PersonalToolbar #searchbar-new\[breakout\]:not\(\[breakout-extend\]\)\s*\{([^}]+)\}/)?.[1];
+  assert.match(restingSearch, /width: var\(--urlbar-width\) !important;\s*max-width: var\(--urlbar-width\) !important;/);
+  assert.match(restingSearch, /min-height: 24px !important;\s*height: 24px !important;\s*margin: 0 !important;/);
+  const openSearch = css.match(/#PersonalToolbar #searchbar-new\[breakout\]\[breakout-extend\]\s*\{([^}]+)\}/)?.[1];
+  assert.match(openSearch, /width: var\(--urlbar-width\) !important;\s*max-width: var\(--urlbar-width\) !important;\s*margin-inline: 0 !important;/);
+  assert.match(css, /#PersonalToolbar #searchbar\s*\{\s*width: 100% !important;\s*min-height: 24px !important;\s*height: 24px !important;/);
   assert.match(css, /#searchbar > \.searchbar-search-button\s*\{\s*order:\s*3 !important;\s*\}/);
   assert.match(css, /#searchbar > \.searchbar-textbox\s*\{\s*order:\s*1 !important;\s*padding-inline-start:\s*6px !important;\s*\}/);
   assert.match(css, /#searchbar > \.search-go-container\s*\{\s*order:\s*2 !important;\s*\}/);

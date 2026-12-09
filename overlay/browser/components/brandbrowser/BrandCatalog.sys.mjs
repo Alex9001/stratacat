@@ -250,6 +250,21 @@ function defaultDownloadRoot(uuid) {
   );
 }
 
+function rebaseBrandFileRoot(root) {
+  const profileDir = PathUtils.profileDir;
+  if (
+    typeof root !== "string" || !root ||
+    root.startsWith(`${profileDir}/`) || root.startsWith(`${profileDir}\\`)
+  ) {
+    return root;
+  }
+  const match = /[/\\]brand-files[/\\]([^/\\]+)[/\\](upload_root|download_root)[/\\]?$/.exec(root);
+  if (!match || match[1] === "." || match[1] === "..") {
+    return root;
+  }
+  return PathUtils.join(profileDir, BRAND_FILES_DIRECTORY, match[1], match[2]);
+}
+
 function parseAgentAllowedOrigins(value) {
   try {
     const parsed = JSON.parse(value ?? "[]");
@@ -460,6 +475,7 @@ export const BrandCatalog = {
       await this._db.execute(`CREATE TABLE IF NOT EXISTS retirement_jobs (
         uuid TEXT PRIMARY KEY, state TEXT NOT NULL, snapshot TEXT NOT NULL,
         failed_flags INTEGER NOT NULL DEFAULT 0, last_error TEXT, attempts INTEGER NOT NULL DEFAULT 0)`);
+      await this._rebaseBrandFileRoots();
     });
     const retired = await this._db.execute(
       "SELECT user_context_id FROM tombstones WHERE user_context_id IS NOT NULL",
@@ -494,6 +510,22 @@ export const BrandCatalog = {
       await this._save({ name: DEFAULT_BRAND_NAME, pinned: true });
     } else {
       await this._flushIdentityService(lazy.ContextualIdentityService);
+    }
+  },
+
+  async _rebaseBrandFileRoots() {
+    const rows = await this._db.execute("SELECT id, upload_root, download_root FROM brands");
+    for (const row of rows) {
+      const oldUpload = row.getResultByName("upload_root");
+      const oldDownload = row.getResultByName("download_root");
+      const upload = rebaseBrandFileRoot(oldUpload);
+      const download = rebaseBrandFileRoot(oldDownload);
+      if (upload !== oldUpload || download !== oldDownload) {
+        await this._db.execute(
+          "UPDATE brands SET upload_root=:upload, download_root=:download WHERE id=:id",
+          { id: row.getResultByName("id"), upload, download },
+        );
+      }
     }
   },
 

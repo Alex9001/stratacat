@@ -310,8 +310,9 @@ pref("captivedetect.canonicalURL", "");
 
 pref("browser.contentblocking.category", "standard");
 
-pref("extensions.activeThemeID", "default-theme@mozilla.org");
+pref("extensions.activeThemeID", "stratacat@cyberfracture.com");
 
 pref("stratacat.guard_containers", true);
+pref("stratacat.lastAccent", "#7c5cff");
 pref("stratacat.tabsOnBottom", true);
 pref("stratacat.version", "1.0.0");

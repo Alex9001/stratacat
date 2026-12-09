@@ -1,0 +1,91 @@
+{
+  "manifest_version": 2,
+  "name": "Stratacat",
+  "version": "1.0.0",
+  "author": "CYBER FRACTURE",
+  "homepage_url": "https://cyberfracture.com",
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "stratacat@cyberfracture.com"
+    }
+  },
+  "icons": {
+    "32": "icon.svg"
+  },
+  "theme": {
+    "colors": {
+      "frame": "#e6ebf4",
+      "frame_inactive": "#eef1f7",
+      "toolbar": "#f2f5fb",
+      "toolbar_text": "#141824",
+      "toolbar_field": "#ffffff",
+      "toolbar_field_text": "#111520",
+      "toolbar_field_border": "#c5cee0",
+      "toolbar_field_focus": "#ffffff",
+      "toolbar_field_border_focus": "#7c5cff",
+      "toolbar_top_separator": "#cfd7e6",
+      "toolbar_bottom_separator": "#c8d1e2",
+      "toolbar_vertical_separator": "#cfd7e6",
+      "tab_background_text": "#1a2030",
+      "tab_selected": "#ffffff",
+      "tab_text": "#111520",
+      "tab_line": "transparent",
+      "tab_loading": "#7c5cff",
+      "icons": "#252c3f",
+      "icons_attention": "#7c5cff",
+      "button_background_hover": "rgba(20, 24, 36, 0.08)",
+      "button_background_active": "rgba(20, 24, 36, 0.14)",
+      "popup": "#ffffff",
+      "popup_text": "#141824",
+      "popup_border": "#c5cee0",
+      "popup_highlight": "#7c5cff",
+      "popup_highlight_text": "#ffffff",
+      "sidebar": "#edf1f8",
+      "sidebar_text": "#141824",
+      "sidebar_border": "#cfd7e6",
+      "sidebar_highlight": "#7c5cff",
+      "sidebar_highlight_text": "#ffffff",
+      "ntp_background": "#f2f5fb",
+      "ntp_text": "#141824",
+      "bookmark_text": "#1a2030"
+    }
+  },
+  "dark_theme": {
+    "colors": {
+      "frame": "#0c0f17",
+      "frame_inactive": "#111520",
+      "toolbar": "#141926",
+      "toolbar_text": "#eaf0fa",
+      "toolbar_field": "#0a0d14",
+      "toolbar_field_text": "#f3f6fc",
+      "toolbar_field_border": "#2a3248",
+      "toolbar_field_focus": "#0d111b",
+      "toolbar_field_border_focus": "#8f75ff",
+      "toolbar_top_separator": "#22293c",
+      "toolbar_bottom_separator": "#252d42",
+      "toolbar_vertical_separator": "#262e42",
+      "tab_background_text": "#dce4f4",
+      "tab_selected": "#1b2133",
+      "tab_text": "#f5f8ff",
+      "tab_line": "transparent",
+      "tab_loading": "#8f75ff",
+      "icons": "#d8e1f2",
+      "icons_attention": "#9c85ff",
+      "button_background_hover": "rgba(234, 240, 250, 0.10)",
+      "button_background_active": "rgba(234, 240, 250, 0.18)",
+      "popup": "#141926",
+      "popup_text": "#edf2fb",
+      "popup_border": "#2b344b",
+      "popup_highlight": "#7c5cff",
+      "popup_highlight_text": "#ffffff",
+      "sidebar": "#101420",
+      "sidebar_text": "#e7edf8",
+      "sidebar_border": "#242c40",
+      "sidebar_highlight": "#7c5cff",
+      "sidebar_highlight_text": "#ffffff",
+      "ntp_background": "#0c0f17",
+      "ntp_text": "#eaf0fa",
+      "bookmark_text": "#dce4f4"
+    }
+  }
+}

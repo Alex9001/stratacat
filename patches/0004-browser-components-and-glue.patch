@@ -54,3 +54,17 @@
      lazy.SessionStartup.init();
  
      // check if we're in safe mode
+--- a/browser/base/content/browser.xhtml
++++ b/browser/base/content/browser.xhtml
+@@ -49,7 +49,11 @@
+   <link rel="stylesheet" href="chrome://browser/skin/translations/panel.css" />
+   <link rel="stylesheet" href="chrome://browser/skin/places/tree-icons.css" />
+   <link rel="stylesheet" href="chrome://browser/skin/places/editBookmark.css" />
++  <link
++    rel="stylesheet"
++    href="chrome://browser/content/brandbrowser/brandbrowser.css"
++  />
+   <link
+     rel="stylesheet"
+     href="chrome://global/content/resistfingerprinting/letterboxing.css"
+   />

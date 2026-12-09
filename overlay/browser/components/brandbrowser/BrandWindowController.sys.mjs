@@ -9,6 +9,7 @@ import { PrivateBrowsingUtils } from "resource://gre/modules/PrivateBrowsingUtil
 const HTML = "http://www.w3.org/1999/xhtml";
 const ACTIVE_BRAND_KEY = "brandbrowser-active-brand";
 const ACTIVE_THEME_PREF = "extensions.activeThemeID";
+const LAST_ACCENT_PREF = "stratacat.lastAccent";
 const HIDDEN = "brand-hidden";
 const AGENT_STATE = "brand-agent-state";
 const TAB_AGENT_STATES = new Set(["active", "paused", "handoff", "shared"]);
@@ -17,6 +18,7 @@ const TINTABLE_THEME_IDS = new Set([
   "default-theme@mozilla.org",
   "firefox-compact-dark@mozilla.org",
   "firefox-compact-light@mozilla.org",
+  "stratacat@cyberfracture.com",
 ]);
 const CURTAIN_TIMEOUT_MS = 500;
 const NEW_TAB_COMMANDS = new Set([
@@ -25,6 +27,38 @@ const NEW_TAB_COMMANDS = new Set([
 const REOPEN_COMMANDS = new Set(["History:UndoCloseTab", "History:RestoreLastClosedTabOrWindowOrSession"]);
 const controllers = new WeakMap();
 const initialBrands = new WeakMap();
+
+function validatedAccent(accent) {
+  return /^#[\da-f]{6}$/i.test(accent) ? accent : DEFAULT_ACCENT;
+}
+
+function updateChromeTint(root) {
+  let themeId = "";
+  try {
+    themeId = Services.prefs?.getStringPref?.(
+      ACTIVE_THEME_PREF,
+      "default-theme@mozilla.org",
+    ) ?? "";
+  } catch {}
+  root.toggleAttribute("brandbrowser-tint-chrome", TINTABLE_THEME_IDS.has(themeId));
+}
+
+export function hydrateChromeBeforeShow(window) {
+  if (PrivateBrowsingUtils.isWindowPrivate(window)) {
+    return;
+  }
+  const root = window.document.documentElement;
+  let accent = DEFAULT_ACCENT;
+  try {
+    accent = Services.prefs?.getStringPref?.(LAST_ACCENT_PREF, DEFAULT_ACCENT) ??
+      DEFAULT_ACCENT;
+  } catch {
+    accent = DEFAULT_ACCENT;
+  }
+  root.setAttribute("brandbrowser-active", "");
+  root.style.setProperty("--brandbrowser-accent", validatedAccent(accent));
+  updateChromeTint(root);
+}
 
 const BADGES = {
   audio: ["♪", "badge-audio"],
@@ -131,9 +165,7 @@ export class BrandWindowController {
     }
 
     document.l10n.addResourceIds([this.localeResource]);
-    const style = this.mount(document.head, "link", "brandbrowser-stylesheet");
-    style.rel = "stylesheet";
-    style.href = this.contentBase + "brandbrowser.css";
+    this.mountStylesheet();
 
     const browserBox = document.getElementById("browser");
     this.contentBox = document.getElementById("tabbrowser-tabbox");
@@ -194,6 +226,10 @@ export class BrandWindowController {
       });
     }
     this.renderChrome();
+    const root = document.documentElement;
+    // Apply the initial accent before enabling transitions for later switches.
+    window.getComputedStyle(root).getPropertyValue("--brandbrowser-accent");
+    root.setAttribute("brandbrowser-ready", "");
 
     this.unsubscribe = this.backend.subscribe?.(kind => {
       if (kind === "status") {
@@ -207,6 +243,15 @@ export class BrandWindowController {
     });
     // Re-read after subscribing to cover changes during startup.
     await this.refreshBrands();
+  }
+
+  mountStylesheet() {
+    const href = this.contentBase + "brandbrowser.css";
+    if (!this.document.querySelector(`link[href="${href}"]`)) {
+      const style = this.mount(this.document.head, "link", "brandbrowser-stylesheet");
+      style.rel = "stylesheet";
+      style.href = href;
+    }
   }
 
   mount(parent, tag, id, prepend = false) {
@@ -882,7 +927,7 @@ export class BrandWindowController {
   }
 
   accent(brand) {
-    return /^#[\da-f]{6}$/i.test(brand?.accent) ? brand.accent : DEFAULT_ACCENT;
+    return validatedAccent(brand?.accent);
   }
 
   observeActiveThemePref() {
@@ -893,23 +938,23 @@ export class BrandWindowController {
   }
 
   updateChromeTint() {
-    let themeId = "";
-    try {
-      themeId = Services.prefs?.getStringPref?.(ACTIVE_THEME_PREF, "") ?? "";
-    } catch {
-      themeId = "";
-    }
-    this.document.documentElement.toggleAttribute(
-      "brandbrowser-tint-chrome",
-      TINTABLE_THEME_IDS.has(themeId),
-    );
+    updateChromeTint(this.document.documentElement);
   }
 
   renderChrome() {
     const brand = this.activeBrand;
     const root = this.document.documentElement;
+    const accent = this.accent(brand);
     root.toggleAttribute("brandbrowser-active", Boolean(brand));
-    root.style.setProperty("--brandbrowser-accent", this.accent(brand));
+    root.style.setProperty("--brandbrowser-accent", accent);
+    const prefs = Services.prefs;
+    try {
+      if (brand && prefs?.getStringPref?.(LAST_ACCENT_PREF, "") !== accent) {
+        prefs?.setStringPref?.(LAST_ACCENT_PREF, accent);
+      }
+    } catch {
+      // Keep brand selection working when the startup preference is unwritable.
+    }
     this.updateTitle();
     this.rail.render();
     this.syncUserContextIndicator();
@@ -1097,9 +1142,8 @@ export class BrandWindowController {
     if (label.textContent !== text) {
       label.textContent = text;
     }
-    // XUL labels paint the value attribute; keep that in sync with textContent.
-    if (label.getAttribute("value") !== text) {
-      label.setAttribute("value", text);
+    if (label.hasAttribute("value")) {
+      label.removeAttribute("value");
     }
   }
 
@@ -1339,6 +1383,7 @@ export class BrandWindowController {
       tab.removeAttribute(AGENT_STATE);
     }
     const root = this.document.documentElement;
+    root.removeAttribute("brandbrowser-ready");
     root.removeAttribute("brandbrowser-active");
     root.removeAttribute("brandbrowser-tint-chrome");
     root.style.removeProperty("--brandbrowser-accent");

@@ -193,17 +193,105 @@ notification-message,
   display: none !important;
 }
 
+#PersonalToolbar:not([collapsed]) {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 28px;
+  padding-block: 2px;
+  padding-inline: 6px;
+  overflow: visible !important;
+}
+
+#PersonalToolbar[collapsed] {
+  overflow: clip;
+}
+
+#PersonalToolbar .bookmark-item {
+  padding: 2px 6px;
+  margin-block: 0;
+}
+
 #PersonalToolbar #personal-bookmarks {
-  flex: 1 1 auto;
+  flex: 1 1 0 !important;
+  min-inline-size: 0 !important;
+}
+
+#PersonalToolbar #personal-toolbar-empty {
+  flex: 1 1 0 !important;
+  min-inline-size: 0 !important;
+  overflow: hidden !important;
+  align-items: center;
+}
+
+#PersonalToolbar #personal-toolbar-empty:not([hidden]) {
+  display: flex;
+}
+
+#PersonalToolbar #personal-toolbar-empty-description {
+  margin: 0 !important;
+  padding: 2px 4px !important;
+  min-height: 0 !important;
   min-inline-size: 0;
+  opacity: 0.72;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 #PersonalToolbar :is(#search-container, #wrapper-search-container) {
+  position: relative !important;
+  box-sizing: border-box;
   flex: 0 0 auto !important;
   inline-size: clamp(160px, 18vw, 240px) !important;
   min-inline-size: 140px !important;
   max-inline-size: 260px !important;
   margin-inline-start: auto !important;
+  margin-inline-end: 0 !important;
+  padding-block: 0 !important;
+  --urlbar-margin-inline: 0px;
+  --urlbar-min-height: 24px;
+  --urlbar-height: 24px;
+  --urlbar-container-height: 24px;
+}
+
+#PersonalToolbar #wrapper-search-container > #search-container {
+  inline-size: 100% !important;
+  min-inline-size: 0 !important;
+}
+
+#PersonalToolbar #searchbar-new:not([breakout]) {
+  width: 100% !important;
+  max-width: 100% !important;
+  min-height: 24px !important;
+  height: 24px !important;
+  margin: 0 !important;
+  box-sizing: border-box;
+}
+
+#PersonalToolbar #searchbar-new[breakout]:not([breakout-extend]) {
+  width: var(--urlbar-width) !important;
+  max-width: var(--urlbar-width) !important;
+  min-height: 24px !important;
+  height: 24px !important;
+  margin: 0 !important;
+  box-sizing: border-box;
+}
+
+#PersonalToolbar #searchbar-new[breakout][breakout-extend] {
+  width: var(--urlbar-width) !important;
+  max-width: var(--urlbar-width) !important;
+  margin-inline: 0 !important;
+  margin-block-start: 0 !important;
+  box-sizing: border-box;
+}
+
+#PersonalToolbar #searchbar {
+  width: 100% !important;
+  min-height: 24px !important;
+  height: 24px !important;
+  margin: 0 !important;
+  box-sizing: border-box;
 }
 
 #searchbar > .searchbar-search-button {
@@ -683,9 +771,12 @@ notification-message,
   content: "▾ ";
 }
 
-:root[brandbrowser-active][brandbrowser-tint-chrome] {
+:root[brandbrowser-active][brandbrowser-tint-chrome][brandbrowser-ready] {
   /* Interpolate the accent so every gradient stop follows the brand switch. */
   transition: --brandbrowser-accent 200ms ease;
+}
+
+:root[brandbrowser-active][brandbrowser-tint-chrome] {
   --brandbrowser-tint-ink: light-dark(
     color-mix(in srgb, var(--brandbrowser-accent) 75%, #f5f6fc),
     color-mix(in srgb, var(--brandbrowser-accent) 59%, #131520)
@@ -755,6 +846,24 @@ notification-message,
   );
   border-color: var(--brandbrowser-tint-border);
   box-shadow: inset 0 -1px var(--brandbrowser-tint-border);
+}
+
+:root[brandbrowser-active][brandbrowser-tint-chrome] #PersonalToolbar {
+  background-color: color-mix(in srgb, var(--toolbar-background-color, Canvas) 74%, transparent) !important;
+  background-image: linear-gradient(
+    color-mix(in srgb, var(--brandbrowser-tint-ink) 16%, transparent),
+    color-mix(in srgb, var(--brandbrowser-tint-ink) 26%, transparent)
+  ) !important;
+  border-block-end: 1px solid color-mix(in srgb, var(--brandbrowser-tint-border) 55%, transparent) !important;
+  color: var(--toolbar-text-color, var(--toolbox-text-color, inherit));
+}
+
+:root[brandbrowser-active][brandbrowser-tint-chrome] #PersonalToolbar .bookmark-item:hover:not([disabled="true"]) {
+  background-color: color-mix(in srgb, var(--brandbrowser-accent) 18%, transparent);
+}
+
+:root[brandbrowser-active][brandbrowser-tint-chrome] #PersonalToolbar .bookmark-item:is(:hover:active, [open="true"]) {
+  background-color: color-mix(in srgb, var(--brandbrowser-accent) 28%, transparent);
 }
 
 :root[brandbrowser-active][brandbrowser-tint-chrome] #tabbrowser-tabs .tab-background[selected],
@@ -1357,7 +1466,7 @@ notification-message,
 @media (prefers-reduced-motion: reduce) {
   #brandbrowser-rail,
   .brandbrowser-drawer,
-  :root[brandbrowser-active][brandbrowser-tint-chrome] {
+  :root[brandbrowser-active][brandbrowser-tint-chrome][brandbrowser-ready] {
     transition: none;
   }
 
@@ -1398,7 +1507,7 @@ notification-message,
     outline-offset: -2px;
   }
 
-  :root[brandbrowser-active][brandbrowser-tint-chrome] :is(#navigator-toolbox, #brandbrowser-rail, #nav-bar, #TabsToolbar),
+  :root[brandbrowser-active][brandbrowser-tint-chrome] :is(#navigator-toolbox, #brandbrowser-rail, #nav-bar, #PersonalToolbar, #TabsToolbar),
   :root[brandbrowser-active][brandbrowser-tint-chrome] #tabbrowser-tabs .tab-background[selected],
   :root[brandbrowser-active][brandbrowser-tint-chrome] #tabbrowser-tabs .tabbrowser-tab[selected] .tab-background {
     background-color: Canvas !important;

@@ -178,9 +178,12 @@ add_task(async function glueLocksIsolationAndUrlbarPrefs() {
     !document.getElementById("brandbrowser-active-pill"),
     "The active brand pill is not mounted",
   );
-  await BrowserTestUtils.waitForCondition(
-    () => document.getElementById("brandbrowser-stylesheet")?.sheet,
-    "The Brand Browser stylesheet is loaded",
+  const stylesheet = document.head.querySelector(
+    'link[rel="stylesheet"][href="chrome://browser/content/brandbrowser/brandbrowser.css"]',
+  );
+  ok(
+    stylesheet?.sheet,
+    "The Brand Browser stylesheet is linked in the document head and loaded",
   );
   const allTabsButton = document.getElementById("alltabs-button");
   ok(allTabsButton, "The all-tabs button exists in the browser markup");
@@ -296,16 +299,23 @@ add_task(async function tabsOnBottomOrdersToolbarsAndAvoidsDuplicateWindowContro
   }
 });
 
-add_task(async function cyberBrandStudioIsRegisteredAsDefaultUnlockedTheme() {
+add_task(async function stratacatIsRegisteredAsDefaultUnlockedTheme() {
   await awaitBrandController();
   const { AddonManager } = ChromeUtils.importESModule(
     "resource://gre/modules/AddonManager.sys.mjs",
   );
   const glue = brandService("BrandBrowserGlue");
   const legacyId = "cyber-brand@cyberbrand.net";
-  const defaultThemeId = "default-theme@mozilla.org";
+  const defaultThemeId = "stratacat@cyberfracture.com";
   const { BuiltInThemeConfig } = ChromeUtils.importESModule(
     "resource:///modules/BuiltInThemeConfig.sys.mjs",
+  );
+  const stratacatTheme = BuiltInThemeConfig.get(defaultThemeId);
+  is(stratacatTheme?.version, "1.0.0", "The Stratacat theme version is registered");
+  is(
+    stratacatTheme?.path,
+    "resource://builtin-themes/stratacat/",
+    "The Stratacat theme resource path is registered",
   );
   ok(
     !BuiltInThemeConfig.has(legacyId),
@@ -315,7 +325,7 @@ add_task(async function cyberBrandStudioIsRegisteredAsDefaultUnlockedTheme() {
   is(
     defaultPrefs.getStringPref("extensions.activeThemeID"),
     defaultThemeId,
-    "extensions.activeThemeID defaults to default-theme@mozilla.org",
+    "extensions.activeThemeID defaults to Stratacat",
   );
   ok(
     !Services.prefs.prefIsLocked("extensions.activeThemeID"),
@@ -326,6 +336,9 @@ add_task(async function cyberBrandStudioIsRegisteredAsDefaultUnlockedTheme() {
     "extensions.activeThemeID",
     defaultThemeId,
   );
+  const initializedPref = "stratacat.themeInitialized";
+  const hadInitializedPref = Services.prefs.prefHasUserValue(initializedPref);
+  const previousInitialized = Services.prefs.getBoolPref(initializedPref, false);
   const legacy = await AddonManager.getAddonByID(legacyId);
   try {
     if (legacy) {
@@ -335,10 +348,10 @@ add_task(async function cyberBrandStudioIsRegisteredAsDefaultUnlockedTheme() {
       Services.prefs.setCharPref("extensions.activeThemeID", legacyId);
     }
     await glue._ensureDefaultTheme();
-    Assert.notEqual(
+    is(
       Services.prefs.getStringPref("extensions.activeThemeID", ""),
-      legacyId,
-      "_ensureDefaultTheme switches away from cyber-brand@cyberbrand.net",
+      defaultThemeId,
+      "_ensureDefaultTheme switches from the legacy theme to Stratacat",
     );
     const after = await AddonManager.getAddonByID(legacyId);
     ok(
@@ -348,25 +361,29 @@ add_task(async function cyberBrandStudioIsRegisteredAsDefaultUnlockedTheme() {
     is(
       defaultPrefs.getStringPref("extensions.activeThemeID"),
       defaultThemeId,
-      "The default theme remains default-theme@mozilla.org",
+      "The default theme remains Stratacat",
     );
     ok(
       !Services.prefs.prefIsLocked("extensions.activeThemeID"),
       "Users can still change extensions.activeThemeID",
     );
-    const alpenglow = await AddonManager.getAddonByID(
-      "firefox-alpenglow@mozilla.org",
+    const alpenglowId = "firefox-alpenglow@mozilla.org";
+    const alpenglow = await AddonManager.getAddonByID(alpenglowId);
+    Assert.ok(alpenglow, "Firefox Alpenglow is available");
+    Services.prefs.setBoolPref(initializedPref, true);
+    await alpenglow.enable();
+    await glue._ensureDefaultTheme();
+    ok(
+      alpenglow.isActive,
+      "_ensureDefaultTheme preserves the chosen theme after initialization",
     );
-    if (alpenglow) {
-      await alpenglow.enable();
-      await glue._ensureDefaultTheme();
-      is(
-        alpenglow.isActive,
-        true,
-        "_ensureDefaultTheme preserves a user-chosen non-default theme",
-      );
-    }
+    is(Services.prefs.getStringPref("extensions.activeThemeID"), alpenglowId);
   } finally {
+    if (hadInitializedPref) {
+      Services.prefs.setBoolPref(initializedPref, previousInitialized);
+    } else {
+      Services.prefs.clearUserPref(initializedPref);
+    }
     const restoreAddon = await AddonManager.getAddonByID(previousThemeId);
     if (restoreAddon && !restoreAddon.isActive) {
       await restoreAddon.enable();

@@ -421,6 +421,7 @@ add_task(async function test_image_search_context_menu_toolbar_tabs_and_disabled
   const a = await testBrand("UI Polish Brand");
   const srv = startPrivacyTestServer();
   const prevSearchPlacement = CustomizableUI.getPlacementOfWidget("search-container");
+  let toolbarPrefsPushed = false;
 
   try {
     // 1. Verify built-in Firefox Sidebar and Picture-in-Picture are locked disabled.
@@ -495,11 +496,20 @@ add_task(async function test_image_search_context_menu_toolbar_tabs_and_disabled
     }
 
     // 3. Verify Search Bar placed in Bookmarks Toolbar is right-confined, bounded, and rectangular.
+    await switchToBrand(a);
+    Assert.deepEqual(
+      await brandService("BrandBookmarks").listBookmarksForBrand(a.uuid),
+      [],
+      "The active Brand has no bookmarks",
+    );
     const personalToolbar = document.getElementById("PersonalToolbar");
-    const wasBookmarksCollapsed = personalToolbar?.collapsed ?? true;
     await SpecialPowers.pushPrefEnv({
-      set: [["browser.toolbars.bookmarks.visibility", "always"]],
+      set: [
+        ["browser.toolbars.bookmarks.visibility", "always"],
+        ["browser.search.widget.new", true],
+      ],
     });
+    toolbarPrefsPushed = true;
     CustomizableUI.setToolbarVisibility("PersonalToolbar", true);
     CustomizableUI.addWidgetToArea("search-container", CustomizableUI.AREA_BOOKMARKS);
     const searchContainer = document.getElementById("search-container");
@@ -511,27 +521,72 @@ add_task(async function test_image_search_context_menu_toolbar_tabs_and_disabled
       () => !personalToolbar.collapsed && searchContainer.getBoundingClientRect().width >= 140,
       "Bookmarks Toolbar is visible and search container is laid out",
     );
+    const placesItems = document.getElementById("PlacesToolbarItems");
+    is(
+      placesItems?.childElementCount ?? 0,
+      0,
+      "The active Brand has no bookmark items in #PlacesToolbarItems",
+    );
+    const chromeRoot = document.documentElement;
+    const tintAttr = "brandbrowser-tint-chrome";
+    const previousTint = chromeRoot.getAttribute(tintAttr);
+    chromeRoot.setAttribute(tintAttr, "true");
+    try {
+      const background = getComputedStyle(personalToolbar).backgroundImage;
+      ok(
+        background.includes("gradient("),
+        "Bookmarks Toolbar has a gradient with chrome tinting active",
+      );
+    } finally {
+      if (previousTint === null) {
+        chromeRoot.removeAttribute(tintAttr);
+      } else {
+        chromeRoot.setAttribute(tintAttr, previousTint);
+      }
+    }
     const searchStyle = getComputedStyle(searchContainer);
     is(searchStyle.flexGrow, "0", "Search container in Bookmarks Toolbar does not flex-grow");
     const maxW = parseFloat(searchStyle.maxWidth);
     ok(maxW > 0 && maxW <= 260, `Search container max-width is confined (${searchStyle.maxWidth})`);
-    const isNewSearchWidget = Services.prefs.getBoolPref("browser.search.widget.new", false);
-    const activeSearch = isNewSearchWidget
-      ? searchContainer.querySelector("#searchbar-new")
-      : searchContainer.querySelector("#searchbar");
-    ok(activeSearch, "Active search bar widget exists");
-    const searchBox = isNewSearchWidget
-      ? activeSearch.querySelector(".urlbar-background")
-      : activeSearch;
+    const activeSearch = searchContainer.querySelector("#searchbar-new");
+    Assert.ok(
+      activeSearch,
+      "The new search bar is inside the bookmarks toolbar search container",
+    );
+    const sbnRect = activeSearch.getBoundingClientRect();
+    const scRect = searchContainer.getBoundingClientRect();
+    const tbRect = personalToolbar.getBoundingClientRect();
+    ok(sbnRect.width <= scRect.width + 2, "The search bar fits within its container");
+    ok(sbnRect.right <= window.innerWidth + 1, "The search bar stays within the window");
+    ok(
+      scRect.right >= tbRect.right - 16,
+      `The search bar is aligned to the right side of the empty bookmarks bar (scRight=${scRect.right}, tbRight=${tbRect.right})`,
+    );
+    const emptyBookmarks = document.getElementById("personal-toolbar-empty");
+    if (emptyBookmarks) {
+      const prevEmptyHidden = emptyBookmarks.hidden;
+      emptyBookmarks.hidden = false;
+      try {
+        const sbnRectWithHint = activeSearch.getBoundingClientRect();
+        ok(
+          sbnRectWithHint.right <= window.innerWidth + 1,
+          "The search bar stays within the window even when #personal-toolbar-empty is shown",
+        );
+      } finally {
+        emptyBookmarks.hidden = prevEmptyHidden;
+      }
+    }
+    is(
+      getComputedStyle(personalToolbar).overflowX,
+      "visible",
+      "The bookmarks toolbar allows visible overflow",
+    );
+    const searchBox = activeSearch.querySelector(".urlbar-background");
     if (searchBox) {
       is(getComputedStyle(searchBox).borderTopLeftRadius, "0px", "Search bar has square corners (0px)");
     }
-    const engineButton = isNewSearchWidget
-      ? activeSearch.querySelector(".searchmode-switcher")
-      : activeSearch.querySelector(".searchbar-search-button");
-    const searchText = isNewSearchWidget
-      ? activeSearch.querySelector(".urlbar-input")
-      : activeSearch.querySelector(".searchbar-textbox");
+    const engineButton = activeSearch.querySelector(".searchmode-switcher");
+    const searchText = activeSearch.querySelector(".urlbar-input");
     ok(engineButton, "Search picker button exists");
     ok(searchText, "Search box text field exists");
     const engineRect = engineButton.getBoundingClientRect();
@@ -549,18 +604,23 @@ add_task(async function test_image_search_context_menu_toolbar_tabs_and_disabled
         "Main #urlbar input box stays left of #page-action-buttons",
       );
     }
-    if (wasBookmarksCollapsed) {
-      CustomizableUI.setToolbarVisibility("PersonalToolbar", false);
-    }
+    await SpecialPowers.popPrefEnv();
+    toolbarPrefsPushed = false;
 
     // 4. Verify right-click Image Search context menu (single service -> direct item; 2+ -> submenu).
     imageSearch.resetDefaults();
-    await switchToBrand(a);
     const contextIcons = document.getElementById("userContext-icons");
     ok(contextIcons, "#userContext-icons is present");
     const monogram = contextIcons.textContent.replace(/\s+/g, "");
     ok(monogram.length > 0 && monogram.length < a.name.replace(/\s+/g, "").length, `userContext-icons shows a compact monogram (${monogram})`);
     ok(!monogram.includes(a.name.replace(/\s+/g, "")), "userContext-icons does not show the full profile name");
+    const label = document.getElementById("userContext-label");
+    Assert.ok(label, "#userContext-label is present");
+    is(label.textContent, monogram, "The context label contains the compact monogram");
+    ok(
+      !label.hasAttribute("value"),
+      "The context label has no value attribute that could render the monogram twice",
+    );
     is(contextIcons.getAttribute("tooltiptext"), a.name, "userContext-icons tooltiptext is the full profile name");
     const pageUrl = `${srv.baseUrl}/page`;
     const tab = brandTab(a, pageUrl);
@@ -636,6 +696,9 @@ add_task(async function test_image_search_context_menu_toolbar_tabs_and_disabled
       );
     } else {
       CustomizableUI.removeWidgetFromArea("search-container");
+    }
+    if (toolbarPrefsPushed) {
+      await SpecialPowers.popPrefEnv();
     }
     await srv.stop();
   }
