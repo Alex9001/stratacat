@@ -7,17 +7,11 @@ const { UrlbarTestUtils: bookmarkUrlbarTests } = ChromeUtils.importESModule(
 
 requestLongerTimeout(3);
 
-async function showBookmarkSidebar(win) {
-  await win.SidebarController.show("viewBookmarksSidebar");
-  const browser = win.SidebarController.browser;
-  await TestUtils.waitForCondition(() =>
-    browser.contentDocument?.getElementById("bookmarks-view")?.view
-  );
-  return browser.contentDocument.getElementById("bookmarks-view");
-}
-
-function bookmarkTreeRows(tree) {
-  return Array.from({ length: tree.view.rowCount }, (_, i) => tree.view.nodeForTreeIndex(i));
+async function assertBookmarkSidebarDisabled(win) {
+  is(await win.SidebarController.show("viewBookmarksSidebar"), false,
+    "The built-in bookmarks sidebar cannot be opened");
+  ok(win.document.getElementById("sidebar-box").hidden,
+    "The built-in sidebar stays hidden");
 }
 
 async function saveNewBookmark(win) {
@@ -153,24 +147,15 @@ add_task(async function nativeBookmarksFollowTheSelectedBrand() {
   const catalog = brandService("BrandCatalog");
   await catalog.moveBrand(b.uuid, { beforeUuid: catalog.getCachedBrands()[0].uuid, pinned: true });
   await switchToBrand(a);
-  const sidebar = await showBookmarkSidebar(window);
-  await TestUtils.waitForCondition(() =>
-    bookmarkTreeRows(sidebar).some(node => node.bookmarkGuid === itemA.id)
-  );
+  await assertBookmarkSidebarDisabled(window);
   is(service.getActiveBrandUuidForWindow(window), a.uuid, "A is active when retirement starts");
   await brandService("BrandDeletionService").deleteBrand(a.uuid);
   await TestUtils.waitForCondition(() => service.getActiveBrandUuidForWindow(window) === b.uuid);
   await TestUtils.waitForCondition(() => toolbarHas(replacement.id) && !toolbarHas(itemA.id));
-  await TestUtils.waitForCondition(() =>
-    bookmarkTreeRows(sidebar).some(node => node.bookmarkGuid === replacement.id)
-  );
-  ok(!bookmarkTreeRows(sidebar).some(node => node.bookmarkGuid === itemA.id),
-    "Sidebar switched to the survivor without reopening");
   const survivorMatches = await window.bookmarksForURL(gBrowser.currentURI, b.uuid);
   await waitForStar(!!survivorMatches.length);
   Assert.deepEqual([...BookmarkingUI._itemGuids].sort(),
     survivorMatches.map(bookmark => bookmark.guid).sort(), "Star tracks the survivor's own GUIDs");
-  window.SidebarController.hide();
   is(await bookmarks.fetch(rootA), null, "Deletion removed A's folder");
   ok(await bookmarks.fetch(rootB), "Deletion preserved B's folder");
   ok(await bookmarks.fetch(replacement.id), "Deletion preserved B's bookmark");
@@ -317,6 +302,7 @@ add_task(async function globalAndBrandBookmarkViews() {
       Assert.deepEqual(urls.sort(), expected.sort(), "URL bar bookmark restriction respects the window");
     } finally {
       await bookmarkUrlbarTests.promisePopupClose(win);
+      win.gURLBar.searchMode = null;
     }
   }
 
@@ -378,19 +364,6 @@ add_task(async function globalAndBrandBookmarkViews() {
   await SimpleTest.promiseFocus(window);
   await TestUtils.waitForCondition(() => Services.wm.getMostRecentWindow(null) === window);
   await checkDialogScope(null, own.guid, "A parentless dialog uses the focused Brand window");
-  try {
-    const scopedTree = await showBookmarkSidebar(window);
-    const sidebarWin = scopedTree.ownerDocument.defaultView;
-    ok(sidebarWin, "Sidebar tree has a window");
-    await checkDialogScope(sidebarWin, own.guid, "Sidebar edits follow the embedding Brand");
-    const brandSearch = scopedTree.ownerDocument.getElementById("search-box");
-    brandSearch.value = token;
-    brandSearch.dispatchEvent(new sidebarWin.Event("MozInputSearch:search"));
-    await TestUtils.waitForCondition(() => scopedTree.view.rowCount === 1 &&
-      scopedTree.view.nodeForTreeIndex(0).bookmarkGuid === own.guid);
-  } finally {
-    window.SidebarController.hide();
-  }
 
   const drawer = brandService("BrandWindowController").forWindow(window).drawer;
   const previousOrganizer = Services.wm.getMostRecentWindow("Places:Organizer");
@@ -434,26 +407,7 @@ add_task(async function globalAndBrandBookmarkViews() {
 
   const privateWin = await BrowserTestUtils.openNewBrowserWindow({ private: true });
   try {
-    const tree = await showBookmarkSidebar(privateWin);
-    is(tree.place, "place:type=" + Ci.nsINavHistoryQueryOptions.RESULTS_AS_ROOTS_QUERY,
-      "Private sidebar retains the native roots hierarchy");
-    const otherRow = bookmarkTreeRows(tree).findIndex(node =>
-      PlacesUtils.getConcreteItemGuid(node) === bookmarks.unfiledGuid
-    );
-    ok(otherRow >= 0, "Other Bookmarks has its own tree row");
-    if (!tree.view.isContainerOpen(otherRow)) {
-      tree.view.toggleOpenState(otherRow);
-    }
-    const hasGlobal = () => bookmarkTreeRows(tree).some(node => node.bookmarkGuid === global.guid);
-    await TestUtils.waitForCondition(hasGlobal);
-    ok(!bookmarkTreeRows(tree).some(node => service.isManagedItem(node.bookmarkGuid)),
-      "The global tree hides all Brand folders");
-    const privateSidebarWin = tree.ownerDocument.defaultView;
-    ok(privateSidebarWin, "Private sidebar tree has a window");
-    const searchBox = tree.ownerDocument.getElementById("search-box");
-    searchBox.value = token;
-    searchBox.dispatchEvent(new privateSidebarWin.Event("MozInputSearch:search"));
-    await TestUtils.waitForCondition(() => tree.view.rowCount === 1 && hasGlobal());
+    await assertBookmarkSidebarDisabled(privateWin);
 
     const getOther = () => privateWin.document.getElementById("OtherBookmarks");
     await TestUtils.waitForCondition(() => getOther()?.hidden === false);
@@ -465,18 +419,13 @@ add_task(async function globalAndBrandBookmarkViews() {
     });
     try {
       const child = await insert(nested.guid, "moving");
-      const matchingGuids = () => bookmarkTreeRows(tree).map(node => node.bookmarkGuid);
       await bookmarks.update({
         guid: nested.guid, parentGuid: bookmarks.unfiledGuid, index: bookmarks.DEFAULT_INDEX,
       });
-      await TestUtils.waitForCondition(() => matchingGuids().includes(child.guid));
-      Assert.deepEqual(matchingGuids().sort(), [global.guid, child.guid].sort(),
-        "An open private search picks up the newly global descendant");
+      await searchURLBar(privateWin, [global.url.href, child.url.href]);
       await bookmarks.update({
         guid: nested.guid, parentGuid: service.getCachedFolderGuid(b.uuid), index: bookmarks.DEFAULT_INDEX,
       });
-      await TestUtils.waitForCondition(() => tree.view.rowCount === 1 && hasGlobal());
-      is(searchBox.value, token, "Moving the folder back into a Brand preserves the private search");
     } finally {
       await bookmarks.remove(nested.guid);
     }

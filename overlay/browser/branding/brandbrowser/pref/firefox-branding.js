@@ -147,7 +147,6 @@ pref("pdfjs.enableGuessAltText", false);
 pref("browser.translations.enable", false);
 pref("browser.translations.automaticallyPopup", false);
 pref("extensions.translations.disabled", true);
-pref("browser.search.visualSearch.featureGate", false);
 
 // Firefox Accounts and Sync are not part of the solo-operator workflow.
 pref("identity.fxaccounts.enabled", false);
@@ -189,16 +188,18 @@ pref("extensions.getAddons.showPane", false);
 pref("extensions.htmlaboutaddons.recommendations.enabled", false);
 pref("extensions.htmlaboutaddons.local_model_management", false);
 
-// Keep the address bar free of unsolicited suggestions.
+// Enable search and local address bar suggestions while defaulting Quick Suggest off.
+pref("browser.search.suggest.enabled", true);
+pref("browser.search.visualSearch.featureGate", true);
+pref("browser.urlbar.suggest.searches", true);
+pref("browser.urlbar.suggest.history", true);
+pref("browser.urlbar.suggest.bookmark", true);
+pref("browser.urlbar.suggest.openpage", true);
+pref("browser.urlbar.suggest.engines", true);
 pref("browser.urlbar.suggest.quicksuggest.nonsponsored", false);
 pref("browser.urlbar.suggest.quicksuggest.sponsored", false);
 pref("browser.urlbar.suggest.quicksuggest.all", false);
-pref("browser.urlbar.suggest.searches", false);
 pref("browser.urlbar.suggest.topsites", false);
-pref("browser.urlbar.suggest.history", false);
-pref("browser.urlbar.suggest.bookmark", false);
-pref("browser.urlbar.suggest.openpage", false);
-pref("browser.urlbar.suggest.engines", false);
 pref("browser.urlbar.suggest.quickactions", false);
 pref("browser.urlbar.suggest.addons", false);
 pref("browser.urlbar.suggest.amp", false);
@@ -245,7 +246,6 @@ pref("browser.urlbar.merino.ohttpRelayURL", "");
 pref("browser.urlbar.merino.weather.reportEndpointURL", "");
 pref("browser.urlbar.merino.weather.hourlyEndpointURL", "");
 pref("browser.urlbar.groupLabels.enabled", false);
-pref("browser.search.suggest.enabled", false);
 pref("browser.search.update", false);
 
 // Firefox Home is a blank, non-sponsored surface without stories, tiles, widgets, or remote messages.
@@ -292,9 +292,16 @@ pref("browser.newtabpage.activity-stream.asrouter.userprefs.cfr.features", false
 pref("browser.topsites.useRemoteSetting", false);
 pref("browser.firefox-view.feature-tour", "{\"screen\":\"\",\"complete\":true}");
 
-// The sidebar starts empty and never badges the removed AI chat panel.
+// Disable the Firefox sidebar and Picture-in-Picture.
+pref("brandbrowser.sidebar.disabled", true);
+pref("sidebar.revamp", false);
+pref("sidebar.verticalTabs", false);
+pref("sidebar.visibility", "hide-sidebar");
 pref("sidebar.main.tools", "");
 pref("sidebar.notification.badge.aichat", false);
+pref("media.videocontrols.picture-in-picture.enabled", false);
+pref("media.videocontrols.picture-in-picture.video-toggle.enabled", false);
+pref("media.videocontrols.picture-in-picture.enable-when-switching-tabs.enabled", false);
 
 // Disable Mozilla connectivity probes while leaving normal networking and operator VPNs intact.
 pref("network.connectivity-service.enabled", false);
@@ -306,5 +313,5 @@ pref("browser.contentblocking.category", "standard");
 pref("extensions.activeThemeID", "cyber-brand@cyberbrand.net");
 
 pref("brandbrowser.guard_containers", true);
-pref("brandbrowser.tabsOnBottom", false);
+pref("brandbrowser.tabsOnBottom", true);
 pref("brandbrowser.version", "1.0.0");

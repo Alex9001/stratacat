@@ -15,7 +15,16 @@ const expected = {
   UBLOCK_ORIGIN_XPI: 'uBlock0@raymondhill.net.xpi',
   UBLOCK_ORIGIN_URL: 'https://addons.mozilla.org/firefox/downloads/file/5316374/ublock_origin-1.77.4.xpi',
   UBLOCK_ORIGIN_SHA256: '5ffd52b863d5a02a639423e90252f7a7f8866c5599e360970f4d1f69dfc4b74a',
+  LOCALCDN_ID: '{b86e4813-687a-43e6-ab65-0bde4ab75758}',
+  LOCALCDN_VERSION: '2.6.87',
+  LOCALCDN_XPI: '{b86e4813-687a-43e6-ab65-0bde4ab75758}.xpi',
+  LOCALCDN_URL: 'https://addons.mozilla.org/firefox/downloads/file/5189789/localcdn_fork_of_decentraleyes-2.6.87.xpi',
+  LOCALCDN_SHA256: 'e5a1dd02166c487f0409cd09df8dddb04ab0e4aeb432eeae5330501c615e2dc8',
 };
+const extensions = [
+  { name: 'ublock', prefix: 'UBLOCK_ORIGIN', content: 'valid uBlock Origin xpi' },
+  { name: 'localcdn', prefix: 'LOCALCDN', content: 'valid LocalCDN xpi' },
+];
 
 function fixture(fn) {
   const dir = mkdtempSync(join(tmpdir(), 'ublock-packaging-'));
@@ -25,9 +34,11 @@ function fixture(fn) {
     for (const file of ['common.sh', 'fetch-upstream.sh']) {
       copyFileSync(join(root, 'scripts', file), join(dir, 'scripts', file));
     }
-    const lock = readFileSync(join(root, 'upstream.lock'), 'utf8')
-      .replace(/^UBLOCK_ORIGIN_SHA256=.*$/m, `UBLOCK_ORIGIN_SHA256="${digest('valid xpi')}"`)
+    let lock = readFileSync(join(root, 'upstream.lock'), 'utf8')
       .replace(/^UPSTREAM_SHA256=.*$/m, `UPSTREAM_SHA256=${digest('valid archive')}`);
+    for (const { prefix, content } of extensions) {
+      lock = lock.replace(new RegExp(`^${prefix}_SHA256=.*$`, 'm'), `${prefix}_SHA256="${digest(content)}"`);
+    }
     writeFileSync(join(dir, 'upstream.lock'), lock);
     const env = { ...process.env, PATH: `${join(dir, 'bin')}:${process.env.PATH}` };
     fn(dir, env);
@@ -51,18 +62,25 @@ function buildFixture(t) {
   for (const file of ['build.sh', 'package.sh']) {
     copyFileSync(join(root, 'scripts', file), join(dir, 'scripts', file));
   }
-  // Stub Mach and unrelated asset installs so the cache behavior runs without a Gecko checkout.
+  // Stub Mach and unrelated asset installs while exercising the XPI installs.
   writeFileSync(join(dir, 'scripts', 'common.sh'), `
 repo_dir=$PWD
 build_dir="$repo_dir/build"
 obj_dir="$build_dir/obj"
-UBLOCK_ORIGIN_XPI=fixture.xpi
+UBLOCK_ORIGIN_XPI='${expected.UBLOCK_ORIGIN_XPI}'
 ublock_xpi="$build_dir/$UBLOCK_ORIGIN_XPI"
+LOCALCDN_XPI='${expected.LOCALCDN_XPI}'
+localcdn_xpi="$build_dir/$LOCALCDN_XPI"
 die() { printf '%s\\n' "$*" >&2; exit 1; }
 enter_source() { :; }
 require_build() { :; }
-ensure_ublock_xpi() { :; }
-install() { :; }
+ensure_ublock_xpi() { printf '%s' '${extensions[0].content}' > "$ublock_xpi"; }
+ensure_localcdn_xpi() { printf '%s' '${extensions[1].content}' > "$localcdn_xpi"; }
+install() {
+    if [[ \${4-} == */distribution/extensions/* ]]; then
+        command install "$@"
+    fi
+}
 run_mach() {
     if [[ $1 == package && -e "$obj_dir/dist/bin/browser/.purgecaches" ]]; then
         die "Cache marker survived until Mach packaging"
@@ -84,13 +102,15 @@ run_mach() {
   return { dir, objDir, binDir, marker, run };
 }
 
-test('lock pins the official uBlock release', () => {
+test('lock pins the official uBlock Origin and LocalCDN releases', () => {
   const lock = readFileSync(join(root, 'upstream.lock'), 'utf8');
   for (const [name, value] of Object.entries(expected)) {
     assert.match(lock, new RegExp(`^${name}="${value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}"$`, 'm'));
   }
-  assert.match(expected.UBLOCK_ORIGIN_SHA256, /^[a-f0-9]{64}$/);
-  assert.equal(expected.UBLOCK_ORIGIN_XPI, `${expected.UBLOCK_ORIGIN_ID}.xpi`);
+  for (const { prefix } of extensions) {
+    assert.match(expected[`${prefix}_SHA256`], /^[a-f0-9]{64}$/);
+    assert.equal(expected[`${prefix}_XPI`], `${expected[`${prefix}_ID`]}.xpi`);
+  }
 });
 
 test('packaging scripts have valid bash syntax', () => {
@@ -110,7 +130,7 @@ test('faster builds mark the Gecko cache for purging and full builds clear the m
   assert.deepEqual(run(['scripts/build.sh'], { MOZ_BUILD_DATE: buildDate }), [`build ${buildDate}`]);
 });
 
-test('packaging checks embedded BuildIDs and excludes the Gecko cache marker from the release', async t => {
+test('packaging checks BuildIDs, installs both XPIs, and excludes the Gecko cache marker', async t => {
   const buildId = '20261205010101';
   const olderId = '20261204010101';
   for (const [name, options] of Object.entries({
@@ -169,49 +189,141 @@ test('packaging checks embedded BuildIDs and excludes the Gecko cache marker fro
       const files = execFileSync('tar', ['-tJf', artifact], { encoding: 'utf8' }).trim().split('\n');
       assert.ok(files.includes('brand-browser/application.ini'));
       assert.ok(!files.includes('brand-browser/browser/.purgecaches'));
+      for (const { prefix, content } of extensions) {
+        const file = `brand-browser/distribution/extensions/${expected[`${prefix}_XPI`]}`;
+        assert.equal(execFileSync('tar', ['-xJOf', artifact, file], { encoding: 'utf8' }), content);
+      }
     });
   }
 });
 
-test('verification accepts only matching content and cached XPI works offline', () => fixture((dir, env) => {
+for (const { name, prefix, content } of extensions) {
+  const verify = `verify_${name}_xpi "$${name}_xpi"`;
+  const ensure = `ensure_${name}_xpi`;
+
+  test(`${name} verifies and reuses a matching XPI offline`, () => fixture((dir, env) => {
+    const downloads = join(dir, 'build', 'downloads');
+    mkdirSync(downloads, { recursive: true });
+    const xpi = join(downloads, expected[`${prefix}_XPI`]);
+    writeFileSync(xpi, content);
+    writeFileSync(join(dir, 'bin', 'curl'), '#!/bin/sh\nexit 99\n', { mode: 0o755 });
+    let result = bash(dir, env, `source scripts/common.sh; ${verify}; ${ensure}`);
+    assert.equal(result.status, 0, result.stderr);
+    writeFileSync(xpi, 'wrong');
+    result = bash(dir, env, `source scripts/common.sh; ${verify}`);
+    assert.notEqual(result.status, 0);
+  }));
+
+  test(`${name} removes mismatched and failed partial downloads`, () => fixture((dir, env) => {
+    const curl = join(dir, 'bin', 'curl');
+    const downloads = join(dir, 'build', 'downloads');
+    for (const [exitCode, message] of [[0, /SHA-256 mismatch/], [1, /Failed to download/]]) {
+      writeFileSync(curl, `#!/bin/sh\nwhile [ "$1" != "--output" ]; do shift; done\nprintf partial > "$2"\nexit ${exitCode}\n`, { mode: 0o755 });
+      const result = bash(dir, env, `source scripts/common.sh; ${ensure}`);
+      assert.notEqual(result.status, 0);
+      assert.match(result.stderr, message);
+      assert.deepEqual(readdirSync(downloads), []);
+    }
+  }));
+}
+
+test('fetch downloads both extensions when the Firefox archive is cached', () => fixture((dir, env) => {
   const downloads = join(dir, 'build', 'downloads');
   mkdirSync(downloads, { recursive: true });
-  const xpi = join(downloads, expected.UBLOCK_ORIGIN_XPI);
-  writeFileSync(xpi, 'valid xpi');
-  writeFileSync(join(dir, 'bin', 'curl'), '#!/bin/sh\nexit 99\n', { mode: 0o755 });
-  let result = bash(dir, env, 'source scripts/common.sh; verify_ublock_xpi "$ublock_xpi"; ensure_ublock_xpi');
-  assert.equal(result.status, 0, result.stderr);
-  writeFileSync(xpi, 'wrong');
-  result = bash(dir, env, 'source scripts/common.sh; verify_ublock_xpi "$ublock_xpi"');
-  assert.notEqual(result.status, 0);
-}));
-
-test('mismatched and failed downloads leave no partial files', () => fixture((dir, env) => {
-  const curl = join(dir, 'bin', 'curl');
-  writeFileSync(curl, '#!/bin/sh\nwhile [ "$1" != "--output" ]; do shift; done\nprintf wrong > "$2"\n', { mode: 0o755 });
-  let result = bash(dir, env, 'source scripts/common.sh; ensure_ublock_xpi');
-  assert.notEqual(result.status, 0);
-  assert.match(result.stderr, /SHA-256 mismatch/);
-  assert.deepEqual(readdirSync(join(dir, 'build', 'downloads')), []);
-  writeFileSync(curl, '#!/bin/sh\nwhile [ "$1" != "--output" ]; do shift; done\nprintf partial > "$2"\nexit 1\n', { mode: 0o755 });
-  result = bash(dir, env, 'source scripts/common.sh; ensure_ublock_xpi');
-  assert.notEqual(result.status, 0);
-  assert.deepEqual(readdirSync(join(dir, 'build', 'downloads')), []);
-}));
-
-test('fetch checks uBlock even when the Firefox archive is cached', () => fixture((dir, env) => {
-  const downloads = join(dir, 'build', 'downloads');
-  mkdirSync(downloads, { recursive: true });
-  writeFileSync(join(downloads, 'firefox-153.8.0esr.source.tar.xz'), 'valid archive');
-  writeFileSync(join(dir, 'bin', 'curl'), '#!/bin/sh\nwhile [ "$1" != "--output" ]; do shift; done\nprintf "valid xpi" > "$2"\n', { mode: 0o755 });
+  const archive = join(downloads, 'firefox-153.8.0esr.source.tar.xz');
+  writeFileSync(archive, 'valid archive');
+  writeFileSync(join(downloads, expected.LOCALCDN_XPI), 'stale xpi');
+  writeFileSync(join(dir, 'bin', 'curl'), `#!/bin/sh
+while [ "$1" != "--output" ]; do shift; done
+case "$3" in
+${extensions.map(({ prefix, content }) => `    '${expected[`${prefix}_URL`]}') printf '%s' '${content}' > "$2" ;;`).join('\n')}
+    *) exit 99 ;;
+esac
+`, { mode: 0o755 });
   const result = bash(dir, env, 'bash scripts/fetch-upstream.sh');
   assert.equal(result.status, 0, result.stderr);
-  assert.equal(readFileSync(join(downloads, expected.UBLOCK_ORIGIN_XPI), 'utf8'), 'valid xpi');
-  assert.deepEqual(result.stdout.trim().split('\n'), [join(downloads, 'firefox-153.8.0esr.source.tar.xz'), join(downloads, expected.UBLOCK_ORIGIN_XPI)]);
+  const xpis = extensions.map(({ prefix, content }) => {
+    const xpi = join(downloads, expected[`${prefix}_XPI`]);
+    assert.equal(readFileSync(xpi, 'utf8'), content);
+    return xpi;
+  });
+  assert.deepEqual(result.stdout.trim().split('\n'), [archive, ...xpis]);
 }));
 
-test('package installs the XPI into distribution extensions', () => {
-  const script = readFileSync(join(root, 'scripts', 'package.sh'), 'utf8');
-  assert.match(script, /^ensure_ublock_xpi$/m);
-  assert.match(script, /^install -Dm644 -- "\$ublock_xpi" "\$app_dir\/distribution\/extensions\/\$UBLOCK_ORIGIN_XPI"$/m);
+test('extension policies configure uBlock Origin and LocalCDN to coexist', () => {
+  const { policies } = JSON.parse(readFileSync(join(root, 'config', 'policies.json'), 'utf8'));
+  const managed = policies['3rdparty'].Extensions;
+  const { adminSettings } = managed[expected.UBLOCK_ORIGIN_ID];
+  assert.equal(typeof adminSettings, 'string');
+  const admin = JSON.parse(adminSettings);
+  assert.equal(admin.userSettings.advancedUserEnabled, true);
+  assert.equal(Object.hasOwn(admin, 'userFilters'), false);
+  assert.equal(Object.hasOwn(admin, 'netWhitelist'), false);
+
+  // Firefox CDN mappings from LocalCDN 2.6.87 core/mappings.js.
+  const domains = `
+    ajax.googleapis.com ajax.aspnetcdn.com ajax.microsoft.com cdnjs.cloudflare.com
+    code.jquery.com cdn.jsdelivr.net fonts.googleapis.com yastatic.net
+    yandex.st apps.bdimg.com libs.baidu.com cdn.staticfile.org
+    cdn.bootcss.com mat1.gtimg.com lib.sinaapp.com upcdn.b0.upaiyun.com
+    stackpath.bootstrapcdn.com maxcdn.bootstrapcdn.com netdna.bootstrapcdn.com use.fontawesome.com
+    ajax.cloudflare.com akamai-webcdn.kgstatic.net gitcdn.github.io vjs.zencdn.net
+    cdn.plyr.io cdn.materialdesignicons.com cdn.ravenjs.com js.appboycdn.com
+    cdn.embed.ly cdn.datatables.net mathjax.rstudio.com cdn.mathjax.org
+    code.createjs.com sdn.geekzu.org ajax.proxy.ustclug.org unpkg.com
+    pagecdn.io cdnjs.loli.net ajax.loli.net fonts.loli.net
+    lib.baomitu.com cdn.bootcdn.net fonts.gstatic.com ajax.loli.net.cdn.cloudflare.net
+    akamai-webcdn.kgstatic.net.edgesuite.net apps.bdimg.jomodns.com cdn.bootcdn.net.maoyundns.com cdn.bootcss.com.maoyundns.com
+    cdn.embed.ly.cdn.cloudflare.net cdn.jsdelivr.net.cdn.cloudflare.net cdnjs.loli.net.cdn.cloudflare.net cds.s5x3j6q5.hwcdn.net
+    developer.n.shifen.com dualstack.osff.map.fastly.net fonts.loli.net.cdn.cloudflare.net gateway.cname.ustclug.org
+    gstaticadssl.l.google.com iduwdjf.qiniudns.com jsdelivr.map.fastly.net lb.sae.sina.com.cn
+    lib.baomitu.com.qh-cdn.com mat1.gtimg.com.tegsea.tc.qq.com materialdesignicons.b-cdn.net mscomajax.vo.msecnd.net
+    sdn.inbond.gslb.geekzu.org use.fontawesome.com.cdn.cloudflare.net vo.aicdn.com
+  `.trim().split(/\s+/);
+  assert.equal(domains.length, 67);
+  const behindTheScene = ['*', 'inline-script', '1p-script', '3p-script', '3p-frame', 'image', '3p'];
+  const expectedRules = [
+    ...behindTheScene.map(type => `behind-the-scene * ${type} noop`),
+    ...domains.map(domain => `* ${domain} * noop`),
+  ];
+  const rules = admin.dynamicFilteringString.split('\n');
+  assert.equal(rules.length, expectedRules.length);
+  assert.deepEqual(new Set(rules), new Set(expectedRules));
+
+  assert.deepEqual(managed[expected.LOCALCDN_ID], {
+    hideWelcomePage: true,
+    updateNotification: 0,
+    disablePrefetch: true,
+    stripMetadata: true,
+    blockMissing: false,
+    showIconBadge: true,
+  });
+});
+
+test('policies allow Visual Search and address bar controls and lock Sidebar and PiP off', () => {
+  const { policies } = JSON.parse(readFileSync(join(root, 'config', 'policies.json'), 'utf8'));
+  const { Preferences: preferences, FirefoxSuggest: suggest } = policies;
+  assert.equal(Object.hasOwn(policies, 'VisualSearchEnabled'), false);
+  assert.equal(Object.hasOwn(suggest, 'Locked'), false);
+  assert.equal(Object.hasOwn(preferences, 'browser.urlbar.suggest.engines'), false);
+  assert.equal(Object.hasOwn(preferences, 'browser.urlbar.suggest.quickactions'), false);
+
+  // Firefox Policies.sys.mjs allowedPrefixes used by this distribution.
+  const allowedPrefixes = ['browser.', 'datareporting.policy.', 'extensions.', 'media.', 'pdfjs.', 'sidebar.'];
+  for (const key of Object.keys(preferences)) {
+    assert.ok(allowedPrefixes.some(prefix => key.startsWith(prefix)), `Disallowed preference ${key}`);
+  }
+
+  const lockedPreferences = {
+    'browser.urlbar.quicksuggest.online.enabled': false,
+    'sidebar.revamp': false,
+    'sidebar.verticalTabs': false,
+    'sidebar.visibility': 'hide-sidebar',
+    'media.videocontrols.picture-in-picture.enabled': false,
+    'media.videocontrols.picture-in-picture.video-toggle.enabled': false,
+    'media.videocontrols.picture-in-picture.enable-when-switching-tabs.enabled': false,
+  };
+  for (const [key, value] of Object.entries(lockedPreferences)) {
+    assert.deepEqual(preferences[key], { Value: value, Status: 'locked' }, key);
+  }
 });

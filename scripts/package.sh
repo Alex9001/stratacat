@@ -27,6 +27,7 @@ ensure_fresh_binary_buildid() {
 enter_source
 require_build
 ensure_ublock_xpi
+ensure_localcdn_xpi
 ensure_fresh_binary_buildid
 run_mach package
 
@@ -72,6 +73,7 @@ fi
 install -m755 -- "$agent" "$app_dir/brandbrowser-agent"
 install -Dm644 -- "$repo_dir/config/policies.json" "$app_dir/distribution/policies.json"
 install -Dm644 -- "$ublock_xpi" "$app_dir/distribution/extensions/$UBLOCK_ORIGIN_XPI"
+install -Dm644 -- "$localcdn_xpi" "$app_dir/distribution/extensions/$LOCALCDN_XPI"
 if [[ -f "$repo_dir/packaging/brand-browser.desktop" ]]; then
     install -m644 -- "$repo_dir/packaging/brand-browser.desktop" "$app_dir/brand-browser.desktop"
 fi

@@ -11,3 +11,7 @@
 0011-agent-process-focus-and-ime.patch
 0012-agent-chrome-containment.patch
 0013-per-brand-bookmarks.patch
+0014-per-brand-privacy-controls.patch
+0015-disable-sidebar-and-pip.patch
+0016-brand-scoped-settings-and-context-menu.patch
+0017-power-user-settings-rework.patch

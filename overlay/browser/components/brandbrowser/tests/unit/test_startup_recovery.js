@@ -16,14 +16,24 @@ add_task(async function corruptCatalogDoesNotPreventServiceStartupOrPrefLocks() 
   registerCleanupFunction(() => glue.shutdown());
 
   for (const name of [
-    "browser.urlbar.suggest.openpage",
-    "browser.urlbar.suggest.bookmark",
-    "browser.urlbar.suggest.history",
-    "browser.urlbar.suggest.topsites",
+    "places.history.enabled",
+    "brandbrowser.sidebar.disabled",
+    "sidebar.revamp",
+    "sidebar.verticalTabs",
+    "media.videocontrols.picture-in-picture.enabled",
     "privacy.userContext.enabled",
     "network.proxy.failover_direct",
   ]) {
     Assert.ok(Services.prefs.prefIsLocked(name), `${name} is locked`);
+  }
+  for (const name of [
+    "browser.urlbar.suggest.openpage",
+    "browser.urlbar.suggest.bookmark",
+    "browser.urlbar.suggest.history",
+    "browser.urlbar.suggest.searches",
+    "browser.search.suggest.enabled",
+  ]) {
+    Assert.ok(!Services.prefs.prefIsLocked(name), `${name} remains unlocked`);
   }
   const manager = brandModule("BrandTunnelManager");
   for (const [brand, blocked] of [[direct, false], [routed, true]]) {

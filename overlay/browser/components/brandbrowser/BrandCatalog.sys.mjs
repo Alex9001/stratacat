@@ -13,9 +13,41 @@ ChromeUtils.defineESModuleGetters(lazy, {
 });
 import {
   CATALOG_DDL,
+  DEFAULT_BRAND_PRIVACY,
+  normalizeBrandPrivacy,
+  serializeBrandPrivacyOverrides,
   allocateNextUserContextId,
 } from "resource:///modules/brandbrowser/core/BrandSchema.mjs";
 import { normalizeAllowedOrigins } from "resource:///modules/brandbrowser/core/BrandAgentProtocol.mjs";
+
+const PRIVACY_PREF = "brandbrowser.privacy.overrides";
+const PRIVACY_PARTS = "brandbrowser.privacy.overrideParts";
+const PREF_IPC_LIMIT = 4096;
+
+// Navigator's WebIDL exposure gates are global. Remember a disabled gate
+// while a Brand needs the interface, so native contexts retain their
+// original request policy and the last opt-out restores the original pref.
+function syncExposurePref(pref, setting, needed) {
+  const prefs = Services.prefs;
+  if (prefs.prefIsLocked(pref)) {
+    return;
+  }
+  const saved = `brandbrowser.privacy.disabledGate.${setting}`;
+  const previous = prefs.getIntPref(saved, 0);
+  if (needed && !prefs.getBoolPref(pref)) {
+    if (!previous) {
+      prefs.setIntPref(saved, prefs.prefHasUserValue(pref) ? 2 : 1);
+    }
+    prefs.setBoolPref(pref, true);
+  } else if (!needed && previous) {
+    if (previous === 2) {
+      prefs.setBoolPref(pref, false);
+    } else {
+      prefs.clearUserPref(pref);
+    }
+    prefs.clearUserPref(saved);
+  }
+}
 
 const DATABASE_FILE = "brands.sqlite";
 // An unavailable catalog cannot distinguish a native container from one whose
@@ -299,6 +331,7 @@ export const BrandCatalog = {
   _initPromise: null,
   _queue: Promise.resolve(),
   _brandCache: new Map(),
+  _privacyByBrand: new Map(),
   _retiredContextIds: new Set(),
   _recovery: null,
   _listeners: new Set(),
@@ -342,6 +375,14 @@ export const BrandCatalog = {
   // BrowserGlue begins SessionStartup synchronously. Load just the durable
   // deny-list before returning control to it, even on a slow profile disk.
   primeRetiredContexts() {
+    // Gecko sanitizes dynamically named string prefs without a default in
+    // content processes. Register these before the first content launch.
+    const defaults = Services.prefs.getDefaultBranch("");
+    defaults.setStringPref(PRIVACY_PREF, "{}");
+    const parts = Math.abs(Services.prefs.getIntPref(PRIVACY_PARTS, 0));
+    for (let i = 0; i < Math.min(parts, 256); i++) {
+      defaults.setStringPref(`${PRIVACY_PARTS}.${i}`, "");
+    }
     let connection = null;
     try {
       const saved = Services.prefs.getStringPref(RECOVERY_PREF, "");
@@ -408,6 +449,11 @@ export const BrandCatalog = {
         .filter(Boolean)) {
         await this._db.execute(sql);
       }
+      await this._db.execute(
+        `INSERT OR IGNORE INTO brand_privacy(brand_uuid,settings_json,updated_at)
+         SELECT id,:json,updated_at FROM brands`,
+        { json: JSON.stringify(DEFAULT_BRAND_PRIVACY) },
+      );
       await this._db.execute(`CREATE TABLE IF NOT EXISTS brand_rail (
         brand_id TEXT PRIMARY KEY REFERENCES brands(id) ON DELETE CASCADE,
         position INTEGER NOT NULL, presentation TEXT NOT NULL)`);
@@ -421,7 +467,23 @@ export const BrandCatalog = {
     this._retiredContextIds = new Set(numericUserContextIds(
       retired.map(row => row.getResultByName("user_context_id")),
     ));
+    for (const row of await this._db.execute("SELECT brand_uuid, settings_json FROM brand_privacy")) {
+      const uuid = row.getResultByName("brand_uuid");
+      let settings = DEFAULT_BRAND_PRIVACY;
+      try {
+        settings = normalizeBrandPrivacy(
+          JSON.parse(row.getResultByName("settings_json")),
+        );
+      } catch (error) {
+        console.error(
+          `BrandCatalog: ignoring malformed privacy settings for ${uuid}`,
+          error,
+        );
+      }
+      this._privacyByBrand.set(uuid, Object.freeze(settings));
+    }
     await this._refresh();
+    this.syncPrivacyOverrides();
     // Rebuild only catalog-owned identities using their original numeric IDs.
     for (const brand of this._brandCache.values()) {
       if (!this.isContextIdRetiredCached(brand.userContextId)) {
@@ -539,6 +601,73 @@ export const BrandCatalog = {
     const result = this._queue.then(() => this.init()).then(operation);
     this._queue = result.catch(() => {});
     return result;
+  },
+
+  getCachedBrandPrivacy(uuid) {
+    return this.getCachedBrand(uuid)
+      ? this._privacyByBrand.get(uuid) ?? DEFAULT_BRAND_PRIVACY
+      : null;
+  },
+
+  async getBrandPrivacy(uuid) {
+    await this.init();
+    return this.getCachedBrandPrivacy(uuid);
+  },
+
+  setBrandPrivacy(uuid, partialSettings) {
+    return this._run(async () => {
+      const brand = await this.assertBrandWritable(uuid);
+      const merged = { ...this.getCachedBrandPrivacy(brand.uuid) };
+      for (const [key, value] of Object.entries(
+        partialSettings && typeof partialSettings === "object" ? partialSettings : {},
+      )) {
+        if (value !== undefined) {
+          merged[key] = value;
+        }
+      }
+      const settings = Object.freeze(normalizeBrandPrivacy(merged));
+      await this._db.execute(
+        `INSERT INTO brand_privacy(brand_uuid,settings_json,updated_at) VALUES(:uuid,:json,:time)
+         ON CONFLICT(brand_uuid) DO UPDATE SET settings_json=excluded.settings_json,updated_at=excluded.updated_at`,
+        { uuid: brand.uuid, json: JSON.stringify(settings), time: Date.now() },
+      );
+      this._privacyByBrand.set(brand.uuid, settings);
+      this.syncPrivacyOverrides();
+      Services.obs.notifyObservers(null, "brandbrowser-privacy-changed", brand.uuid);
+      return settings;
+    });
+  },
+
+  syncPrivacyOverrides() {
+    const entries = this.getCachedBrands().map(({ uuid, userContextId }) => ({
+      userContextId, settings: this.getCachedBrandPrivacy(uuid),
+    }));
+    const json = serializeBrandPrivacyOverrides(entries);
+    const defaults = Services.prefs.getDefaultBranch("");
+    defaults.setStringPref(PRIVACY_PREF, "{}");
+    const previous = Services.prefs.getIntPref(PRIVACY_PARTS, 0);
+    const parts = json.length > PREF_IPC_LIMIT ? Math.ceil(json.length / PREF_IPC_LIMIT) : 0;
+    // libpref skips strings larger than 4 KiB when sending preferences to
+    // children. Publish complete chunks before changing the signed count.
+    for (let i = 0; i < parts; i++) {
+      const key = `${PRIVACY_PARTS}.${i}`;
+      defaults.setStringPref(key, "");
+      Services.prefs.setStringPref(key, json.slice(i * PREF_IPC_LIMIT, (i + 1) * PREF_IPC_LIMIT));
+    }
+    if (parts) {
+      Services.prefs.setIntPref(PRIVACY_PARTS, previous > 0 ? -parts : parts);
+    }
+    Services.prefs.setStringPref(PRIVACY_PREF, json);
+    if (!parts && previous) {
+      Services.prefs.clearUserPref(PRIVACY_PARTS);
+    }
+    for (let i = parts; i < Math.min(Math.abs(previous), 256); i++) {
+      Services.prefs.clearUserPref(`${PRIVACY_PARTS}.${i}`);
+    }
+    syncExposurePref("geo.enabled", "geoEnabled",
+      entries.some(({ settings }) => settings.geoEnabled));
+    syncExposurePref("dom.screenwakelock.enabled", "screenWakeLock",
+      entries.some(({ settings }) => settings.screenWakeLock));
   },
 
   getCachedBrands() {
@@ -697,6 +826,12 @@ export const BrandCatalog = {
             time,
           },
         );
+        if (!old) {
+          await db.execute(
+            "INSERT INTO brand_privacy(brand_uuid,settings_json,updated_at) VALUES(:id,:json,:time)",
+            { id, json: JSON.stringify(DEFAULT_BRAND_PRIVACY), time },
+          );
+        }
         if (!brand.route) {
           await db.execute("DELETE FROM routes WHERE id=:id", { id });
         }
@@ -739,6 +874,10 @@ export const BrandCatalog = {
       throw error;
     }
     await this._refresh();
+    if (!old) {
+      this._privacyByBrand.set(id, DEFAULT_BRAND_PRIVACY);
+      this.syncPrivacyOverrides();
+    }
     return this.getCachedBrand(id);
   },
 
@@ -984,6 +1123,7 @@ export const BrandCatalog = {
         );
       });
       this._brandCache.delete(uuid);
+      this._privacyByBrand.delete(uuid);
       this.notifyListeners("brands");
     });
   },
@@ -1124,6 +1264,7 @@ export const BrandCatalog = {
     this._db = null;
     this._initPromise = null;
     this._brandCache.clear();
+    this._privacyByBrand.clear();
     this._retiredContextIds.clear();
     this._recovery = null;
     try {
@@ -1193,6 +1334,14 @@ export const BrandBackendAdapter = {
 
   avatarURL(path) {
     return BrandCatalog.avatarURL(path);
+  },
+
+  getBrandPrivacy(uuid) {
+    return BrandCatalog.getBrandPrivacy(uuid);
+  },
+
+  setBrandPrivacy(uuid, partialSettings) {
+    return BrandCatalog.setBrandPrivacy(uuid, partialSettings);
   },
 
   getBrandAgentPolicy(uuid) {

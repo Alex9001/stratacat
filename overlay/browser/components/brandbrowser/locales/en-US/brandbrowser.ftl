@@ -136,6 +136,14 @@ brandbrowser-agent-take-over-menu =
 brandbrowser-agent-stop-menu =
     .label = Stop Agent (Kill Switch)
 
+# $name (String) - The visual search service name.
+brandbrowser-context-image-search =
+    .label = Search Image with { $name }
+brandbrowser-context-image-search-menu =
+    .label = Search Image with
+brandbrowser-context-image-search-all =
+    .label = Search with All Enabled Services
+
 brandbrowser-create-title = Create Brand
 brandbrowser-edit-title = Edit Brand
 brandbrowser-identity-section = Brand identity

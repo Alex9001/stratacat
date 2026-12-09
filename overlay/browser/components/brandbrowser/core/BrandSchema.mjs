@@ -2,6 +2,51 @@ export const MIN_USER_CONTEXT_ID = 6;
 export const MAX_USER_CONTEXT_ID = 0x7ffffffe;
 export const RESERVED_USER_CONTEXT_IDS = Object.freeze([0, 1, 2, 3, 4, 5]);
 
+export const DEFAULT_BRAND_PRIVACY = Object.freeze({
+  resistFingerprinting: false,
+  letterboxing: false,
+  spoofTimezoneUtc: true,
+  allowDynamicTheme: true,
+  strictFirstPartyIsolation: false,
+  mockBeaconApi: false,
+  geoEnabled: false,
+  geoUseNetwork: false,
+  screenWakeLock: false,
+  videoWakeLock: true,
+});
+
+export function normalizeBrandPrivacy(input) {
+  const source = input && typeof input === "object" ? input : {};
+  return Object.fromEntries(Object.entries(DEFAULT_BRAND_PRIVACY).map(
+    ([key, fallback]) => [
+      key,
+      Boolean(source[key] === undefined ? fallback : source[key]),
+    ],
+  ));
+}
+
+// Sorting before insertion keeps even non-array-index uint32 keys in numeric
+// order. Normalizing each value also fixes its field order independently of
+// SQLite row order.
+export function serializeBrandPrivacyOverrides(entries) {
+  const normalized = new Map();
+  for (const entry of entries) {
+    const { userContextId, settings } = entry ?? {};
+    if (typeof userContextId !== "number" && typeof userContextId !== "string") {
+      continue;
+    }
+    const id = Number(userContextId);
+    if (Number.isInteger(id) && id > 0 && id <= 0xffffffff) {
+      normalized.set(id, normalizeBrandPrivacy(settings));
+    }
+  }
+  const overrides = {};
+  for (const id of [...normalized.keys()].sort((a, b) => a - b)) {
+    overrides[String(id)] = normalized.get(id);
+  }
+  return JSON.stringify(overrides);
+}
+
 export const CATALOG_DDL = `
 CREATE TABLE IF NOT EXISTS meta (
   key TEXT PRIMARY KEY,
@@ -41,6 +86,12 @@ CREATE TABLE IF NOT EXISTS brands (
   created_at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL,
   last_active_at INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS brand_privacy (
+  brand_uuid TEXT PRIMARY KEY REFERENCES brands(id) ON DELETE CASCADE,
+  settings_json TEXT NOT NULL,
+  updated_at INTEGER NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS brand_bookmark_roots (

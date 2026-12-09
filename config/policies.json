@@ -1,5 +1,20 @@
 {
   "policies": {
+    "3rdparty": {
+      "Extensions": {
+        "uBlock0@raymondhill.net": {
+          "adminSettings": "{\"userSettings\":{\"advancedUserEnabled\":true},\"dynamicFilteringString\":\"behind-the-scene * * noop\\nbehind-the-scene * inline-script noop\\nbehind-the-scene * 1p-script noop\\nbehind-the-scene * 3p-script noop\\nbehind-the-scene * 3p-frame noop\\nbehind-the-scene * image noop\\nbehind-the-scene * 3p noop\\n* ajax.googleapis.com * noop\\n* ajax.aspnetcdn.com * noop\\n* ajax.microsoft.com * noop\\n* cdnjs.cloudflare.com * noop\\n* code.jquery.com * noop\\n* cdn.jsdelivr.net * noop\\n* fonts.googleapis.com * noop\\n* yastatic.net * noop\\n* yandex.st * noop\\n* apps.bdimg.com * noop\\n* libs.baidu.com * noop\\n* cdn.staticfile.org * noop\\n* cdn.bootcss.com * noop\\n* mat1.gtimg.com * noop\\n* lib.sinaapp.com * noop\\n* upcdn.b0.upaiyun.com * noop\\n* stackpath.bootstrapcdn.com * noop\\n* maxcdn.bootstrapcdn.com * noop\\n* netdna.bootstrapcdn.com * noop\\n* use.fontawesome.com * noop\\n* ajax.cloudflare.com * noop\\n* akamai-webcdn.kgstatic.net * noop\\n* gitcdn.github.io * noop\\n* vjs.zencdn.net * noop\\n* cdn.plyr.io * noop\\n* cdn.materialdesignicons.com * noop\\n* cdn.ravenjs.com * noop\\n* js.appboycdn.com * noop\\n* cdn.embed.ly * noop\\n* cdn.datatables.net * noop\\n* mathjax.rstudio.com * noop\\n* cdn.mathjax.org * noop\\n* code.createjs.com * noop\\n* sdn.geekzu.org * noop\\n* ajax.proxy.ustclug.org * noop\\n* unpkg.com * noop\\n* pagecdn.io * noop\\n* cdnjs.loli.net * noop\\n* ajax.loli.net * noop\\n* fonts.loli.net * noop\\n* lib.baomitu.com * noop\\n* cdn.bootcdn.net * noop\\n* fonts.gstatic.com * noop\\n* ajax.loli.net.cdn.cloudflare.net * noop\\n* akamai-webcdn.kgstatic.net.edgesuite.net * noop\\n* apps.bdimg.jomodns.com * noop\\n* cdn.bootcdn.net.maoyundns.com * noop\\n* cdn.bootcss.com.maoyundns.com * noop\\n* cdn.embed.ly.cdn.cloudflare.net * noop\\n* cdn.jsdelivr.net.cdn.cloudflare.net * noop\\n* cdnjs.loli.net.cdn.cloudflare.net * noop\\n* cds.s5x3j6q5.hwcdn.net * noop\\n* developer.n.shifen.com * noop\\n* dualstack.osff.map.fastly.net * noop\\n* fonts.loli.net.cdn.cloudflare.net * noop\\n* gateway.cname.ustclug.org * noop\\n* gstaticadssl.l.google.com * noop\\n* iduwdjf.qiniudns.com * noop\\n* jsdelivr.map.fastly.net * noop\\n* lb.sae.sina.com.cn * noop\\n* lib.baomitu.com.qh-cdn.com * noop\\n* mat1.gtimg.com.tegsea.tc.qq.com * noop\\n* materialdesignicons.b-cdn.net * noop\\n* mscomajax.vo.msecnd.net * noop\\n* sdn.inbond.gslb.geekzu.org * noop\\n* use.fontawesome.com.cdn.cloudflare.net * noop\\n* vo.aicdn.com * noop\"}"
+        },
+        "{b86e4813-687a-43e6-ab65-0bde4ab75758}": {
+          "hideWelcomePage": true,
+          "updateNotification": 0,
+          "disablePrefetch": true,
+          "stripMetadata": true,
+          "blockMissing": false,
+          "showIconBadge": true
+        }
+      }
+    },
     "AIControls": {
       "Default": {
         "Value": "blocked",
@@ -30,7 +45,6 @@
         "Locked": true
       }
     },
-    "VisualSearchEnabled": false,
     "SearchEngines": {
       "Remove": [
         "Perplexity",
@@ -89,8 +103,7 @@
       "WebSuggestions": false,
       "SponsoredSuggestions": false,
       "ImproveSuggest": false,
-      "OnlineEnabled": false,
-      "Locked": true
+      "OnlineEnabled": false
     },
     "UserMessaging": {
       "WhatsNew": false,
@@ -211,14 +224,6 @@
         "Value": false,
         "Status": "locked"
       },
-      "browser.urlbar.suggest.engines": {
-        "Value": false,
-        "Status": "locked"
-      },
-      "browser.urlbar.suggest.quickactions": {
-        "Value": false,
-        "Status": "locked"
-      },
       "browser.urlbar.quicksuggest.enabled": {
         "Value": false,
         "Status": "locked"
@@ -264,6 +269,30 @@
         "Status": "locked"
       },
       "sidebar.notification.badge.aichat": {
+        "Value": false,
+        "Status": "locked"
+      },
+      "sidebar.revamp": {
+        "Value": false,
+        "Status": "locked"
+      },
+      "sidebar.verticalTabs": {
+        "Value": false,
+        "Status": "locked"
+      },
+      "sidebar.visibility": {
+        "Value": "hide-sidebar",
+        "Status": "locked"
+      },
+      "media.videocontrols.picture-in-picture.enabled": {
+        "Value": false,
+        "Status": "locked"
+      },
+      "media.videocontrols.picture-in-picture.video-toggle.enabled": {
+        "Value": false,
+        "Status": "locked"
+      },
+      "media.videocontrols.picture-in-picture.enable-when-switching-tabs.enabled": {
         "Value": false,
         "Status": "locked"
       },

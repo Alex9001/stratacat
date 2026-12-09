@@ -12,4 +12,5 @@ if ! [[ -f "$archive" ]] || ! verify_archive "$archive"; then
     mv -fT -- "$download" "$archive"
 fi
 ensure_ublock_xpi
-printf '%s\n' "$archive" "$ublock_xpi"
+ensure_localcdn_xpi
+printf '%s\n' "$archive" "$ublock_xpi" "$localcdn_xpi"

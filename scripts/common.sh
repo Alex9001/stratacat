@@ -17,6 +17,7 @@ die() {
 source "$repo_dir/upstream.lock"
 archive="$build_dir/downloads/$UPSTREAM_TARBALL"
 ublock_xpi="$build_dir/downloads/$UBLOCK_ORIGIN_XPI"
+localcdn_xpi="$build_dir/downloads/$LOCALCDN_XPI"
 
 verify_archive() {
     printf '%s  %s\n' "$UPSTREAM_SHA256" "$1" | sha256sum --check --status
@@ -26,20 +27,33 @@ verify_ublock_xpi() {
     printf '%s  %s\n' "$UBLOCK_ORIGIN_SHA256" "$1" | sha256sum --check --status
 }
 
-ensure_ublock_xpi() (
-    if [[ -f "$ublock_xpi" ]] && verify_ublock_xpi "$ublock_xpi"; then
+verify_localcdn_xpi() {
+    printf '%s  %s\n' "$LOCALCDN_SHA256" "$1" | sha256sum --check --status
+}
+
+ensure_xpi() (
+    local xpi="$1" url="$2" verify="$3" download
+    local filename="${xpi##*/}"
+    if [[ -f "$xpi" ]] && "$verify" "$xpi"; then
         return 0
     fi
 
-    mkdir -p -- "$(dirname -- "$ublock_xpi")"
-    local download
-    download=$(mktemp "$(dirname -- "$ublock_xpi")/$UBLOCK_ORIGIN_XPI.part.XXXXXXXX")
+    mkdir -p -- "$(dirname -- "$xpi")"
+    download=$(mktemp "$xpi.part.XXXXXXXX")
     trap 'rm -f -- "$download"' EXIT
-    curl --fail --location --silent --show-error --retry 3 --output "$download" "$UBLOCK_ORIGIN_URL" ||
-        die "Failed to download $UBLOCK_ORIGIN_XPI"
-    verify_ublock_xpi "$download" || die "SHA-256 mismatch for $UBLOCK_ORIGIN_XPI"
-    mv -fT -- "$download" "$ublock_xpi"
+    curl --fail --location --silent --show-error --retry 3 --output "$download" "$url" ||
+        die "Failed to download $filename"
+    "$verify" "$download" || die "SHA-256 mismatch for $filename"
+    mv -fT -- "$download" "$xpi"
 )
+
+ensure_ublock_xpi() {
+    ensure_xpi "$ublock_xpi" "$UBLOCK_ORIGIN_URL" verify_ublock_xpi
+}
+
+ensure_localcdn_xpi() {
+    ensure_xpi "$localcdn_xpi" "$LOCALCDN_URL" verify_localcdn_xpi
+}
 
 select_source() {
     local series="$patch_dir/series" patch patch_id

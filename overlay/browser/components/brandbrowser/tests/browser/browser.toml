@@ -13,3 +13,4 @@ support-files = [
 ["browser_brand_deletion_recovery.js"]
 ["browser_brand_agent_background.js"]
 ["browser_brand_bookmarks.js"]
+["browser_brand_power_user_privacy_and_settings.js"]

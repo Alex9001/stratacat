@@ -636,6 +636,24 @@ function loadCatalog() {
       join: (...parts) => parts.join("/"),
     },
     CATALOG_DDL: "",
+    DEFAULT_BRAND_PRIVACY: {
+      resistFingerprinting: false,
+      letterboxing: false,
+      spoofTimezoneUtc: true,
+      allowDynamicTheme: true,
+      strictFirstPartyIsolation: false,
+      mockBeaconApi: false,
+      geoEnabled: false,
+      geoUseNetwork: false,
+      screenWakeLock: false,
+      videoWakeLock: true,
+    },
+    normalizeBrandPrivacy(input) {
+      return { ...this.DEFAULT_BRAND_PRIVACY, ...(input || {}) };
+    },
+    serializeBrandPrivacyOverrides() {
+      return "{}";
+    },
     allocateNextUserContextId() {
       return 6;
     },
@@ -665,6 +683,8 @@ async function saveBrandPresentation(catalog, cachedBrands, draft = {}, uuid, re
   };
   catalog._brandCache = new Map(cachedBrands.map(brand => [brand.uuid, brand]));
   catalog._retiredContextIds = new Set(retiredContextIds);
+  catalog._privacyByBrand = new Map();
+  catalog.syncPrivacyOverrides = () => {};
   catalog._refresh = async () => {};
   catalog.notifyListeners = () => {};
   await catalog._save({ name: "Test Brand", ...draft }, uuid);
@@ -1703,10 +1723,7 @@ test("Brand Browser chrome uses sidebar theme tokens, tinting, and hidden stock 
   );
   assert.doesNotMatch(css, /linear-gradient\(var\(--toolbar-background-color\)/);
   assert.match(css, /\.brandbrowser-badge\s*\{[^}]*border:\s*1px solid var\(--brandbrowser-badge-ring\);/);
-  assert.match(
-    css,
-    /@media\s+-moz-pref\("sidebar\.verticalTabs"\)\s*\{\s*#brandbrowser-rail\s*\{\s*color-scheme:\s*inherit;\s*\}\s*\}/
-  );
+  assert.doesNotMatch(css, /sidebar\.verticalTabs/);
   assert.doesNotMatch(css, /brandbrowser-active-pill/);
   for (const required of [
     ":root[brandbrowser-active][brandbrowser-tint-chrome]",
@@ -1754,6 +1771,7 @@ test("Brand Browser chrome uses sidebar theme tokens, tinting, and hidden stock 
 
   assert.match(css, /:root\[brandbrowser-active\]\[brandbrowser-tint-chrome\]\s+#tabbrowser-tabs\s+\.tab-background\[selected\],/);
   const selectedTabRule = extractRuleBody(/:root\[brandbrowser-active\]\[brandbrowser-tint-chrome\]\s+#tabbrowser-tabs\s+\.tab-background\[selected\],\s*:root\[brandbrowser-active\]\[brandbrowser-tint-chrome\]\s+#tabbrowser-tabs\s+\.tabbrowser-tab\[selected\]\s+\.tab-background\s*\{/);
+  assert.match(selectedTabRule, /background-color:.*var\(--brandbrowser-tint-ink\)/);
   assert.match(selectedTabRule, /border-color:\s*var\(--brandbrowser-accent\);/);
   assert.match(selectedTabRule, /outline-color:\s*var\(--brandbrowser-accent\);/);
   const navBarRule = extractRuleBody(/:root\[brandbrowser-active\]\[brandbrowser-tint-chrome\]\s+#nav-bar\s*\{/);
@@ -1761,6 +1779,10 @@ test("Brand Browser chrome uses sidebar theme tokens, tinting, and hidden stock 
   assert.doesNotMatch(navBarRule, /backdrop-filter/);
   assert.match(css, /\.tabbrowser-tab\[usercontextid\] > \.tab-stack > \.tab-background > \.tab-context-line\s*\{\s*display:\s*none\s*!important/);
   assert.match(css, /\.tabbrowser-tab\[brand-agent-state\] .tab-content::after\s*\{\s*content:\s*"✦ AI"/);
+  const agentBorderRule = extractRuleBody(/\.tabbrowser-tab\[brand-agent-state\] > \.tab-stack > \.tab-background::after\s*\{/);
+  assert.match(agentBorderRule, /border:\s*1px solid var\(--brandbrowser-agent-color\)/);
+  assert.match(agentBorderRule, /border-radius:\s*inherit/);
+  assert.match(agentBorderRule, /box-shadow:.*var\(--brandbrowser-agent-glow\)/);
   const urlbarFocusRule = extractRuleBody(/:root\[brandbrowser-active\]\[brandbrowser-tint-chrome\]\s+#urlbar\[focused\]\s+#urlbar-background\s*\{/);
   assert.match(urlbarFocusRule, /outline-color:\s*var\(--brandbrowser-accent\);/);
   assert.match(urlbarFocusRule, /--focus-outline-color:\s*var\(--brandbrowser-accent\);/);
@@ -1769,19 +1791,16 @@ test("Brand Browser chrome uses sidebar theme tokens, tinting, and hidden stock 
   assert.match(forcedColors, /#tabbrowser-tabs\s+\.tab-background\[selected\]/);
   assert.match(forcedColors, /#urlbar-background\s*\{\s*background-color:\s*Field\s*!important;\s*background-image:\s*none\s*!important;\s*color:\s*FieldText;/);
 
-  assert.ok(
-    css.includes("@media -moz-pref('brandbrowser.tabsOnBottom') and (not -moz-pref('sidebar.verticalTabs'))"),
-    "includes the tabs-on-bottom media query",
-  );
+  const bottomTabsRule = extractRuleBody(/@media -moz-pref\('brandbrowser\.tabsOnBottom'\)\s*\{/);
   for (const [selector, order] of [
     ["#toolbar-menubar", 0],
     ["#nav-bar", 1],
     ["#PersonalToolbar", 2],
     ["#TabsToolbar", 3],
   ]) {
-    assert.match(css, new RegExp(`${selector}\\s*\\{\\s*order:\\s*${order};`), `${selector} has order ${order}`);
+    assert.match(bottomTabsRule, new RegExp(`${selector}\\s*\\{\\s*order:\\s*${order};`), `${selector} has order ${order}`);
   }
-  assert.match(css, /#nav-bar\s*\{\s*order:\s*1;\s*z-index:\s*2;/);
+  assert.match(bottomTabsRule, /#nav-bar\s*\{\s*order:\s*1;\s*z-index:\s*2;\s*box-shadow:\s*none\s*!important;/);
   assert.match(css, /:root\[customtitlebar\]:not\(\[inFullscreen\]\)\s+#toolbar-menubar:is\(\[autohide\]:not\(\[autohide="false"\]\),\s*\[collapsed\]:not\(\[collapsed="false"\]\)\)\s*~\s*#nav-bar\s*>\s*\.titlebar-buttonbox-container\s*\{\s*display:\s*flex;/);
   assert.match(css, /@media\s+\(-moz-platform:\s*macos\)\s*\{\s*:root\[customtitlebar\]:not\(\[inFullscreen\]\)\s+#nav-bar\s*>\s*\.titlebar-buttonbox-container\s*\{\s*display:\s*flex;/);
   assert.match(css, /:root\[customtitlebar\]\s+#TabsToolbar\s*>\s*:is\(\.titlebar-buttonbox-container,\s*\.titlebar-spacer\)\s*\{\s*display:\s*none;/);
@@ -1790,6 +1809,96 @@ test("Brand Browser chrome uses sidebar theme tokens, tinting, and hidden stock 
   assert.match(css, /\.brandbrowser-drawer\s+\.brandbrowser-library-row\s*\{[^}]*background-color:\s*var\(--brandbrowser-surface\)\s*;/);
   assert.doesNotMatch(css, /image\(var\(--/);
   assert.doesNotMatch(css, /#(?:e9e9ef|202129)\b/i);
+});
+
+test("the bookmarks toolbar gives the search bar a bounded width at the end", () => {
+  const css = readFileSync(path.join(CONTENT_DIR, "brandbrowser.css"), "utf8");
+  assert.match(css, /#PersonalToolbar #personal-bookmarks\s*\{\s*flex:\s*1 1 auto;\s*min-inline-size:\s*0;/);
+  const searchRule = css.match(/#PersonalToolbar :is\(#search-container, #wrapper-search-container\)\s*\{([^}]+)\}/)?.[1];
+  assert.ok(searchRule);
+  for (const declaration of [
+    "flex: 0 0 auto !important;",
+    "inline-size: clamp(160px, 18vw, 240px) !important;",
+    "min-inline-size: 140px !important;",
+    "max-inline-size: 260px !important;",
+    "margin-inline-start: auto !important;",
+  ]) {
+    assert.ok(searchRule.includes(declaration), declaration);
+  }
+});
+
+test("tabs are square and stock sidebar and Picture-in-Picture controls are hidden", () => {
+  const css = readFileSync(path.join(CONTENT_DIR, "brandbrowser.css"), "utf8");
+  assert.match(css, /#tabbrowser-tabs \.tabbrowser-tab,\s*#tabbrowser-tabs \.tab-background\s*\{\s*border-radius:\s*0 !important;\s*margin:\s*0 !important;\s*box-shadow:\s*none !important;/);
+  assert.match(css, /#tabbrowser-tabs \.tabbrowser-tab\s*\{\s*padding-inline:\s*0 !important;/);
+  assert.match(css, /#tabs-newtab-button,\s*#TabsToolbar \.toolbarbutton-1 > \.toolbarbutton-icon\s*\{\s*border-radius:\s*0 !important;\s*padding:\s*0 !important;\s*margin:\s*0 !important;/);
+  const hiddenIds = css.match(/((?:#[\w-]+,\s*)*#context-video-pictureinpicture)\s*\{\s*display:\s*none !important;/)?.[1];
+  assert.deepEqual(hiddenIds?.split(/,\s*/), [
+    "#sidebar-button",
+    "#sidebar-main",
+    "#sidebar-box",
+    "#sidebar-splitter",
+    "#viewSidebarMenuMenu",
+    "#appMenu-sidebar-button",
+    "#picture-in-picture-button",
+    "#context-video-pictureinpicture",
+  ]);
+});
+
+test("local address bar suggestions are configurable and Places history stays locked off", () => {
+  const branding = readFileSync(path.join(
+    CONTENT_DIR, "../../../branding/brandbrowser/pref/firefox-branding.js"
+  ), "utf8");
+  const glue = readFileSync(path.join(CONTENT_DIR, "../BrandBrowserGlue.sys.mjs"), "utf8");
+  const defaults = new Map();
+  vm.runInNewContext(branding, { pref: (name, value) => defaults.set(name, value) });
+  const lockSource = glue.match(/const locks = (\{[^}]+\});/)?.[1];
+  assert.ok(lockSource);
+  const locks = vm.runInNewContext(`(${lockSource})`);
+
+  assert.equal(defaults.get("brandbrowser.tabsOnBottom"), true);
+  const enabled = [
+    "browser.search.suggest.enabled",
+    "browser.search.visualSearch.featureGate",
+    "browser.urlbar.suggest.searches",
+    "browser.urlbar.suggest.bookmark",
+    "browser.urlbar.suggest.openpage",
+    "browser.urlbar.suggest.history",
+    "browser.urlbar.suggest.engines",
+  ];
+  const disabled = [
+    "browser.urlbar.suggest.topsites",
+    "browser.urlbar.suggest.quickactions",
+    "browser.urlbar.suggest.quicksuggest.nonsponsored",
+    "browser.urlbar.suggest.quicksuggest.sponsored",
+    "browser.urlbar.suggest.quicksuggest.all",
+    "browser.urlbar.quicksuggest.enabled",
+    "browser.urlbar.quicksuggest.online.available",
+    "browser.urlbar.quicksuggest.online.enabled",
+    "browser.urlbar.trending.featureGate",
+    "browser.urlbar.weather.featureGate",
+  ];
+  for (const [prefs, value] of [[enabled, true], [disabled, false]]) {
+    for (const pref of prefs) {
+      assert.equal(defaults.get(pref), value, pref);
+      assert.ok(!Object.hasOwn(locks, pref), `${pref} is unlocked`);
+    }
+  }
+
+  for (const [pref, value] of [
+    ["places.history.enabled", false],
+    ["brandbrowser.sidebar.disabled", true],
+    ["sidebar.revamp", false],
+    ["sidebar.verticalTabs", false],
+    ["sidebar.visibility", "hide-sidebar"],
+    ["sidebar.main.tools", ""],
+    ["media.videocontrols.picture-in-picture.enabled", false],
+    ["media.videocontrols.picture-in-picture.video-toggle.enabled", false],
+    ["media.videocontrols.picture-in-picture.enable-when-switching-tabs.enabled", false],
+  ]) {
+    assert.equal(defaults.get(pref), value, pref);
+    assert.equal(locks[pref], value, `${pref} is locked`);
+  }
 });
 
 test("rail dragleave ignores bubbling into children and clears only outside exits", async () => {

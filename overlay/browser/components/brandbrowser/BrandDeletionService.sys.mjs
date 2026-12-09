@@ -181,7 +181,9 @@ export const BrandDeletionService = {
       }
 
       await BrandBookmarks.deleteBrandFolder(uuid);
+      // The catalog transaction cascades to brand_privacy.
       await BrandCatalog.finalizeBrandRemoval(uuid);
+      BrandCatalog.syncPrivacyOverrides();
       return { uuid, userContextId, failedFlags: 0, deleted: true };
     } catch (ex) {
       let failedFlags = ex?.failedFlags ?? 0;

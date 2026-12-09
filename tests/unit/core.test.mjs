@@ -5,6 +5,9 @@ import {
   ACTIVITY_DDL,
   BRAND_STATES,
   CATALOG_DDL,
+  DEFAULT_BRAND_PRIVACY,
+  normalizeBrandPrivacy,
+  serializeBrandPrivacyOverrides,
   MAX_USER_CONTEXT_ID,
   allocateNextUserContextId,
   reconcileCatalogAndJournal,
@@ -44,6 +47,7 @@ test("catalog DDL defines every required catalog table", () => {
     "routes",
     "brands",
     "brand_items",
+    "brand_privacy",
     "brand_bookmark_roots",
     "windows",
     "window_brand",
@@ -56,6 +60,63 @@ test("catalog DDL defines every required catalog table", () => {
   }
   assert.match(CATALOG_DDL, /user_context_id INTEGER NOT NULL UNIQUE/);
   assert.match(CATALOG_DDL, /CHECK \(type IN \('direct', 'socks5', 'http', 'wireguard', 'openvpn'\)\)/);
+});
+
+test("Brand privacy defaults and normalized keys match the engine contract", () => {
+  assert.deepEqual(DEFAULT_BRAND_PRIVACY, {
+    resistFingerprinting: false, letterboxing: false, spoofTimezoneUtc: true,
+    allowDynamicTheme: true, strictFirstPartyIsolation: false, mockBeaconApi: false,
+    geoEnabled: false, geoUseNetwork: false, screenWakeLock: false, videoWakeLock: true,
+  });
+  assert.deepEqual(Object.keys(DEFAULT_BRAND_PRIVACY), [
+    "resistFingerprinting", "letterboxing", "spoofTimezoneUtc",
+    "allowDynamicTheme", "strictFirstPartyIsolation", "mockBeaconApi",
+    "geoEnabled", "geoUseNetwork", "screenWakeLock", "videoWakeLock",
+  ]);
+  assert.equal(Object.isFrozen(DEFAULT_BRAND_PRIVACY), true);
+  for (const input of [undefined, null, false, {}, { unknown: true }]) {
+    assert.deepEqual(normalizeBrandPrivacy(input), DEFAULT_BRAND_PRIVACY);
+  }
+  for (const key of Object.keys(DEFAULT_BRAND_PRIVACY)) {
+    for (const [value, expected] of [
+      [0, false], ["", false], [null, false], [1, true],
+      ["yes", true], [false, false],
+    ]) {
+      assert.deepEqual(normalizeBrandPrivacy({ [key]: value, unknown: 1 }),
+        { ...DEFAULT_BRAND_PRIVACY, [key]: expected });
+    }
+    assert.deepEqual(normalizeBrandPrivacy({ [key]: undefined }), DEFAULT_BRAND_PRIVACY);
+  }
+  assert.deepEqual(
+    Object.keys(normalizeBrandPrivacy({ videoWakeLock: 0 })),
+    Object.keys(DEFAULT_BRAND_PRIVACY),
+  );
+});
+
+test("Brand overrides serialize only valid context IDs in stable compact order", () => {
+  const a = { userContextId: 31, settings: { screenWakeLock: 1 } };
+  const b = { userContextId: "6", settings: { videoWakeLock: false } };
+  const invalid = [0, -1, 2.2, undefined, true, "abc", 2 ** 32].map(userContextId => ({ userContextId }));
+  const expected = JSON.stringify({
+    6: { ...DEFAULT_BRAND_PRIVACY, videoWakeLock: false },
+    31: { ...DEFAULT_BRAND_PRIVACY, screenWakeLock: true },
+  });
+  assert.equal(serializeBrandPrivacyOverrides([a, ...invalid, b]), expected);
+  assert.equal(serializeBrandPrivacyOverrides([b, a]), expected);
+  assert.equal(serializeBrandPrivacyOverrides([]), "{}");
+  assert.equal(serializeBrandPrivacyOverrides([a, { userContextId: 31, settings: { geoEnabled: true } }]),
+    JSON.stringify({ 31: { ...DEFAULT_BRAND_PRIVACY, geoEnabled: true, screenWakeLock: false } }));
+  assert.equal(
+    serializeBrandPrivacyOverrides([
+      { userContextId: 0xffffffff, settings: {} },
+      { userContextId: 6, settings: {} },
+    ]),
+    serializeBrandPrivacyOverrides([
+      { userContextId: 6, settings: {} },
+      { userContextId: 0xffffffff, settings: {} },
+    ]),
+  );
+  assert.equal(serializeBrandPrivacyOverrides([null, undefined, {}]), "{}");
 });
 
 test("activity DDL defines visits and downloads", () => {

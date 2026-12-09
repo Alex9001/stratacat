@@ -1,0 +1,338 @@
+diff --git a/browser/components/sidebar/browser-sidebar.js b/browser/components/sidebar/browser-sidebar.js
+--- a/browser/components/sidebar/browser-sidebar.js
++++ b/browser/components/sidebar/browser-sidebar.js
+@@ -419,7 +419,26 @@
+     return this._launcherSplitter;
+   },
+ 
++  _hideIfDisabled() {
++    if (!Services.prefs.getBoolPref("brandbrowser.sidebar.disabled", false)) {
++      return false;
++    }
++
++    for (const element of [
++      document.getElementById("sidebar-box"),
++      this.sidebarMain,
++      document.getElementById("sidebar-splitter"),
++    ]) {
++      if (element) {
++        element.hidden = true;
++      }
++    }
++    return true;
++  },
++
+   init() {
++    const sidebarDisabled = this._hideIfDisabled();
++
+     // Initialize global state manager.
+     this.SidebarManager;
+ 
+@@ -498,7 +517,7 @@
+       this._handleLauncherResize(entry)
+     );
+ 
+-    if (this.sidebarRevampEnabled && !BrowserHandler.kiosk) {
++    if (!sidebarDisabled && this.sidebarRevampEnabled && !BrowserHandler.kiosk) {
+       if (!customElements.get("sidebar-main")) {
+         ChromeUtils.importESModule(
+           "chrome://browser/content/sidebar/sidebar-main.mjs",
+@@ -680,6 +699,9 @@
+    * @param {SidebarStateProps} state
+    */
+   async updateUIState(state = {}) {
++    if (this._hideIfDisabled()) {
++      return;
++    }
+     const isValidSidebar = !state.command || this.sidebars.has(state.command);
+     if (!isValidSidebar) {
+       state.command = "";
+@@ -958,6 +980,9 @@
+    * initialize the state itself.
+    */
+   getAdoptedStateFromWindow(sourceWindow) {
++    if (this._hideIfDisabled()) {
++      return null;
++    }
+     // If the opener had a sidebar, open the same sidebar in our window.
+     // The opener can be the hidden window too, if we're coming from the state
+     // where no windows are open, and the hidden window has no sidebar box.
+@@ -987,6 +1012,10 @@
+    * If loading a sidebar was delayed on startup, start the load now.
+    */
+   async startDelayedLoad() {
++    if (this._hideIfDisabled()) {
++      this._initDeferred.resolve();
++      return;
++    }
+     if (this.inSingleTabWindow) {
+       this._state.launcherVisible = false;
+       this._initDeferred.resolve();
+@@ -1139,6 +1168,9 @@
+    * @returns {Promise}
+    */
+   toggle(commandID = this.lastOpenedId, triggerNode) {
++    if (this._hideIfDisabled()) {
++      return Promise.resolve(false);
++    }
+     if (
+       CustomizationHandler.isCustomizing() ||
+       CustomizationHandler.isExitingCustomizeMode
+@@ -1429,7 +1461,7 @@
+    * For sidebar.revamp=true only, handle the keyboard or sidebar-button command to toggle the sidebar state
+    */
+   async handleToolbarButtonClick() {
+-    if (this.inSingleTabWindow || this.uninitializing) {
++    if (this._hideIfDisabled() || this.inSingleTabWindow || this.uninitializing) {
+       return;
+     }
+ 
+@@ -2059,7 +2091,7 @@
+    * @returns {Promise<boolean>}
+    */
+   async show(commandID, triggerNode) {
+-    if (this.inSingleTabWindow) {
++    if (this._hideIfDisabled() || this.inSingleTabWindow) {
+       return false;
+     }
+     if (this.currentID && commandID !== this.currentID) {
+@@ -2100,7 +2132,7 @@
+    * @returns {Promise<boolean>}
+    */
+   async showInitially(commandID) {
+-    if (this.inSingleTabWindow) {
++    if (this._hideIfDisabled() || this.inSingleTabWindow) {
+       return false;
+     }
+     this._recordPanelToggle(commandID, true);
+@@ -2543,6 +2575,9 @@
+   },
+ 
+   async toggleExpandOnHover(isEnabled, isDragEnded) {
++    if (this._hideIfDisabled()) {
++      return;
++    }
+     document.documentElement.toggleAttribute(
+       "sidebar-expand-on-hover",
+       isEnabled
+diff --git a/browser/components/customizableui/CustomizableUI.sys.mjs b/browser/components/customizableui/CustomizableUI.sys.mjs
+--- a/browser/components/customizableui/CustomizableUI.sys.mjs
++++ b/browser/components/customizableui/CustomizableUI.sys.mjs
+@@ -213,11 +213,18 @@
+ 
+ XPCOMUtils.defineLazyPreferenceGetter(
+   lazy,
++  "sidebarDisabled",
++  "brandbrowser.sidebar.disabled",
++  false
++);
++
++XPCOMUtils.defineLazyPreferenceGetter(
++  lazy,
+   "sidebarRevampEnabled",
+   "sidebar.revamp",
+   false,
+   (pref, oldVal, newVal) => {
+-    if (!newVal) {
++    if (!newVal || lazy.sidebarDisabled) {
+       return;
+     }
+     let navbarPlacements = CustomizableUI.getWidgetIdsInArea(
+@@ -353,7 +360,9 @@
+     );
+ 
+     let navbarPlacements = [
+-      lazy.sidebarRevampEnabled ? "sidebar-button" : null,
++      !lazy.sidebarDisabled && lazy.sidebarRevampEnabled
++        ? "sidebar-button"
++        : null,
+       "back-button",
+       "forward-button",
+       "stop-reload-button",
+@@ -584,7 +593,7 @@
+         }
+       }
+ 
+-      if (!newPlacements.includes("sidebar-button")) {
++      if (!lazy.sidebarDisabled && !newPlacements.includes("sidebar-button")) {
+         newPlacements.unshift("sidebar-button");
+       }
+ 
+@@ -5220,7 +5229,7 @@
+     switch (prefChanged) {
+       case kPrefSidebarVerticalTabsEnabled: {
+         // We need to also enable sidebar.revamp if vertical tabs gets enabled
+-        if (verticalTabsEnabled && !sidebarRevampEnabled) {
++        if (!lazy.sidebarDisabled && verticalTabsEnabled && !sidebarRevampEnabled) {
+           Services.prefs.setBoolPref(kPrefSidebarRevampEnabled, true);
+         }
+         break;
+@@ -5230,9 +5239,10 @@
+         let props = gAreas.get(CustomizableUI.AREA_NAVBAR);
+         let defaults = props.get("defaultPlacements");
+         let sidebarButtonIndex = defaults.indexOf("sidebar-button");
+-        if (sidebarRevampEnabled && sidebarButtonIndex < 0) {
++        const showSidebarButton = !lazy.sidebarDisabled && sidebarRevampEnabled;
++        if (showSidebarButton && sidebarButtonIndex < 0) {
+           defaults.unshift("sidebar-button");
+-        } else if (!sidebarRevampEnabled && sidebarButtonIndex > -1) {
++        } else if (!showSidebarButton && sidebarButtonIndex > -1) {
+           defaults.splice(sidebarButtonIndex, 1);
+         }
+         props.set("defaultPlacements", defaults);
+@@ -5366,7 +5376,7 @@
+       });
+       // If sidebar was previously the last widget in navbar, carry it over to
+       // the end of the newly constructed navbar.
+-      if (isSidebarLast) {
++      if (!lazy.sidebarDisabled && isSidebarLast) {
+         this.addWidgetToArea("sidebar-button", CustomizableUI.AREA_NAVBAR);
+       }
+       CustomizableUI.endBatchUpdate();
+diff --git a/toolkit/components/pictureinpicture/PictureInPicture.sys.mjs b/toolkit/components/pictureinpicture/PictureInPicture.sys.mjs
+--- a/toolkit/components/pictureinpicture/PictureInPicture.sys.mjs
++++ b/toolkit/components/pictureinpicture/PictureInPicture.sys.mjs
+@@ -973,10 +973,17 @@
+    *   the player component inside it has finished loading.
+    */
+   async handlePictureInPictureRequest(wgp, videoData) {
++    if (!lazy.PIP_ENABLED) {
++      return;
++    }
++
+     const isApiRequest = !!videoData.isPipApiRequest;
+ 
+     if (isApiRequest) {
+       await this.closeApiPipWindowIfOpen();
++      if (!lazy.PIP_ENABLED) {
++        return;
++      }
+     }
+ 
+     this.currentPlayerCount += 1;
+diff --git a/toolkit/actors/PictureInPictureChild.sys.mjs b/toolkit/actors/PictureInPictureChild.sys.mjs
+--- a/toolkit/actors/PictureInPictureChild.sys.mjs
++++ b/toolkit/actors/PictureInPictureChild.sys.mjs
+@@ -210,6 +210,10 @@
+    *   Resolved once the new Picture-in-Picture window has been requested.
+    */
+   async togglePictureInPicture(pipObject, autoFocus = true) {
++    if (!Services.prefs.getBoolPref(PIP_ENABLED_PREF)) {
++      return;
++    }
++
+     let {
+       video,
+       reason,
+@@ -365,10 +369,15 @@
+     // We keep the state stashed inside of this WeakMap, keyed on the document
+     // itself.
+     this.weakDocStates = new WeakMap();
+-    this.toggleEnabled =
+-      Services.prefs.getBoolPref(TOGGLE_ENABLED_PREF) &&
+-      Services.prefs.getBoolPref(PIP_ENABLED_PREF);
+     this.toggleTesting = Services.prefs.getBoolPref(TOGGLE_TESTING_PREF, false);
++    this.urlbarToggleEligiblePipVideos = new WeakSet();
++    this.trackingVideos = new WeakSet();
++  }
++
++  observeToggleSettings() {
++    if (this.observerFunction) {
++      return;
++    }
+ 
+     // Bug 1570744 - JSWindowActorChild's cannot be used as nsIObserver's
+     // directly, so we create a new function here instead to act as our
+@@ -376,16 +385,15 @@
+     this.observerFunction = (subject, topic, data) => {
+       this.observe(subject, topic, data);
+     };
+-    Services.prefs.addObserver(TOGGLE_ENABLED_PREF, this.observerFunction);
+-    Services.prefs.addObserver(PIP_ENABLED_PREF, this.observerFunction);
+     Services.prefs.addObserver(TOGGLE_FIRST_SEEN_PREF, this.observerFunction);
+     Services.cpmm.sharedData.addEventListener("change", this);
+-
+-    this.urlbarToggleEligiblePipVideos = new WeakSet();
+-    this.trackingVideos = new WeakSet();
+   }
+ 
+   receiveMessage(message) {
++    if (!Services.prefs.getBoolPref(PIP_ENABLED_PREF)) {
++      return null;
++    }
++
+     switch (message.name) {
+       case "PictureInPicture:UrlbarToggle": {
+         this.urlbarToggle(message.data);
+@@ -396,13 +404,12 @@
+   }
+ 
+   didDestroy() {
++    if (!this.observerFunction) {
++      this.isDestroyed = true;
++      return;
++    }
+     this.stopTrackingMouseOverVideos();
+-    Services.prefs.removeObserver(TOGGLE_ENABLED_PREF, this.observerFunction);
+-    Services.prefs.removeObserver(PIP_ENABLED_PREF, this.observerFunction);
+-    Services.prefs.removeObserver(
+-      TOGGLE_FIRST_SEEN_PREF,
+-      this.observerFunction
+-    );
++    Services.prefs.removeObserver(TOGGLE_FIRST_SEEN_PREF, this.observerFunction);
+     Services.cpmm.sharedData.removeEventListener("change", this);
+ 
+     // remove the observer on the <video> element
+@@ -538,6 +545,9 @@
+   }
+ 
+   handleEvent(event) {
++    if (!Services.prefs.getBoolPref(PIP_ENABLED_PREF)) {
++      return;
++    }
+     if (!event.isTrusted) {
+       // We don't care about synthesized events that might be coming from
+       // content JS.
+@@ -587,7 +597,7 @@
+         break;
+       }
+       case "contextmenu": {
+-        if (this.toggleEnabled) {
++        if (Services.prefs.getBoolPref(TOGGLE_ENABLED_PREF)) {
+           this.checkContextMenu(event);
+         }
+         break;
+@@ -650,6 +660,11 @@
+    * @param {Element} video The <video> element to register.
+    */
+   registerVideo(video) {
++    if (!Services.prefs.getBoolPref(PIP_ENABLED_PREF)) {
++      return;
++    }
++    this.observeToggleSettings();
++
+     let state = this.docState;
+     if (!state.intersectionObserver) {
+       let fn = this.onIntersection.bind(this);
+@@ -677,6 +692,10 @@
+   }
+ 
+   updateUrlbarPipVideoEligibility(video) {
++    if (!Services.prefs.getBoolPref(PIP_ENABLED_PREF)) {
++      return;
++    }
++
+     // Bug 2041113: use a video wrapper to exclude YouTube preview videos
+     // from being marked as urlbar PiP eligible videos. But only apply
+     // the wrapper lazily if the hasUrlbarEligibilityOverride override exists.
+@@ -947,6 +966,10 @@
+    * This sort of thing will not be necessary once bug 1539652 is fixed.
+    */
+   beginTrackingMouseOverVideos() {
++    if (!Services.prefs.getBoolPref(PIP_ENABLED_PREF)) {
++      return;
++    }
++
+     let state = this.docState;
+     if (!state.mousemoveDeferredTask) {
+       state.mousemoveDeferredTask = new lazy.DeferredTask(() => {

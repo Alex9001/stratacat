@@ -152,6 +152,7 @@ export class BrandWindowController {
     this.dialogs = new ui.BrandDialogs(this);
     this.drawer = new ui.BrandDrawer(this, this.contentBox);
     this.mountAgentShareControls();
+    this.mountImageSearchMenu();
 
     this.titleObserver = new window.MutationObserver(() => this.updateTitle());
     this.titleObserver.observe(document.head, { childList: true, subtree: true, characterData: true });
@@ -274,6 +275,90 @@ export class BrandWindowController {
       this.agentShareMenuItem = item;
     }
     this.updateAgentShareControls();
+  }
+
+  mountImageSearchMenu() {
+    const menu = this.document.getElementById("contentAreaContextMenu");
+    if (!menu || typeof ChromeUtils === "undefined") {
+      return;
+    }
+    this.listen(menu, "popupshowing", event => {
+      if (event.target === menu) {
+        this.populateImageSearchMenu(menu);
+      }
+    });
+    this.listen(menu, "popuphiding", event => {
+      if (event.target === menu && this.imageSearchMenuItem) {
+        // Keep the item connected for commands dispatched after the popup hides.
+        this.imageSearchMenuItem.hidden = true;
+      }
+    });
+  }
+
+  populateImageSearchMenu(menu) {
+    this.imageSearchMenuItem?.remove();
+    this.imageSearchMenuItem = null;
+    const context = this.window.gContextMenu;
+    if (!context?.onImage) {
+      return;
+    }
+    const { BrandImageSearch } = ChromeUtils.importESModule(
+      "resource:///modules/brandbrowser/BrandImageSearch.sys.mjs",
+    );
+    const services = BrandImageSearch.getEnabledServices();
+    if (!services.length) {
+      return;
+    }
+    const imageUrl = [context.imageInfo?.currentSrc, context.mediaURL]
+      .find(url => BrandImageSearch.buildSearchUrl(services[0], url));
+    if (!imageUrl) {
+      return;
+    }
+
+    const tab = this.browser.selectedTab;
+    const userContextId = Number(tab?.userContextId ?? tab?.getAttribute("usercontextid")) ||
+      this.activeBrand?.userContextId || 0;
+    const createItem = searchServices => {
+      const item = this.document.createXULElement("menuitem");
+      item.addEventListener("command", () => this.run(() => {
+        for (const service of searchServices) {
+          BrandImageSearch.searchImage(this.window, service, imageUrl, { userContextId });
+        }
+      }));
+      return item;
+    };
+
+    let item;
+    if (services.length === 1) {
+      item = createItem(services);
+      item.id = "brandbrowser-context-image-search";
+      this.label(item, "context-image-search", { name: services[0].name });
+    } else {
+      item = this.document.createXULElement("menu");
+      item.id = "brandbrowser-context-image-search-menu";
+      this.label(item, "context-image-search-menu");
+      const popup = this.document.createXULElement("menupopup");
+      for (const service of services) {
+        const serviceItem = createItem([service]);
+        serviceItem.setAttribute("label", service.name);
+        popup.append(serviceItem);
+      }
+      popup.append(
+        this.document.createXULElement("menuseparator"),
+        this.label(createItem(services), "context-image-search-all"),
+      );
+      item.append(popup);
+    }
+
+    const anchor = ["context-visual-search", "context-copyimage-contents", "context-viewimageinfo"]
+      .map(id => this.document.getElementById(id))
+      .find(node => node?.parentElement === menu);
+    if (anchor) {
+      anchor.after(item);
+    } else {
+      menu.append(item);
+    }
+    this.imageSearchMenuItem = item;
   }
 
   isAgentBrandTab(tab) {
@@ -1052,6 +1137,8 @@ export class BrandWindowController {
     this.rail?.destroy();
     this.drawer?.destroy();
     this.agentShareContextTab = null;
+    this.imageSearchMenuItem?.remove();
+    this.imageSearchMenuItem = null;
     this.contentBox?.classList.remove("brandbrowser-content-box");
     for (const node of this.createdNodes) {
       node.remove();

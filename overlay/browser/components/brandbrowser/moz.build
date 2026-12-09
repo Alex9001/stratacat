@@ -12,6 +12,8 @@ EXTRA_JS_MODULES.brandbrowser += [
     "BrandCatalog.sys.mjs",
     "BrandDeletionService.sys.mjs",
     "BrandFileGuard.sys.mjs",
+    "BrandImageSearch.sys.mjs",
+    "BrandPreferences.sys.mjs",
     "BrandRouter.sys.mjs",
     "BrandTabUnloader.sys.mjs",
     "BrandTunnelManager.sys.mjs",

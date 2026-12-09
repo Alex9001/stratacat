@@ -1,0 +1,1676 @@
+diff --git a/browser/components/preferences/config/account-sync.mjs b/browser/components/preferences/config/account-sync.mjs
+index 9b7394b..d7f6c95 100644
+--- a/browser/components/preferences/config/account-sync.mjs
++++ b/browser/components/preferences/config/account-sync.mjs
+@@ -26,7 +26,6 @@ const XPCOMUtils = ChromeUtils.importESModule(
+   "resource://gre/modules/XPCOMUtils.sys.mjs"
+ ).XPCOMUtils;
+ const lazy = XPCOMUtils.declareLazy({
+-  BackupService: "resource:///modules/backup/BackupService.sys.mjs",
+   Weave: "resource://services-sync/main.sys.mjs",
+   SelectableProfileService:
+     "resource:///modules/profiles/SelectableProfileService.sys.mjs",
+@@ -665,17 +664,6 @@ Preferences.addSetting({
+   },
+ });
+ 
+-// Import section
+-
+-Preferences.addSetting({
+-  id: "data-migration",
+-  visible: () =>
+-    !Services.policies || Services.policies.isAllowed("profileImport"),
+-  onUserClick() {
+-    window.gMainPane.showMigrationWizardDialog();
+-  },
+-});
+-
+ // Profiles section
+ 
+ Preferences.addSetting({
+@@ -794,29 +782,9 @@ Preferences.addSetting({
+   visible: () => lazy.SelectableProfileService.initialized,
+ });
+ 
+-// Backup section
+-
+-Preferences.addSetting({
+-  id: "backupSettings",
+-  setup(emitChange) {
+-    Services.obs.addObserver(emitChange, "backup-service-status-updated");
+-    return () =>
+-      Services.obs.removeObserver(emitChange, "backup-service-status-updated");
+-  },
+-  visible: () => {
+-    let bs = lazy.BackupService.init();
+-    return bs.archiveEnabledStatus.enabled || bs.restoreEnabledStatus.enabled;
+-  },
+-});
+-
+ let accountsEnabled = Services.prefs.getBoolPref("identity.fxaccounts.enabled");
+ 
+ SettingGroupManager.registerGroups({
+-  defaultBrowserSync: window.createDefaultBrowserConfig({
+-    includeIsDefaultPane: false,
+-    inProgress: true,
+-    hiddenFromSearch: true,
+-  }),
+   accountDisabled: {
+     inProgress: true,
+     hidden: true,
+@@ -1033,18 +1001,6 @@ SettingGroupManager.registerGroups({
+       },
+     ],
+   },
+-  importBrowserData: {
+-    l10nId: "preferences-data-migration-group",
+-    headingLevel: 2,
+-    iconSrc: "chrome://browser/skin/import.svg",
+-    items: [
+-      {
+-        id: "data-migration",
+-        l10nId: "preferences-data-migration-button",
+-        control: "moz-box-button",
+-      },
+-    ],
+-  },
+   profilePane: {
+     headingLevel: 2,
+     id: "browserProfilesGroupPane",
+@@ -1102,35 +1058,4 @@ SettingGroupManager.registerGroups({
+       },
+     ],
+   },
+-  backup: {
+-    l10nId: "settings-data-backup-header2",
+-    headingLevel: 2,
+-    supportPage: "firefox-backup",
+-    iconSrc: "chrome://global/skin/icons/reload.svg",
+-    subcategory: "backup",
+-    items: [
+-      {
+-        id: "backupSettings",
+-        control: "backup-settings",
+-      },
+-    ],
+-  },
+ });
+-
+-document.addEventListener(
+-  "paneshown",
+-  (/** @type {PaneShownEvent} */ event) => {
+-    if (event.detail.category !== "paneSync") {
+-      return;
+-    }
+-    if (Services.policies && !Services.policies.isAllowed("profileImport")) {
+-      return;
+-    }
+-    let { subcategory } = event.detail;
+-    if (subcategory == "migrate") {
+-      window.gMainPane.showMigrationWizardDialog();
+-    } else if (subcategory == "migrate-autoclose") {
+-      window.gMainPane.showMigrationWizardDialog({ closeTabWhenDone: true });
+-    }
+-  }
+-);
+diff --git a/browser/components/preferences/config/home-startup.mjs b/browser/components/preferences/config/home-startup.mjs
+index 95ff398..25d62bd 100644
+--- a/browser/components/preferences/config/home-startup.mjs
++++ b/browser/components/preferences/config/home-startup.mjs
+@@ -28,8 +28,79 @@ Preferences.addAll([
+ ]);
+ 
+ if (Services.prefs.getBoolPref("browser.settings-redesign.enabled")) {
++  // Import section
++
++  Preferences.addSetting({
++    id: "data-migration",
++    visible: () =>
++      !Services.policies || Services.policies.isAllowed("profileImport"),
++    onUserClick() {
++      window.gMainPane.showMigrationWizardDialog();
++    },
++  });
++
++  // Backup section
++
++  Preferences.addSetting({
++    id: "backupSettings",
++    setup(emitChange) {
++      Services.obs.addObserver(emitChange, "backup-service-status-updated");
++      return () =>
++        Services.obs.removeObserver(emitChange, "backup-service-status-updated");
++    },
++    visible: () => {
++      const { BackupService } = ChromeUtils.importESModule(
++        "resource:///modules/backup/BackupService.sys.mjs"
++      );
++      let bs = BackupService.init();
++      return bs.archiveEnabledStatus.enabled || bs.restoreEnabledStatus.enabled;
++    },
++  });
++
+   SettingGroupManager.registerGroups({
+-    defaultBrowserHome: window.createDefaultBrowserConfig(),
++    importBrowserData: {
++      l10nId: "preferences-data-migration-group",
++      headingLevel: 2,
++      iconSrc: "chrome://browser/skin/import.svg",
++      items: [
++        {
++          id: "data-migration",
++          l10nId: "preferences-data-migration-button",
++          control: "moz-box-button",
++        },
++      ],
++    },
++    backup: {
++      l10nId: "settings-data-backup-header2",
++      headingLevel: 2,
++      supportPage: "firefox-backup",
++      iconSrc: "chrome://global/skin/icons/reload.svg",
++      subcategory: "backup",
++      items: [
++        {
++          id: "backupSettings",
++          control: "backup-settings",
++        },
++      ],
++    },
+     startupHome: window.createStartupConfig(),
+   });
++
++  document.addEventListener(
++    "paneshown",
++    event => {
++      if (event.detail.category !== "paneHome") {
++        return;
++      }
++      if (Services.policies && !Services.policies.isAllowed("profileImport")) {
++        return;
++      }
++      let { subcategory } = event.detail;
++      if (subcategory == "migrate") {
++        window.gMainPane.showMigrationWizardDialog();
++      } else if (subcategory == "migrate-autoclose") {
++        window.gMainPane.showMigrationWizardDialog({ closeTabWhenDone: true });
++      }
++    }
++  );
+ }
+diff --git a/browser/components/preferences/config/privacy.mjs b/browser/components/preferences/config/privacy.mjs
+index 8d04127..023e6dc 100644
+--- a/browser/components/preferences/config/privacy.mjs
++++ b/browser/components/preferences/config/privacy.mjs
+@@ -533,7 +533,13 @@ if (SECURITY_PRIVACY_STATUS_CARD_ENABLED) {
+   ]);
+ }
+ 
++Preferences.addSetting({ id: "brandWebsitePrivacy" });
++
+ SettingGroupManager.registerGroups({
++  brandWebsitePrivacy: {
++    card: "never",
++    items: [{ id: "brandWebsitePrivacy", control: "brand-website-privacy" }],
++  },
+   httpsOnly: {
+     l10nId: "httpsonly-group",
+     supportPage: "https-only-prefs",
+@@ -662,7 +668,6 @@ SettingGroupManager.registerGroups({
+     ],
+   },
+   nonTechnicalPrivacy2: {
+-    inProgress: true,
+     l10nId: "non-technical-privacy-heading",
+     iconSrc: "chrome://browser/skin/controlcenter/tracking-protection.svg",
+     headingLevel: 2,
+@@ -693,6 +698,7 @@ SettingGroupManager.registerGroups({
+     ],
+   },
+   securityPrivacyStatus: {
++    hidden: true,
+     inProgress: true,
+     card: "never",
+     items: [
+@@ -803,7 +809,6 @@ SettingGroupManager.registerGroups({
+     ],
+   },
+   cookiesAndSiteData2: {
+-    inProgress: true,
+     subcategory: "sitedata",
+     l10nId: "sitedata-heading",
+     iconSrc: "chrome://browser/skin/controlcenter/3rdpartycookies.svg",
+@@ -873,6 +878,7 @@ SettingGroupManager.registerGroups({
+     ],
+   },
+   networkProxy: {
++    subcategory: "netsettings",
+     l10nId: "network-proxy-group2",
+     iconSrc: "chrome://devtools/skin/images/globe.svg",
+     headingLevel: 1,
+@@ -1010,6 +1016,7 @@ SettingGroupManager.registerGroups({
+     ],
+   },
+   historyAdvanced: {
++    subcategory: "history",
+     l10nId: "history-custom-section-header",
+     headingLevel: 2,
+     items: [
+@@ -1079,7 +1086,7 @@ SettingGroupManager.registerGroups({
+     ],
+   },
+   dnsOverHttpsAdvanced: {
+-    inProgress: true,
++    subcategory: "dnsOverHttps",
+     l10nId: "preferences-doh-advanced-section",
+     supportPage: "dns-over-https",
+     headingLevel: 2,
+@@ -1185,7 +1192,7 @@ SettingGroupManager.registerGroups({
+     ],
+   },
+   etpAdvanced: {
+-    inProgress: true,
++    subcategory: "etpStatus",
+     headingLevel: 2,
+     l10nId: "preferences-etp-advanced-settings-group",
+     supportPage: "enhanced-tracking-protection",
+@@ -1227,10 +1234,126 @@ SettingGroupManager.registerGroups({
+             l10nId: "preferences-etp-level-custom",
+             items: [
+               {
+-                id: "etpCustomizeButton",
+-                l10nId: "preferences-etp-customize-button",
+-                loadPane: "etpCustomize",
+-                control: "moz-box-button",
++                id: "etpAllowListBaselineEnabledCustom",
++                l10nId: "content-blocking-baseline-exceptions-3",
++                supportPage: "manage-enhanced-tracking-protection-exceptions",
++                control: "moz-checkbox",
++                items: [
++                  {
++                    id: "etpAllowListConvenienceEnabledCustom",
++                    l10nId: "content-blocking-convenience-exceptions-3",
++                    control: "moz-checkbox",
++                  },
++                ],
++              },
++              {
++                id: "etpCustomCookiesEnabled",
++                l10nId: "preferences-etp-custom-cookies-enabled",
++                control: "moz-toggle",
++                items: [
++                  {
++                    id: "cookieBehavior",
++                    l10nId: "preferences-etp-custom-cookie-behavior",
++                    control: "moz-select",
++                    options: [
++                      {
++                        value: Ci.nsICookieService.BEHAVIOR_ACCEPT.toString(),
++                        l10nId: "preferences-etp-custom-cookie-behavior-accept-all",
++                      },
++                      {
++                        value: Ci.nsICookieService.BEHAVIOR_REJECT_TRACKER.toString(),
++                        l10nId:
++                          "preferences-etp-custom-cookie-behavior-block-cross-site-cookies",
++                        hidden:
++                          Services.prefs.getIntPref("network.cookie.cookieBehavior") !==
++                          Ci.nsICookieService.BEHAVIOR_REJECT_TRACKER,
++                      },
++                      {
++                        value:
++                          Ci.nsICookieService.BEHAVIOR_PARTITION_FOREIGN.toString(),
++                        l10nId:
++                          "preferences-etp-custom-cookie-behavior-isolate-cross-site-cookies",
++                      },
++                      {
++                        value: Ci.nsICookieService.BEHAVIOR_LIMIT_FOREIGN.toString(),
++                        l10nId:
++                          "preferences-etp-custom-cookie-behavior-block-unvisited",
++                        hidden:
++                          Services.prefs.getIntPref("network.cookie.cookieBehavior") !==
++                          Ci.nsICookieService.BEHAVIOR_LIMIT_FOREIGN,
++                      },
++                      {
++                        value: Ci.nsICookieService.BEHAVIOR_REJECT_FOREIGN.toString(),
++                        l10nId:
++                          "preferences-etp-custom-cookie-behavior-block-all-cross-site-cookies",
++                      },
++                      {
++                        value: Ci.nsICookieService.BEHAVIOR_REJECT.toString(),
++                        l10nId: "preferences-etp-custom-cookie-behavior-block-all",
++                      },
++                    ],
++                  },
++                ],
++              },
++              {
++                id: "etpCustomTrackingProtectionEnabled",
++                l10nId: "preferences-etp-custom-tracking-protection-enabled",
++                control: "moz-toggle",
++                items: [
++                  {
++                    id: "etpCustomTrackingProtectionEnabledContext",
++                    l10nId:
++                      "preferences-etp-custom-tracking-protection-enabled-context",
++                    control: "moz-select",
++                    options: [
++                      {
++                        value: "all",
++                        l10nId:
++                          "content-blocking-tracking-protection-option-all-windows",
++                      },
++                      {
++                        value: "pbmOnly",
++                        l10nId: "content-blocking-option-private",
++                      },
++                    ],
++                  },
++                ],
++              },
++              {
++                id: "etpCustomCryptominingProtectionEnabled",
++                l10nId: "preferences-etp-custom-crypto-mining-protection-enabled",
++                control: "moz-toggle",
++              },
++              {
++                id: "etpCustomKnownFingerprintingProtectionEnabled",
++                l10nId:
++                  "preferences-etp-custom-known-fingerprinting-protection-enabled",
++                control: "moz-toggle",
++              },
++              {
++                id: "etpCustomSuspectFingerprintingProtectionEnabled",
++                l10nId:
++                  "preferences-etp-custom-suspect-fingerprinting-protection-enabled",
++                control: "moz-toggle",
++                items: [
++                  {
++                    id: "etpCustomSuspectFingerprintingProtectionEnabledContext",
++                    l10nId:
++                      "preferences-etp-custom-suspect-fingerprinting-protection-enabled-context",
++                    control: "moz-select",
++                    options: [
++                      {
++                        value: "all",
++                        l10nId:
++                          "content-blocking-tracking-protection-option-all-windows",
++                      },
++                      {
++                        value: "pbmOnly",
++                        l10nId: "content-blocking-option-private",
++                      },
++                    ],
++                  },
++                ],
+               },
+             ],
+           },
+@@ -1310,135 +1433,6 @@ SettingGroupManager.registerGroups({
+       },
+     ],
+   },
+-  etpCustomize: {
+-    inProgress: true,
+-    headingLevel: 2,
+-    l10nId: "preferences-etp-custom-control-group",
+-    items: [
+-      {
+-        id: "etpAllowListBaselineEnabledCustom",
+-        l10nId: "content-blocking-baseline-exceptions-3",
+-        supportPage: "manage-enhanced-tracking-protection-exceptions",
+-        control: "moz-checkbox",
+-        items: [
+-          {
+-            id: "etpAllowListConvenienceEnabledCustom",
+-            l10nId: "content-blocking-convenience-exceptions-3",
+-            control: "moz-checkbox",
+-          },
+-        ],
+-      },
+-      {
+-        id: "etpCustomCookiesEnabled",
+-        l10nId: "preferences-etp-custom-cookies-enabled",
+-        control: "moz-toggle",
+-        items: [
+-          {
+-            id: "cookieBehavior",
+-            l10nId: "preferences-etp-custom-cookie-behavior",
+-            control: "moz-select",
+-            options: [
+-              {
+-                value: Ci.nsICookieService.BEHAVIOR_ACCEPT.toString(),
+-                l10nId: "preferences-etp-custom-cookie-behavior-accept-all",
+-              },
+-              {
+-                value: Ci.nsICookieService.BEHAVIOR_REJECT_TRACKER.toString(),
+-                l10nId:
+-                  "preferences-etp-custom-cookie-behavior-block-cross-site-cookies",
+-                hidden:
+-                  Services.prefs.getIntPref("network.cookie.cookieBehavior") !==
+-                  Ci.nsICookieService.BEHAVIOR_REJECT_TRACKER,
+-              },
+-              {
+-                value:
+-                  Ci.nsICookieService.BEHAVIOR_PARTITION_FOREIGN.toString(),
+-                l10nId:
+-                  "preferences-etp-custom-cookie-behavior-isolate-cross-site-cookies",
+-              },
+-              {
+-                value: Ci.nsICookieService.BEHAVIOR_LIMIT_FOREIGN.toString(),
+-                l10nId:
+-                  "preferences-etp-custom-cookie-behavior-block-unvisited",
+-                hidden:
+-                  Services.prefs.getIntPref("network.cookie.cookieBehavior") !==
+-                  Ci.nsICookieService.BEHAVIOR_LIMIT_FOREIGN,
+-              },
+-              {
+-                value: Ci.nsICookieService.BEHAVIOR_REJECT_FOREIGN.toString(),
+-                l10nId:
+-                  "preferences-etp-custom-cookie-behavior-block-all-cross-site-cookies",
+-              },
+-              {
+-                value: Ci.nsICookieService.BEHAVIOR_REJECT.toString(),
+-                l10nId: "preferences-etp-custom-cookie-behavior-block-all",
+-              },
+-            ],
+-          },
+-        ],
+-      },
+-      {
+-        id: "etpCustomTrackingProtectionEnabled",
+-        l10nId: "preferences-etp-custom-tracking-protection-enabled",
+-        control: "moz-toggle",
+-        items: [
+-          {
+-            id: "etpCustomTrackingProtectionEnabledContext",
+-            l10nId:
+-              "preferences-etp-custom-tracking-protection-enabled-context",
+-            control: "moz-select",
+-            options: [
+-              {
+-                value: "all",
+-                l10nId:
+-                  "content-blocking-tracking-protection-option-all-windows",
+-              },
+-              {
+-                value: "pbmOnly",
+-                l10nId: "content-blocking-option-private",
+-              },
+-            ],
+-          },
+-        ],
+-      },
+-      {
+-        id: "etpCustomCryptominingProtectionEnabled",
+-        l10nId: "preferences-etp-custom-crypto-mining-protection-enabled",
+-        control: "moz-toggle",
+-      },
+-      {
+-        id: "etpCustomKnownFingerprintingProtectionEnabled",
+-        l10nId:
+-          "preferences-etp-custom-known-fingerprinting-protection-enabled",
+-        control: "moz-toggle",
+-      },
+-      {
+-        id: "etpCustomSuspectFingerprintingProtectionEnabled",
+-        l10nId:
+-          "preferences-etp-custom-suspect-fingerprinting-protection-enabled",
+-        control: "moz-toggle",
+-        items: [
+-          {
+-            id: "etpCustomSuspectFingerprintingProtectionEnabledContext",
+-            l10nId:
+-              "preferences-etp-custom-suspect-fingerprinting-protection-enabled-context",
+-            control: "moz-select",
+-            options: [
+-              {
+-                value: "all",
+-                l10nId:
+-                  "content-blocking-tracking-protection-option-all-windows",
+-              },
+-              {
+-                value: "pbmOnly",
+-                l10nId: "content-blocking-option-private",
+-              },
+-            ],
+-          },
+-        ],
+-      },
+-    ],
+-  },
+   connectionLink: {
+     subcategory: "netsettings",
+     l10nId: "preferences-connection-link-section",
+@@ -1453,6 +1447,7 @@ SettingGroupManager.registerGroups({
+     ],
+   },
+   ipprotection: {
++    hidden: true,
+     subcategory: "vpn",
+     l10nId: "ip-protection-description-1",
+     headingLevel: 2,
+@@ -3657,14 +3652,6 @@ Preferences.addSetting({
+   },
+ });
+ 
+-Preferences.addSetting({
+-  id: "etpCustomizeButton",
+-  onUserClick(e) {
+-    e.preventDefault();
+-    gotoPref("etpCustomize");
+-  },
+-});
+-
+ Preferences.addSetting({
+   id: "reloadTabsHint",
+   _showHint: false,
+diff --git a/browser/components/preferences/config/search.mjs b/browser/components/preferences/config/search.mjs
+index 1446fe7..c0fed3c 100644
+--- a/browser/components/preferences/config/search.mjs
++++ b/browser/components/preferences/config/search.mjs
+@@ -251,153 +251,40 @@ Preferences.addSetting(
+   })
+ );
+ 
+-Preferences.addSetting({
+-  id: "searchSuggestionsEnabledPref",
+-  pref: "browser.search.suggest.enabled",
+-});
+-
+ Preferences.addSetting({
+   id: "permanentPBEnabledPref",
+   pref: "browser.privatebrowsing.autostart",
+ });
+ 
+-Preferences.addSetting({
+-  id: "urlbarSuggestionsEnabledPref",
+-  pref: "browser.urlbar.suggest.searches",
+-});
+-
+ Preferences.addSetting({
+   id: "trendingFeaturegatePref",
+   pref: "browser.urlbar.trending.featureGate",
+ });
+ 
+-// The show search suggestion box behaves differently depending on whether the
+-// separate search bar is shown. When the separate search bar is shown, it
+-// controls just the search suggestion preference, and the
+-// `urlBarSuggestionCheckbox` handles the urlbar suggestions. When the separate
+-// search bar is not shown, this checkbox toggles both preferences to ensure
+-// that the urlbar suggestion preference is set correctly, since that will be
+-// the only bar visible.
+ Preferences.addSetting({
+   id: "suggestionsInSearchFieldsCheckbox",
+-  deps: ["searchSuggestionsEnabledPref", "urlbarSuggestionsEnabledPref"],
+-  get(_, deps) {
+-    let searchBarVisible =
+-      !!lazy.CustomizableUI.getPlacementOfWidget("search-container");
+-    return (
+-      deps.searchSuggestionsEnabledPref.value &&
+-      (searchBarVisible || deps.urlbarSuggestionsEnabledPref.value)
+-    );
+-  },
+-  set(newCheckedValue, deps) {
+-    let searchBarVisible =
+-      !!lazy.CustomizableUI.getPlacementOfWidget("search-container");
+-    if (!searchBarVisible) {
+-      deps.urlbarSuggestionsEnabledPref.value = newCheckedValue;
+-    }
+-    deps.searchSuggestionsEnabledPref.value = newCheckedValue;
+-    return newCheckedValue;
+-  },
++  pref: "browser.search.suggest.enabled",
+ });
+ 
+ Preferences.addSetting({
+   id: "urlBarSuggestionCheckbox",
+-  deps: [
+-    "urlbarSuggestionsEnabledPref",
+-    "suggestionsInSearchFieldsCheckbox",
+-    "searchSuggestionsEnabledPref",
+-    "permanentPBEnabledPref",
+-  ],
+-  get: (_, deps) => {
+-    let searchBarVisible =
+-      !!lazy.CustomizableUI.getPlacementOfWidget("search-container");
+-    if (
+-      deps.suggestionsInSearchFieldsCheckbox.value &&
+-      searchBarVisible &&
+-      deps.urlbarSuggestionsEnabledPref.value
+-    ) {
+-      return true;
+-    }
+-    return false;
+-  },
+-  set: (newCheckedValue, deps, setting) => {
+-    if (setting.disabled) {
+-      deps.urlbarSuggestionsEnabledPref.value = false;
+-      return false;
+-    }
+-
+-    let searchBarVisible =
+-      !!lazy.CustomizableUI.getPlacementOfWidget("search-container");
+-    if (deps.suggestionsInSearchFieldsCheckbox.value && searchBarVisible) {
+-      deps.urlbarSuggestionsEnabledPref.value = newCheckedValue;
+-    }
+-    return newCheckedValue;
+-  },
+-  setup: onChange => {
+-    // Add observer of CustomizableUI as checkbox should be hidden while
+-    // searchbar is enabled.
+-    /** @type {Parameters<typeof lazy.CustomizableUI.addListener>[0]} */
+-    let customizableUIListener = {
+-      onWidgetAfterDOMChange: node => {
+-        if (node.id == "search-container") {
+-          onChange();
+-        }
+-      },
+-    };
+-    lazy.CustomizableUI.addListener(customizableUIListener);
+-    return () => lazy.CustomizableUI.removeListener(customizableUIListener);
+-  },
+-  disabled: deps => {
+-    return (
+-      !deps.searchSuggestionsEnabledPref.value ||
+-      deps.permanentPBEnabledPref.value
+-    );
+-  },
+-  visible: () => {
+-    let searchBarVisible =
+-      !!lazy.CustomizableUI.getPlacementOfWidget("search-container");
+-    return searchBarVisible;
+-  },
++  pref: "browser.urlbar.suggest.searches",
+ });
+ 
+ Preferences.addSetting({
+   id: "showSearchSuggestionsFirstCheckbox",
+   pref: "browser.urlbar.showSearchSuggestionsFirst",
+-  deps: [
+-    "suggestionsInSearchFieldsCheckbox",
+-    "urlbarSuggestionsEnabledPref",
+-    "searchSuggestionsEnabledPref",
+-    "permanentPBEnabledPref",
+-  ],
+-  get: (newCheckedValue, deps) => {
+-    if (!deps.searchSuggestionsEnabledPref.value) {
+-      return false;
+-    }
+-    return deps.urlbarSuggestionsEnabledPref.value ? newCheckedValue : false;
+-  },
+-  disabled: deps => {
+-    return (
+-      !deps.suggestionsInSearchFieldsCheckbox.value ||
+-      !deps.urlbarSuggestionsEnabledPref.value ||
+-      deps.permanentPBEnabledPref.value
+-    );
+-  },
+ });
+ 
+ Preferences.addSetting({
+   id: "showSearchSuggestionsPrivateWindowsCheckbox",
+   pref: "browser.search.suggest.enabled.private",
+-  deps: ["searchSuggestionsEnabledPref"],
+-  disabled: deps => {
+-    return !deps.searchSuggestionsEnabledPref.value;
+-  },
+ });
+ 
+ Preferences.addSetting({
+   id: "showTrendingSuggestionsCheckbox",
+   pref: "browser.urlbar.suggest.trending",
+   deps: [
+-    "searchSuggestionsEnabledPref",
+     "permanentPBEnabledPref",
+     // Required to dynamically update the disabled state when the default engine is changed.
+     "defaultEngineNormal",
+@@ -410,7 +297,6 @@ Preferences.addSetting({
+         lazy.SearchUtils.URL_TYPE.TRENDING_JSON
+       );
+     return (
+-      !deps.searchSuggestionsEnabledPref.value ||
+       deps.permanentPBEnabledPref.value ||
+       !trendingSupported
+     );
+@@ -1087,7 +973,13 @@ Preferences.addSetting(
+   }
+ );
+ 
++Preferences.addSetting({ id: "brandImageSearch" });
++
+ SettingGroupManager.registerGroups({
++  brandImageSearch: {
++    card: "never",
++    items: [{ id: "brandImageSearch", control: "brand-image-search" }],
++  },
+   defaultEngine: {
+     l10nId: "search-engine-group",
+     headingLevel: 2,
+@@ -1153,33 +1045,31 @@ SettingGroupManager.registerGroups({
+       {
+         id: "suggestionsInSearchFieldsCheckbox",
+         l10nId: "search-show-suggestions-option",
+-        items: [
+-          {
+-            id: "urlBarSuggestionCheckbox",
+-            l10nId: "search-show-suggestions-url-bar-option",
+-          },
+-          {
+-            id: "showSearchSuggestionsFirstCheckbox",
+-            l10nId: "search-show-suggestions-above-history-option-2",
+-          },
+-          {
+-            id: "showSearchSuggestionsPrivateWindowsCheckbox",
+-            l10nId: "search-show-suggestions-private-windows-2",
+-          },
+-          {
+-            id: "showTrendingSuggestionsCheckbox",
+-            l10nId: "addressbar-locbar-showtrendingsuggestions-option-2",
+-            supportPage: "google-trending-searches-on-awesomebar",
+-          },
+-          {
+-            id: "urlBarSuggestionPermanentPBMessage",
+-            l10nId: "search-suggestions-cant-show-2",
+-            control: "moz-message-bar",
+-            controlAttrs: {
+-              role: "status",
+-            },
+-          },
+-        ],
++      },
++      {
++        id: "urlBarSuggestionCheckbox",
++        l10nId: "search-show-suggestions-url-bar-option",
++      },
++      {
++        id: "showSearchSuggestionsFirstCheckbox",
++        l10nId: "search-show-suggestions-above-history-option-2",
++      },
++      {
++        id: "showSearchSuggestionsPrivateWindowsCheckbox",
++        l10nId: "search-show-suggestions-private-windows-2",
++      },
++      {
++        id: "showTrendingSuggestionsCheckbox",
++        l10nId: "addressbar-locbar-showtrendingsuggestions-option-2",
++        supportPage: "google-trending-searches-on-awesomebar",
++      },
++      {
++        id: "urlBarSuggestionPermanentPBMessage",
++        l10nId: "search-suggestions-cant-show-2",
++        control: "moz-message-bar",
++        controlAttrs: {
++          role: "status",
++        },
+       },
+     ],
+   },
+diff --git a/browser/components/preferences/config/tabs-browsing.mjs b/browser/components/preferences/config/tabs-browsing.mjs
+index c05c5ab..29cf94c 100644
+--- a/browser/components/preferences/config/tabs-browsing.mjs
++++ b/browser/components/preferences/config/tabs-browsing.mjs
+@@ -13,7 +13,6 @@ const lazy = XPCOMUtils.declareLazy({
+   AppConstants: "resource://gre/modules/AppConstants.sys.mjs",
+   ContextualIdentityService:
+     "resource://gre/modules/ContextualIdentityService.sys.mjs",
+-  LinkPreview: "moz-src:///browser/components/genai/LinkPreview.sys.mjs",
+   ShortcutUtils: "resource://gre/modules/ShortcutUtils.sys.mjs",
+   TransientPrefs: "resource:///modules/TransientPrefs.sys.mjs",
+ });
+@@ -55,23 +54,10 @@ Preferences.addAll([
+   { id: "browser.tabs.hoverPreview.enabled", type: "bool" },
+   { id: "browser.tabs.hoverPreview.showThumbnails", type: "bool" },
+   { id: "browser.tabs.dragDrop.createGroup.enabled", type: "bool" },
+-  { id: "browser.tabs.groups.enabled", type: "bool" },
+-  { id: "browser.tabs.groups.smart.userEnabled", type: "bool" },
+-  { id: "browser.tabs.groups.smart.enabled", type: "bool" },
+   { id: "privacy.userContext.ui.enabled", type: "bool" },
+ 
+   { id: "privacy.userContext.enabled", type: "bool" },
+ 
+-  // Picture-in-Picture
+-  {
+-    id: "media.videocontrols.picture-in-picture.video-toggle.enabled",
+-    type: "bool",
+-  },
+-  {
+-    id: "media.videocontrols.picture-in-picture.enable-when-switching-tabs.enabled",
+-    type: "bool",
+-  },
+-
+   // DRM content
+   { id: "media.eme.enabled", type: "bool" },
+ 
+@@ -84,11 +70,6 @@ Preferences.addAll([
+   { id: "dom.ipc.processCount.web", type: "int" },
+   { id: "layers.acceleration.disabled", type: "bool", inverted: true },
+ 
+-  // Link previews
+-  { id: "browser.ml.linkPreview.enabled", type: "bool" },
+-  { id: "browser.ml.linkPreview.optin", type: "bool" },
+-  { id: "browser.ml.linkPreview.longPress", type: "bool" },
+-
+   // CFR
+   {
+     id: "browser.newtabpage.activity-stream.asrouter.userprefs.cfr.addons",
+@@ -100,8 +81,6 @@ Preferences.addAll([
+   },
+ 
+   // Browser layout
+-  { id: "sidebar.verticalTabs", type: "bool" },
+-  { id: "sidebar.revamp", type: "bool" },
+   { id: "brandbrowser.tabsOnBottom", type: "bool" },
+   { id: "browser.tabs.inTitlebar", type: "int" },
+   { id: "brandbrowser.agent.enabled", type: "bool" },
+@@ -246,37 +225,6 @@ Preferences.addSetting({
+   deps: ["tabHoverPreview"],
+   visible: ({ tabHoverPreview }) => !!tabHoverPreview.value,
+ });
+-Preferences.addSetting({
+-  id: "tabGroups",
+-  pref: "browser.tabs.groups.enabled",
+-});
+-Preferences.addSetting({
+-  id: "smartTabGroups",
+-  pref: "browser.tabs.groups.smart.enabled",
+-});
+-Preferences.addSetting({
+-  id: "tabGroupSuggestions",
+-  pref: "browser.tabs.groups.smart.userEnabled",
+-  deps: [
+-    "tabGroups",
+-    "smartTabGroups",
+-    "aiControlDefault",
+-    "aiControlSmartTabGroups",
+-  ],
+-  visible: ({
+-    smartTabGroups,
+-    tabGroups,
+-    aiControlDefault,
+-    aiControlSmartTabGroups,
+-  }) => {
+-    return (
+-      window.canShowAiFeature(aiControlSmartTabGroups, aiControlDefault) &&
+-      !!tabGroups.value &&
+-      !!smartTabGroups.value &&
+-      Services.locale.appLocaleAsBCP47.startsWith("en")
+-    );
+-  },
+-});
+ Preferences.addSetting({
+   id: "tabGroupDragToCreate",
+   pref: "browser.tabs.dragDrop.createGroup.enabled",
+@@ -438,54 +386,6 @@ Preferences.addSetting({
+   pref: "accessibility.typeaheadfind",
+ });
+ 
+-Preferences.addSetting({
+-  id: "linkPreviewEnabled",
+-  pref: "browser.ml.linkPreview.enabled",
+-  deps: ["aiControlDefault", "aiControlLinkPreviews"],
+-  visible: ({ aiControlDefault, aiControlLinkPreviews }) => {
+-    return (
+-      window.canShowAiFeature(aiControlLinkPreviews, aiControlDefault) &&
+-      // @ts-ignore bug 1996860
+-      lazy.LinkPreview.canShowPreferences
+-    );
+-  },
+-});
+-Preferences.addSetting({
+-  id: "linkPreviewKeyPoints",
+-  pref: "browser.ml.linkPreview.optin",
+-  // LinkPreview.canShowKeyPoints depends on the global genai pref.
+-  // @ts-ignore bug 1996860
+-  visible: () => lazy.LinkPreview.canShowKeyPoints,
+-});
+-Preferences.addSetting({
+-  id: "linkPreviewLongPress",
+-  pref: "browser.ml.linkPreview.longPress",
+-});
+-
+-// Media settings
+-Preferences.addSetting({
+-  id: "pictureInPictureToggleEnabled",
+-  pref: "media.videocontrols.picture-in-picture.video-toggle.enabled",
+-  visible: () =>
+-    Services.prefs.getBoolPref(
+-      "media.videocontrols.picture-in-picture.enabled"
+-    ),
+-  onUserChange(checked) {
+-    if (!checked) {
+-      Glean.pictureinpictureSettings.disableSettings.record();
+-    }
+-  },
+-});
+-Preferences.addSetting({
+-  id: "pictureInPictureEnableWhenSwitchingTabs",
+-  pref: "media.videocontrols.picture-in-picture.enable-when-switching-tabs.enabled",
+-  deps: ["pictureInPictureToggleEnabled"],
+-  onUserChange(checked) {
+-    if (checked) {
+-      Glean.pictureinpictureSettings.enableAutotriggerSettings.record();
+-    }
+-  },
+-});
+ Preferences.addSetting({
+   id: "playDRMContent",
+   pref: "media.eme.enabled",
+@@ -550,31 +450,9 @@ Preferences.addSetting({
+ });
+ 
+ // Browser layout settings
+-Preferences.addSetting({
+-  id: "browserLayoutRadioGroup",
+-  pref: "sidebar.verticalTabs",
+-  get: prefValue => (prefValue ? "true" : "false"),
+-  set: value => value === "true",
+-});
+-
+-Preferences.addSetting({
+-  id: "browserLayoutShowSidebar",
+-  pref: "sidebar.revamp",
+-  onUserChange(checked) {
+-    if (checked) {
+-      window.browsingContext.topChromeWindow.SidebarController?.enabledViaSettings(
+-        true
+-      );
+-    }
+-  },
+-});
+-
+ Preferences.addSetting({
+   id: "browserLayoutTabsOnBottom",
+   pref: "brandbrowser.tabsOnBottom",
+-  deps: ["browserLayoutRadioGroup"],
+-  disabled: ({ browserLayoutRadioGroup }) =>
+-    browserLayoutRadioGroup.value === "true",
+ });
+ 
+ Preferences.addSetting({
+@@ -596,36 +474,6 @@ SettingGroupManager.registerGroups({
+     iconSrc: "chrome://browser/skin/sidebar-expanded.svg",
+     headingLevel: 2,
+     items: [
+-      {
+-        id: "browserLayoutRadioGroup",
+-        control: "moz-visual-picker",
+-        options: [
+-          {
+-            id: "browserLayoutHorizontalTabs",
+-            value: "false",
+-            l10nId: "browser-layout-horizontal-tabs2",
+-            controlAttrs: {
+-              class: "setting-chooser-item",
+-              imagesrc:
+-                "chrome://browser/content/preferences/browser-layout-horizontal.svg",
+-            },
+-          },
+-          {
+-            id: "browserLayoutVerticalTabs",
+-            value: "true",
+-            l10nId: "browser-layout-vertical-tabs2",
+-            controlAttrs: {
+-              class: "setting-chooser-item",
+-              imagesrc:
+-                "chrome://browser/content/preferences/browser-layout-vertical.svg",
+-            },
+-          },
+-        ],
+-      },
+-      {
+-        id: "browserLayoutShowSidebar",
+-        l10nId: "browser-layout-show-sidebar2",
+-      },
+       {
+         id: "browserLayoutTabsOnBottom",
+         l10nId: "browser-layout-tabs-on-bottom",
+@@ -683,10 +531,6 @@ SettingGroupManager.registerGroups({
+             id: "tabPreviewShowThumbnails",
+             l10nId: "settings-tabs-show-image-in-preview",
+           },
+-          {
+-            id: "tabGroupSuggestions",
+-            l10nId: "settings-tabs-show-group-and-tab-suggestions",
+-          },
+           {
+             id: "tabGroupDragToCreate",
+             l10nId: "settings-tabs-drag-to-create-tab-groups",
+@@ -741,21 +585,6 @@ SettingGroupManager.registerGroups({
+     items: [
+       { id: "useCursorNavigation", l10nId: "browsing-use-cursor-navigation" },
+       { id: "searchStartTyping", l10nId: "browsing-search-on-start-typing" },
+-      {
+-        id: "linkPreviewEnabled",
+-        l10nId: "link-preview-settings-enable",
+-        subcategory: "link-preview",
+-        items: [
+-          {
+-            id: "linkPreviewKeyPoints",
+-            l10nId: "link-preview-settings-key-points",
+-          },
+-          {
+-            id: "linkPreviewLongPress",
+-            l10nId: "link-preview-settings-long-press",
+-          },
+-        ],
+-      },
+     ],
+   },
+   media: {
+@@ -763,17 +592,6 @@ SettingGroupManager.registerGroups({
+     headingLevel: 2,
+     iconSrc: "chrome://browser/skin/notification-icons/camera.svg",
+     items: [
+-      {
+-        id: "pictureInPictureToggleEnabled",
+-        l10nId: "browsing-picture-in-picture-toggle-enabled-2",
+-        supportPage: "picture-in-picture",
+-        items: [
+-          {
+-            id: "pictureInPictureEnableWhenSwitchingTabs",
+-            l10nId: "browsing-picture-in-picture-enable-when-switching-tabs",
+-          },
+-        ],
+-      },
+       {
+         id: "playDRMContent",
+         subcategory: "drm",
+@@ -837,17 +655,6 @@ SettingGroupManager.registerGroups({
+     headingLevel: 1,
+     hidden: srdEnabled,
+     items: [
+-      {
+-        id: "pictureInPictureToggleEnabled",
+-        l10nId: "browsing-picture-in-picture-toggle-enabled-2",
+-        supportPage: "picture-in-picture",
+-        items: [
+-          {
+-            id: "pictureInPictureEnableWhenSwitchingTabs",
+-            l10nId: "browsing-picture-in-picture-enable-when-switching-tabs",
+-          },
+-        ],
+-      },
+       {
+         id: "cfrRecommendations",
+         l10nId: "browsing-cfr-recommendations",
+@@ -860,21 +667,6 @@ SettingGroupManager.registerGroups({
+         supportPage: "extensionrecommendations",
+         subcategory: "cfrfeatures",
+       },
+-      {
+-        id: "linkPreviewEnabled",
+-        l10nId: "link-preview-settings-enable",
+-        subcategory: "link-preview",
+-        items: [
+-          {
+-            id: "linkPreviewKeyPoints",
+-            l10nId: "link-preview-settings-key-points",
+-          },
+-          {
+-            id: "linkPreviewLongPress",
+-            l10nId: "link-preview-settings-long-press",
+-          },
+-        ],
+-      },
+     ],
+   },
+ });
+diff --git a/browser/components/preferences/preferences.js b/browser/components/preferences/preferences.js
+index ede330c..4b70a9f 100644
+--- a/browser/components/preferences/preferences.js
++++ b/browser/components/preferences/preferences.js
+@@ -252,10 +252,9 @@ const CONFIG_PANES = Object.freeze({
+   ai: {
+     l10nId: "preferences-ai-controls-header3",
+     iconSrc: "chrome://global/skin/icons/highlights.svg",
+-    groupIds: ["aiControlsDescription", "aiFeatures", "aiStatesDescription"],
++    groupIds: [],
+     module: "chrome://browser/content/preferences/config/aiFeatures.mjs",
+-    visible: () =>
+-      Services.prefs.getBoolPref("browser.preferences.aiControls", false),
++    visible: () => false,
+   },
+   downloads: {
+     l10nId: "pane-downloads3",
+@@ -265,36 +264,6 @@ const CONFIG_PANES = Object.freeze({
+     visible: () =>
+       Services.prefs.getBoolPref("browser.settings-redesign.enabled", false),
+   },
+-  connectionSecurity: {
+-    parent: "privacy",
+-    l10nId: "preferences-connection-header",
+-    groupIds: [
+-      "httpsOnly",
+-      "networkProxy",
+-      "privacyPanel",
+-      "browsingProtection",
+-      "certificates",
+-    ],
+-    replaces: "privacy",
+-  },
+-  dnsOverHttps: {
+-    parent: "privacy",
+-    l10nId: "preferences-doh-header2",
+-    groupIds: ["dnsOverHttpsAdvanced"],
+-    replaces: "privacy",
+-  },
+-  etp: {
+-    parent: "privacy",
+-    l10nId: "preferences-etp-header",
+-    groupIds: ["etpBanner", "etpAdvanced"],
+-    replaces: "privacy",
+-  },
+-  etpCustomize: {
+-    parent: "etp",
+-    l10nId: "preferences-etp-customize-header",
+-    groupIds: ["etpCustomize", "etpReset"],
+-    replaces: "privacy",
+-  },
+   experimental: {
+     l10nId: "settings-pane-labs-header",
+     iconSrc: "chrome://browser/skin/labs-16.svg",
+@@ -306,16 +275,16 @@ const CONFIG_PANES = Object.freeze({
+     groupIds: [],
+     visible: () => !srdSectionPrefs.all,
+   },
+-  history: {
+-    parent: "privacy",
+-    l10nId: "history-header2",
+-    groupIds: ["historyAdvanced"],
+-    replaces: "privacy",
+-  },
+   home: {
+     l10nId: "home-section",
+     iconSrc: "chrome://browser/skin/home.svg",
+-    groupIds: ["defaultBrowserHome", "startupHome", "homepage"],
++    groupIds: [
++      "startupHome",
++      "homepage",
++      "customHomepage",
++      "importBrowserData",
++      "backup",
++    ],
+     module: "chrome://browser/content/preferences/config/home-startup.mjs",
+     replaces: "home",
+   },
+@@ -342,7 +311,8 @@ const CONFIG_PANES = Object.freeze({
+   manageMemories: {
+     parent: "personalizeSmartWindow",
+     l10nId: "ai-window-manage-memories-header",
+-    groupIds: ["manageMemories"],
++    visible: () => false,
++    groupIds: [],
+     module: "chrome://browser/content/preferences/config/aiFeatures.mjs",
+     supportPage: "smart-window-memories",
+   },
+@@ -355,9 +325,10 @@ const CONFIG_PANES = Object.freeze({
+       "chrome://browser/content/preferences/config/passwords-autofill.mjs",
+   },
+   profiles: {
+-    parent: srdSectionEnabled("sync") ? "sync" : "general",
++    parent: srdSectionEnabled("sync") ? "home" : "general",
+     l10nId: "preferences-profiles-group-header",
+     groupIds: ["profilePane"],
++    module: "chrome://browser/content/preferences/config/account-sync.mjs",
+   },
+   permissionsData: {
+     l10nId: "permissions-data-section",
+@@ -371,7 +342,8 @@ const CONFIG_PANES = Object.freeze({
+     l10nId: "ai-window-personalize-header",
+     iconSrc: "chrome://browser/skin/smart-window-mono.svg",
+     badge: "beta",
+-    groupIds: ["assistantDefaultGroup", "assistantModelGroup", "memoriesGroup"],
++    visible: () => false,
++    groupIds: [],
+     module: "chrome://browser/content/preferences/config/aiFeatures.mjs",
+   },
+   passwordsAutofill: {
+@@ -386,15 +358,16 @@ const CONFIG_PANES = Object.freeze({
+     l10nId: "pane-privacy-section",
+     iconSrc: "chrome://browser/skin/preferences/category-privacy-security.svg",
+     groupIds: [
+-      "securityPrivacyStatus",
+-      "securityPrivacyWarnings",
+-      "etpStatus",
+-      "ipprotection",
+-      "cookiesAndSiteData2",
+-      "history2",
++      "brandWebsitePrivacy",
++      "etpAdvanced",
+       "nonTechnicalPrivacy2",
+-      "dnsOverHttps",
+-      "connectionLink",
++      "cookiesAndSiteData2",
++      "historyAdvanced",
++      "dnsOverHttpsAdvanced",
++      "httpsOnly",
++      "networkProxy",
++      "browsingProtection",
++      "certificates",
+     ],
+     module: "chrome://browser/content/preferences/config/privacy.mjs",
+     replaces: "privacy",
+@@ -406,6 +379,7 @@ const CONFIG_PANES = Object.freeze({
+       "searchShortcuts",
+       "searchSuggestions",
+       "firefoxSuggest",
++      "brandImageSearch",
+     ],
+     iconSrc: "chrome://browser/skin/preferences/category-search.svg",
+     module: "chrome://browser/content/preferences/config/search.mjs",
+@@ -414,21 +388,17 @@ const CONFIG_PANES = Object.freeze({
+   sync: {
+     l10nId: "account-sync-section",
+     iconSrc: "chrome://browser/skin/fxa/avatar-empty.svg",
+-    groupIds: [
+-      "defaultBrowserSync",
+-      "importBrowserData",
+-      "profiles",
+-      "backup",
+-    ],
++    groupIds: [],
++    visible: () => false,
+     module: "chrome://browser/content/preferences/config/account-sync.mjs",
+     replaces: "sync",
+   },
+   moreFromMozilla: {
+     l10nId: "more-from-moz-page-header",
+     iconSrc: "chrome://browser/skin/preferences/mozilla-16.svg",
+-    groupIds: ["moreFromMozillaPromo", "moreFromMozillaProducts"],
++    groupIds: [],
+     module: "chrome://browser/content/preferences/config/moreFromMozilla.mjs",
+-    visible: () => NimbusFeatures.moreFromMozilla.getVariable("enabled"),
++    visible: () => false,
+     replaces: "moreFromMozilla",
+   },
+   tabsBrowsing: {
+@@ -513,6 +483,15 @@ function init_all() {
+     /** @type {HTMLElement} */ (document.querySelector(".main-content"))
+   );
+ 
++  try {
++    const { BrandPreferences } = ChromeUtils.importESModule(
++      "resource:///modules/brandbrowser/BrandPreferences.sys.mjs"
++    );
++    BrandPreferences.init(window, document);
++  } catch (ex) {
++    console.error(ex);
++  }
++
+   let redesignEnabled = srdSectionPrefs.all;
+ 
+   if (!redesignEnabled) {
+@@ -536,47 +515,51 @@ function init_all() {
+       );
+   }
+ 
+-  // The Sync category needs to be the last of the "real" categories
+-  // registered and initialized since many tests wait for the
+-  // "sync-pane-loaded" observer notification before starting the test.
+-  let accountsEnabled = Services.prefs.getBoolPref(
+-    "identity.fxaccounts.enabled"
+-  );
+-  let categorySync = document.getElementById("category-sync");
+-  if (redesignEnabled) {
+-    categorySync.setAttribute("data-l10n-id", "pane-account-sync-title2");
+-    categorySync.iconSrc = "chrome://browser/skin/fxa/avatar-empty.svg";
+-    categorySync.hidden = false;
+-  } else if (accountsEnabled) {
+-    categorySync.hidden = false;
+-    register_module("paneSync", gSyncPane);
+-  }
+   register_module("paneSearchResults", gSearchResultsPane);
++  // Register each group once, including when Find in Settings loads every pane.
++  const combinedPanes = redesignEnabled ? {
++    languages: { secondary: "accessibility", label: "brand-settings-languages" },
++    passwordsAutofill: { secondary: "permissionsData", label: "brand-settings-passwords" },
++  } : {};
+   for (let [id, config] of Object.entries(CONFIG_PANES)) {
+     if (!redesignEnabled && config.replaces) {
+       continue;
+     }
+ 
++    if (redesignEnabled && (id === "accessibility" || id === "permissionsData")) {
++      const mergedNav = document.querySelector(
++        `[view="pane${id[0].toUpperCase()}${id.slice(1)}"]`
++      );
++      if (mergedNav) {
++        mergedNav.hidden = true;
++      }
++      continue;
++    }
++    const combined = combinedPanes[id];
++    if (combined) {
++      const secondary = CONFIG_PANES[combined.secondary];
++      ChromeUtils.importESModule(secondary.module, { global: "current" });
++      config = {
++        ...config,
++        groupIds: [...config.groupIds, ...secondary.groupIds],
++        l10nId: combined.label + "-heading",
++      };
++      const nav = document.querySelector(
++        'moz-page-nav-button[view="' + friendlyPrefCategoryNameToInternalName(id) + '"]'
++      );
++      document.l10n.setAttributes(nav, combined.label);
++    }
++
+     SettingPaneManager.registerPane(id, config);
+   }
+ 
+-  // customHomepage is registered separately because its groups are set up by
+-  // AboutPreferences.observe(), which only fires in the redesign path.
+   if (redesignEnabled) {
++    // Homepage controls can still target this route. The group lives on Home.
+     SettingPaneManager.registerPane("customHomepage", {
+       parent: "home",
+       l10nId: "home-custom-homepage-subpage",
+-      groupIds: ["customHomepage"],
+-      module: "chrome://browser/content/preferences/config/home-startup.mjs",
++      groupIds: [],
+     });
+-  } else {
+-    NimbusFeatures.moreFromMozilla.recordExposureEvent({ once: true });
+-    if (NimbusFeatures.moreFromMozilla.getVariable("enabled")) {
+-      document.getElementById("category-more-from-mozilla").hidden = false;
+-      gMoreFromMozillaPane.option =
+-        NimbusFeatures.moreFromMozilla.getVariable("template");
+-      register_module("paneMoreFromMozilla", gMoreFromMozillaPane);
+-    }
+   }
+ 
+   gSearchResultsPane.init();
+@@ -652,9 +635,9 @@ async function gotoPref(
+   let redesignEnabled = srdSectionPrefs.all;
+   let categories = document.getElementById("categories");
+   const kDefaultCategoryInternalName = redesignEnabled
+-    ? "paneSync"
++    ? "paneHome"
+     : "paneGeneral";
+-  const kDefaultCategory = redesignEnabled ? "sync" : "general";
++  const kDefaultCategory = redesignEnabled ? "home" : "general";
+   let hash = document.location.hash;
+   let category = aCategory || hash.substring(1) || kDefaultCategoryInternalName;
+ 
+@@ -677,6 +660,25 @@ async function gotoPref(
+   }
+ 
+   category = friendlyPrefCategoryNameToInternalName(category);
++  if (redesignEnabled) {
++    // Keep old hashes and openPreferences calls focused on their inline group.
++    const destination = {
++      paneAccessibility: ["paneLanguages", "zoom"],
++      panePermissionsData: ["panePasswordsAutofill", "permissions"],
++      paneSync: ["paneHome", null],
++      paneGeneral: ["paneHome", null],
++      paneCustomHomepage: ["paneHome", "customHomepage"],
++      paneEtp: ["panePrivacy", "etpStatus"],
++      paneEtpCustomize: ["panePrivacy", "etpStatus"],
++      paneHistory: ["panePrivacy", "history"],
++      paneDnsOverHttps: ["panePrivacy", "dnsOverHttps"],
++      paneConnectionSecurity: ["panePrivacy", "netsettings"],
++    }[category];
++    if (destination) {
++      category = destination[0];
++      subcategory ||= destination[1];
++    }
++  }
+   if (category != "paneSearchResults") {
+     gSearchResultsPane.query = null;
+     gSearchResultsPane.searchInput.value = "";
+@@ -929,7 +931,7 @@ function spotlight(subcategory, category) {
+ 
+ function scrollAndHighlight(subcategory) {
+   let elements = document.querySelectorAll(
+-    `[data-subcategory~="${subcategory}"]`
++    `[data-subcategory~="${CSS.escape(subcategory)}"], setting-group[groupid="${CSS.escape(subcategory)}"]`
+   );
+   if (!elements.length) {
+     return;
+diff --git a/browser/components/preferences/preferences.xhtml b/browser/components/preferences/preferences.xhtml
+index 31084df..fc2c973 100644
+--- a/browser/components/preferences/preferences.xhtml
++++ b/browser/components/preferences/preferences.xhtml
+@@ -171,6 +171,7 @@
+         data-l10n-id="pane-languages-title2">
+       </html:moz-page-nav-button>
+       <html:moz-page-nav-button id="category-ai-features"
++        hidden="true"
+         view="paneAi"
+         iconsrc="chrome://global/skin/icons/highlights.svg"
+         data-l10n-id="pane-ai-controls-title2">
+diff --git a/browser/locales/en-US/browser/preferences/preferences.ftl b/browser/locales/en-US/browser/preferences/preferences.ftl
+index 2774156..73a6904 100644
+--- a/browser/locales/en-US/browser/preferences/preferences.ftl
++++ b/browser/locales/en-US/browser/preferences/preferences.ftl
+@@ -2699,3 +2699,52 @@ security-privacy-issue-warning-ech =
+ security-privacy-issue-warning-proxy-autodetection =
+   .label = Proxy auto-configuration is enabled
+   .description = Proxy auto-configuration could let untrusted networks to monitor your activity.
++
++## Brand Browser Settings
++
++brand-settings-brand = Brand profile
++brand-settings-scope = Website privacy applies to this Brand. Other settings apply browser-wide.
++brand-settings-no-brand = No Brand selected
++brand-settings-switch-error = Could not open Settings for that Brand.
++brand-settings-privacy = Website Privacy Preferences
++brand-settings-applies = Applies to: { $brand }
++brand-settings-privacy-error = Could not read or save this Brand’s privacy preferences.
++brand-settings-rfp = Enable ResistFingerprinting
++brand-settings-rfp-description = Enables several measures to prevent fingerprinting and tracking. Might cause some websites to function improperly.
++brand-settings-letterboxing = Enable letterboxing
++brand-settings-letterboxing-description = Letterboxing applies margins around content in order to return a limited set of rounded resolutions.
++brand-settings-timezone = Spoof timezone to UTC
++brand-settings-timezone-description = Whether to indicate locale-independent timezone when ResistFingerprinting enabled.
++brand-settings-theme = Allow dynamic theme
++brand-settings-theme-description = ResistFingerprinting enforces a consistent default light theme. This option enables theme configuration and re-enables dynamic color scheme for dark mode.
++brand-settings-fpi = Enable strict First-Party Isolation
++brand-settings-fpi-description = Default dynamic First-Party Isolation (dFPI) of Enhanced Tracking Protection (ETP) isolates cookies by Origin. Strict First-Party Isolation (FPI) isolates cookies by first-party domain and offers stronger protection against cross-site tracking.
++brand-settings-beacon = Mock Beacon API
++brand-settings-beacon-description = Prevent pages from detecting that analytics traffic is blocked for navigator.sendBeacon.
++brand-settings-geo = Enable Geolocation
++brand-settings-geo-description = Used to determine your physical location.
++brand-settings-geo-network = Use a networked location lookup service
++brand-settings-wake = Allow pages to prevent screen locking
++brand-settings-wake-description = Enabling WakeLock DOM API allows web apps to keep screen from dimming and device from hibernating.
++brand-settings-wake-screen = Screen WakeLock
++brand-settings-wake-video = Video WakeLock
++brand-settings-image-search = Right-Click Image Search Services
++brand-settings-service-name =
++    .placeholder = Name
++    .aria-label = Custom service name
++# Keep the literal {url} token in URL templates.
++brand-settings-service-template =
++    .placeholder = URL template with { "{url}" }
++    .aria-label = Custom service URL template
++brand-settings-service-add = Add
++brand-settings-service-remove = Remove
++brand-settings-service-invalid = Enter a name and an HTTP or HTTPS URL template containing { "{url}" }.
++brand-settings-service-error = Could not load or save the image search service.
++brand-settings-languages = Languages and accessibility
++    .title = { brand-settings-languages }
++brand-settings-languages-heading =
++    .heading = { brand-settings-languages }
++brand-settings-passwords = Passwords and permissions
++    .title = { brand-settings-passwords }
++brand-settings-passwords-heading =
++    .heading = { brand-settings-passwords }
+diff --git a/browser/themes/shared/preferences/preferences.css b/browser/themes/shared/preferences/preferences.css
+index 80722b9..32fe237 100644
+--- a/browser/themes/shared/preferences/preferences.css
++++ b/browser/themes/shared/preferences/preferences.css
+@@ -18,8 +18,8 @@
+   }
+   --select-max-width: 20rem;
+ 
+-  --card-padding-inline: var(--space-xlarge);
+-  --card-padding-block: var(--card-padding-inline);
++  --card-padding-inline: var(--space-medium);
++  --card-padding-block: var(--space-small);
+ 
+   @media -moz-pref("browser.settings-redesign.enabled") {
+     --background-color-canvas: light-dark(var(--color-gray-0), var(--color-gray-90));
+@@ -100,12 +100,13 @@
+ }
+ 
+ .main-content {
++  --page-space-block-start: var(--space-medium);
+   --search-container-padding: var(--space-small);
+   --search-container-margin: calc(var(--focus-outline-width) + var(--focus-outline-offset));
+ 
+   contain: inline-size;
+   padding-top: 0;
+-  scroll-padding-top: calc(calc(2 * var(--page-space-block-start)) + var(--search-container-padding) + var(--search-container-margin));
++  scroll-padding-top: calc(var(--brand-settings-header-height, 4rem) + var(--search-container-margin));
+ 
+   @media (max-width: 950px) {
+     padding-inline: var(--space-medium);
+@@ -115,8 +116,8 @@
+ .pane-container {
+   /* A workaround to keep the container always float on the `top: 0` (Bug 1377009) */
+   display: block;
+-  width: min(100%, 600px);
+-  min-width: min-content;
++  width: min(100%, 48rem);
++  min-width: 0;
+   /* Used to prevent cutting off the borders of the setting-controls */
+   margin-inline-start: 1px;
+ }
+@@ -128,7 +129,7 @@
+ html|div[data-category],
+ groupbox[data-category],
+ setting-group[data-category] {
+-  margin: 0 0 var(--space-xlarge);
++  margin: 0 0 var(--space-medium);
+ }
+ 
+ /* Bug 2002963 - payments and addresses are in a groupbox together, but they probably shouldn't be */
+@@ -1683,3 +1684,128 @@ setting-pane[onsearchpane] {
+     grid-template-columns: 1fr;
+   }
+ }
++
++setting-pane > setting-group {
++  margin-block-end: var(--space-medium);
++}
++
++setting-pane moz-fieldset::part(inputs) {
++  row-gap: var(--space-small);
++}
++
++/* Brand context stays with the Settings search field as the pane scrolls. */
++#brandbrowser-settings-brand-bar,
++#brandbrowser-privacy-card,
++#brandbrowser-image-search-card {
++  box-sizing: border-box;
++  color: var(--text-color);
++  background: var(--background-color-box);
++  border: 1px solid var(--border-color);
++  border-radius: var(--border-radius-medium);
++  padding: var(--space-small) var(--space-medium);
++}
++
++#brandbrowser-settings-brand-bar,
++#brandbrowser-settings-brand-bar label,
++#brandbrowser-privacy-card header,
++.brandbrowser-service-row,
++.brandbrowser-service-row label,
++#brandbrowser-image-search-card form {
++  display: flex;
++  align-items: center;
++  flex-wrap: wrap;
++  gap: var(--space-small);
++}
++
++#brandbrowser-settings-brand-bar {
++  margin-block-start: var(--space-small);
++}
++
++#brandbrowser-settings-brand-bar select {
++  margin: 0;
++  max-width: min(18rem, 100%);
++}
++
++.brandbrowser-brand-dot {
++  background: var(--text-color-deemphasized);
++  border-radius: 50%;
++  inline-size: .75rem;
++  block-size: .75rem;
++  border: 1px solid var(--border-color);
++}
++
++#brandbrowser-privacy-card,
++#brandbrowser-image-search-card {
++  display: grid;
++  gap: var(--space-small);
++}
++
++#brandbrowser-privacy-card h2,
++#brandbrowser-image-search-card h2 {
++  margin: 0;
++}
++
++.brandbrowser-brand-pill {
++  border: 1px solid var(--border-color);
++  border-radius: 1em;
++  padding-inline: var(--space-small);
++  font-size: var(--font-size-small);
++}
++
++#brandbrowser-privacy-card fieldset {
++  min-inline-size: 0;
++  margin: 0;
++  padding: 0;
++  border: 0;
++}
++
++.brandbrowser-pref-row {
++  display: flex;
++  align-items: baseline;
++  gap: var(--space-small);
++  padding-block: var(--space-xsmall);
++}
++
++.brandbrowser-pref-sublist {
++  margin-inline-start: var(--space-xlarge);
++}
++
++.brandbrowser-pref-row:has(:disabled) {
++  color: var(--text-color-disabled);
++}
++
++.brandbrowser-pref-row small,
++#brandbrowser-settings-brand-bar small {
++  display: block;
++  color: var(--text-color-deemphasized);
++}
++
++.brandbrowser-pref-code {
++  margin-inline-start: var(--space-small);
++  font: var(--font-size-small) monospace;
++  color: var(--text-color-deemphasized);
++  overflow-wrap: anywhere;
++}
++
++.brandbrowser-service-row {
++  padding-block: var(--space-xsmall);
++  border-block-end: 1px solid var(--border-color);
++}
++
++.brandbrowser-service-row code {
++  flex: 1 1 14rem;
++  min-inline-size: 0;
++}
++
++#brandbrowser-image-search-card form input {
++  flex: 1 1 8rem;
++  min-inline-size: 0;
++}
++
++#brandbrowser-image-search-card form input:nth-child(2) {
++  flex-grow: 2;
++}
++
++:is(#brandbrowser-settings-brand-bar, #brandbrowser-privacy-card, #brandbrowser-image-search-card) [role="status"]:empty {
++  display: none;
++}

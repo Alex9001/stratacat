@@ -1,0 +1,388 @@
+/* This Source Code Form is subject to the terms of the Mozilla Public
+ * License, v. 2.0. If a copy of the MPL was not distributed with this file,
+ * You can obtain one at http://mozilla.org/MPL/2.0/. */
+
+import { BrandCatalog } from "resource:///modules/brandbrowser/BrandCatalog.sys.mjs";
+import { BrandRouter } from "resource:///modules/brandbrowser/BrandRouter.sys.mjs";
+
+const lazy = {};
+ChromeUtils.defineESModuleGetters(lazy, {
+  BrandBrowserGlue: "resource:///modules/brandbrowser/BrandBrowserGlue.sys.mjs",
+  BrandImageSearch: "resource:///modules/brandbrowser/BrandImageSearch.sys.mjs",
+});
+
+// A parent on a row describes the dependency, independently of the saved value.
+const PRIVACY_ROWS = [
+  { key: "resistFingerprinting", label: "rfp", description: true },
+  { key: "letterboxing", label: "letterboxing", description: true, parent: "resistFingerprinting" },
+  { key: "spoofTimezoneUtc", label: "timezone", description: true, parent: "resistFingerprinting" },
+  { key: "allowDynamicTheme", label: "theme", description: true, parent: "resistFingerprinting" },
+  { key: "strictFirstPartyIsolation", label: "fpi", description: true, pref: "privacy.firstparty.isolate" },
+  { key: "mockBeaconApi", label: "beacon", description: true },
+  { key: "geoEnabled", label: "geo", description: true, pref: "geo.enabled" },
+  { key: "geoUseNetwork", label: "geo-network", parent: "geoEnabled", pref: "geo.provider.use_geoclue" },
+  { key: "wakeLock", label: "wake", description: true },
+  { key: "screenWakeLock", label: "wake-screen", parent: "wakeLock", pref: "dom.screenwakelock.enabled" },
+  { key: "videoWakeLock", label: "wake-video", parent: "wakeLock", pref: "media.video-wakelock" },
+];
+
+function localize(node, id, args) {
+  node.ownerDocument.l10n.setAttributes(node, "brand-settings-" + id, args);
+}
+
+function append(parent, tag, id) {
+  const node = parent.ownerDocument.createElementNS("http://www.w3.org/1999/xhtml", tag);
+  if (id) {
+    localize(node, id);
+  }
+  parent.append(node);
+  return node;
+}
+
+function activeBrand(win) {
+  const embedder = win.browsingContext?.embedderElement;
+  const id = embedder?.hasAttribute?.("usercontextid")
+    ? Number(embedder.getAttribute("usercontextid"))
+    : BrandRouter.activeWindowUserContextId(win.docShell?.chromeEventHandler?.ownerGlobal);
+  if (!(id > 0)) {
+    return null;
+  }
+  const brand = BrandCatalog.getCachedBrandByContextId(id);
+  return brand && !brand.archived && !brand.deletionState ? brand : null;
+}
+
+function contextBar(win, doc) {
+  const bar = append(doc.getElementById("search-container"), "div");
+  bar.id = "brandbrowser-settings-brand-bar";
+  const dot = append(bar, "span");
+  dot.className = "brandbrowser-brand-dot";
+  const label = append(bar, "label");
+  append(label, "span", "brand");
+  const select = append(label, "select");
+  append(bar, "small", "scope");
+  const status = append(bar, "span");
+  status.setAttribute("role", "status");
+  const header = bar.parentElement;
+  const main = header.closest(".main-content");
+  const observer = new win.ResizeObserver(() => {
+    main.style.setProperty("--brand-settings-header-height", header.getBoundingClientRect().height + "px");
+  });
+  observer.observe(header);
+  win.addEventListener("unload", () => observer.disconnect(), { once: true });
+
+  select.addEventListener("change", async () => {
+    const brand = BrandCatalog.getCachedBrand(select.value);
+    select.value = activeBrand(win)?.uuid ?? "";
+    if (!brand || brand.archived || brand.deletionState) {
+      return;
+    }
+    try {
+      const chrome = win.browsingContext.topChromeWindow;
+      const controller = await lazy.BrandBrowserGlue.getWindowController(chrome);
+      const browser = chrome.gBrowser;
+      const existing = Array.from(browser.tabs).find(tab =>
+        !tab.closing && Number(tab.getAttribute("usercontextid")) === brand.userContextId &&
+        tab.linkedBrowser.currentURI?.specIgnoringRef === "about:preferences"
+      );
+      // A tab's container is immutable. Switch to the destination container
+      // before navigating, leaving this document bound to its original Brand.
+      if (!controller?.switchBrand(brand.uuid, { newTab: !existing })) {
+        throw new Error("Could not select the destination Brand");
+      }
+      if (existing) {
+        browser.selectedTab = existing;
+      }
+      if (Number(browser.selectedTab.getAttribute("usercontextid")) !== brand.userContextId) {
+        throw new Error("Destination tab changed while switching Brands");
+      }
+      chrome.openTrustedLinkIn("about:preferences" + win.location.hash, "current", {
+        userContextId: brand.userContextId,
+      });
+    } catch (ex) {
+      console.error(ex);
+      localize(status, "switch-error");
+    }
+  });
+
+  return brand => {
+    select.replaceChildren();
+    if (!brand) {
+      append(select, "option", "no-brand").value = "";
+    }
+    for (const item of BrandCatalog.getCachedBrands()) {
+      if (!item.archived && !item.deletionState) {
+        const option = append(select, "option");
+        option.value = item.uuid;
+        option.textContent = item.name;
+      }
+    }
+    select.value = brand?.uuid ?? "";
+    select.disabled = select.options.length < 2;
+    dot.style.backgroundColor = brand?.accent ?? "";
+  };
+}
+
+function privacyCard(host, win) {
+  const card = append(host, "section");
+  card.id = "brandbrowser-privacy-card";
+  const header = append(card, "header");
+  append(header, "h2", "privacy");
+  const badge = append(header, "span");
+  badge.className = "brandbrowser-brand-pill";
+  const fields = append(card, "fieldset");
+  fields.disabled = true;
+  const controls = new Map();
+  const status = append(card, "small");
+  status.setAttribute("role", "status");
+  let uuid, revision = 0, saving = false;
+
+  for (const { key, label, description, parent, pref } of PRIVACY_ROWS) {
+    const row = append(fields, "label");
+    row.className = "brandbrowser-pref-row";
+    if (parent) {
+      row.classList.add("brandbrowser-pref-sublist");
+    }
+    const input = append(row, "input");
+    input.type = "checkbox";
+    input.value = key;
+    controls.set(key, input);
+    const copy = append(row, "span");
+    append(copy, "span", label);
+    if (pref) {
+      const code = append(copy, "code");
+      code.className = "brandbrowser-pref-code";
+      code.textContent = pref;
+    }
+    if (description) {
+      append(copy, "small", label + "-description");
+    }
+  }
+
+  async function refresh() {
+    const generation = ++revision;
+    const brand = activeBrand(win);
+    uuid = brand?.uuid;
+    localize(badge, brand ? "applies" : "no-brand", brand ? { brand: brand.name } : undefined);
+    fields.disabled = true;
+    try {
+      const privacy = uuid ? await BrandCatalog.getBrandPrivacy(uuid) : null;
+      if (generation !== revision || !card.isConnected) {
+        return;
+      }
+      for (const { key, parent } of PRIVACY_ROWS) {
+        const input = controls.get(key);
+        if (key === "wakeLock") {
+          input.checked = !!(privacy?.screenWakeLock && privacy?.videoWakeLock);
+          input.indeterminate = !!privacy?.screenWakeLock !== !!privacy?.videoWakeLock;
+        } else {
+          input.checked = !!privacy?.[key];
+        }
+        input.disabled = !!parent && parent !== "wakeLock" && !privacy?.[parent];
+      }
+      fields.disabled = saving || !privacy;
+    } catch (ex) {
+      if (generation === revision) {
+        console.error(ex);
+        localize(status, "privacy-error");
+      }
+    }
+  }
+
+  fields.addEventListener("change", async ({ target }) => {
+    if (saving || !uuid || activeBrand(win)?.uuid !== uuid || controls.get(target.value) !== target) {
+      await refresh();
+      return;
+    }
+    const patch = target.value === "wakeLock"
+      ? { screenWakeLock: target.checked, videoWakeLock: target.checked }
+      : { [target.value]: target.checked };
+    saving = fields.disabled = true;
+    status.removeAttribute("data-l10n-id");
+    status.textContent = "";
+    try {
+      await BrandCatalog.setBrandPrivacy(uuid, patch);
+    } catch (ex) {
+      console.error(ex);
+      localize(status, "privacy-error");
+    } finally {
+      saving = false;
+      await refresh();
+    }
+  });
+  refresh();
+  return refresh;
+}
+
+const BUILT_IN_SERVICES = new Set([
+  "Google Lens", "Yandex Images", "TinEye", "Bing Visual Search", "SauceNAO", "IQDB",
+]);
+
+function isCustomService(service) {
+  const builtIn = service.builtIn ?? service.builtin ?? service.isBuiltIn;
+  return service.custom ?? service.isCustom ?? !(builtIn ?? BUILT_IN_SERVICES.has(service.name));
+}
+
+function imageSearchCard(host) {
+  const card = append(host, "section");
+  card.id = "brandbrowser-image-search-card";
+  append(card, "h2", "image-search");
+  const list = append(card, "div");
+  const form = append(card, "form");
+  const name = append(form, "input", "service-name");
+  const template = append(form, "input", "service-template");
+  const add = append(form, "button", "service-add");
+  add.type = "submit";
+  const status = append(card, "small");
+  status.setAttribute("role", "status");
+
+  let renderSeq = 0;
+  async function render() {
+    const seq = ++renderSeq;
+    const services = await lazy.BrandImageSearch.getServices();
+    if (seq !== renderSeq || !card.isConnected) {
+      return;
+    }
+    list.replaceChildren();
+    for (const service of services) {
+      const row = append(list, "div");
+      row.className = "brandbrowser-service-row";
+      const label = append(row, "label");
+      const checkbox = append(label, "input");
+      checkbox.type = "checkbox";
+      checkbox.checked = service.enabled;
+      append(label, "span").textContent = service.name;
+      const code = append(row, "code");
+      code.className = "brandbrowser-pref-code";
+      code.textContent = service.urlTemplate;
+      checkbox.addEventListener("change", async () => {
+        checkbox.disabled = true;
+        try {
+          await lazy.BrandImageSearch.setServiceEnabled(service.id, checkbox.checked);
+          clearStatus();
+        } catch (ex) {
+          checkbox.checked = !checkbox.checked;
+          report(ex);
+        } finally {
+          checkbox.disabled = false;
+        }
+      });
+      if (isCustomService(service)) {
+        const remove = append(row, "button", "service-remove");
+        remove.addEventListener("click", async () => {
+          remove.disabled = true;
+          try {
+            await lazy.BrandImageSearch.removeCustomService(service.id);
+            row.remove();
+            clearStatus();
+          } catch (ex) {
+            remove.disabled = false;
+            report(ex);
+          }
+        });
+      }
+    }
+  }
+
+  function clearStatus() {
+    status.removeAttribute("data-l10n-id");
+    status.textContent = "";
+  }
+  function report(ex) {
+    console.error(ex);
+    localize(status, "service-error");
+  }
+
+  form.addEventListener("submit", async event => {
+    event.preventDefault();
+    const urlTemplate = template.value.trim();
+    const serviceName = name.value.trim();
+    const url = URL.parse(urlTemplate);
+    if (!serviceName || !urlTemplate.includes("{url}") || !["http:", "https:"].includes(url?.protocol)) {
+      localize(status, "service-invalid");
+      (serviceName ? template : name).focus();
+      return;
+    }
+    if (add.disabled) {
+      return;
+    }
+    add.disabled = true;
+    try {
+      await lazy.BrandImageSearch.addCustomService({ name: serviceName, urlTemplate });
+      form.reset();
+      clearStatus();
+      await render();
+      name.focus();
+    } catch (ex) {
+      report(ex);
+    } finally {
+      add.disabled = false;
+    }
+  });
+  render().catch(report);
+}
+
+export const BrandPreferences = {
+  init(window, document) {
+    if (document.getElementById("brandbrowser-settings-brand-bar")) {
+      return;
+    }
+    const refreshBar = contextBar(window, document);
+    const refresh = () => {
+      refreshBar(activeBrand(window));
+      document.querySelector("brand-website-privacy")?.refresh?.();
+    };
+
+    // The redesigned pane manager creates these controls with their groups.
+    // Keeping their content in light DOM also exposes every row to Find in Settings.
+    for (const [tag, category, mount] of [
+      ["brand-website-privacy", "panePrivacy", host => privacyCard(host, window)],
+      ["brand-image-search", "paneSearch", imageSearchCard],
+    ]) {
+      window.customElements.define(tag, class extends window.HTMLElement {
+        connectedCallback() {
+          if (!this.firstElementChild) {
+            this.refresh = mount(this);
+          } else {
+            this.refresh?.();
+          }
+        }
+      });
+      if (!Services.prefs.getBoolPref("browser.settings-redesign.enabled", false)) {
+        const legacy = document.createElementNS("http://www.w3.org/1999/xhtml", tag);
+        const container = document.getElementById(category);
+        if (container?.matches("vbox, section, div")) {
+          container.prepend(legacy);
+          continue;
+        }
+        legacy.setAttribute("data-category", category);
+        legacy.hidden = true;
+        const main = document.getElementById("mainPrefPane");
+        const anchor = main.querySelector(`[data-category="${category}"], #template-${category}, #${category}`);
+        main.insertBefore(legacy, anchor?.closest("#mainPrefPane > *") ?? null);
+      }
+    }
+    const unsubscribe = typeof BrandCatalog.subscribe === "function"
+      ? BrandCatalog.subscribe(topic => {
+          if (topic === "brands" || topic === "privacy") {
+            refresh();
+          }
+        })
+      : () => {};
+    Services.obs.addObserver(refresh, "brandbrowser-privacy-changed");
+    document.addEventListener("visibilitychange", () => {
+      if (!document.hidden) {
+        refresh();
+      }
+    });
+    window.addEventListener("unload", () => {
+      unsubscribe();
+      Services.obs.removeObserver(refresh, "brandbrowser-privacy-changed");
+    }, { once: true });
+    refresh();
+    BrandCatalog.init().then(() => {
+      if (!window.closed) {
+        refresh();
+      }
+    }).catch(console.error);
+  },
+};

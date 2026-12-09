@@ -102,16 +102,14 @@ add_task(async function glueLocksIsolationAndUrlbarPrefs() {
     ["network.trr.mode", 5],
     ["media.peerconnection.ice.default_address_only", true],
     ["media.peerconnection.ice.proxy_only_if_behind_proxy", true],
-    ["browser.urlbar.suggest.openpage", false],
-    ["browser.urlbar.suggest.bookmark", false],
-    ["browser.urlbar.suggest.history", false],
-    ["browser.urlbar.suggest.topsites", false],
-    ["browser.urlbar.suggest.engines", false],
-    ["browser.urlbar.suggest.quickactions", false],
-    ["browser.urlbar.quicksuggest.enabled", false],
-    ["browser.urlbar.quicksuggest.online.enabled", false],
-    ["browser.urlbar.trending.featureGate", false],
-    ["browser.urlbar.weather.featureGate", false],
+    ["places.history.enabled", false],
+    ["brandbrowser.sidebar.disabled", true],
+    ["sidebar.revamp", false],
+    ["sidebar.verticalTabs", false],
+    ["sidebar.visibility", "hide-sidebar"],
+    ["media.videocontrols.picture-in-picture.enabled", false],
+    ["media.videocontrols.picture-in-picture.video-toggle.enabled", false],
+    ["media.videocontrols.picture-in-picture.enable-when-switching-tabs.enabled", false],
 
     ["browser.ml.enable", false],
     ["browser.ml.chat.enabled", false],
@@ -212,7 +210,7 @@ add_task(async function tabsOnBottomOrdersToolbarsAndAvoidsDuplicateWindowContro
   );
   Assert.ok(navButtonBox, "The nav-bar window controls exist");
 
-  const prefs = [tabsOnBottomPref, verticalTabsPref].map((name) => ({
+  const prefs = [tabsOnBottomPref].map((name) => ({
     name,
     hadUserValue: Services.prefs.prefHasUserValue(name),
     value: Services.prefs.getBoolPref(name, false),
@@ -237,7 +235,8 @@ add_task(async function tabsOnBottomOrdersToolbarsAndAvoidsDuplicateWindowContro
   const isMac = Services.appinfo.OS === "Darwin";
 
   try {
-    Services.prefs.setBoolPref(verticalTabsPref, false);
+    ok(Services.prefs.prefIsLocked(verticalTabsPref), "sidebar.verticalTabs is locked");
+    is(Services.prefs.getBoolPref(verticalTabsPref), false, "sidebar.verticalTabs is false");
     Services.prefs.setBoolPref(tabsOnBottomPref, true);
     root.setAttribute("customtitlebar", "");
     menubar.removeAttribute("collapsed");

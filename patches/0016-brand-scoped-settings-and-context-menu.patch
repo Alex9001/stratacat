@@ -1,0 +1,81 @@
+--- a/browser/base/content/utilityOverlay.js
++++ b/browser/base/content/utilityOverlay.js
+@@ -14,6 +14,7 @@
+   AboutNewTab: "resource:///modules/AboutNewTab.sys.mjs",
+   AIWindow:
+     "moz-src:///browser/components/aiwindow/ui/modules/AIWindow.sys.mjs",
++  BrandRouter: "resource:///modules/brandbrowser/BrandRouter.sys.mjs",
+   BrowserUtils: "resource://gre/modules/BrowserUtils.sys.mjs",
+   BrowserWindowTracker: "resource:///modules/BrowserWindowTracker.sys.mjs",
+   ContextualIdentityService:
+@@ -386,7 +387,9 @@
+     });
+   }
+ 
+-  let win = Services.wm.getMostRecentWindow("navigator:browser");
++  let win = window.gBrowser
++    ? window
++    : Services.wm.getMostRecentWindow("navigator:browser");
+   let friendlyCategoryName = internalPrefCategoryNameToFriendlyName(paneID);
+   let params;
+   if (extraArgs && extraArgs.urlParams) {
+@@ -421,6 +424,9 @@
+       windowArguments
+     );
+   } else {
++    let userContextId =
++      Number(win.gBrowser?.selectedTab?.userContextId) ||
++      BrandRouter.activeWindowUserContextId(win);
+     let shouldReplaceFragment = friendlyCategoryName
+       ? "whenComparingAndReplace"
+       : "whenComparing";
+@@ -432,7 +438,8 @@
+         replaceQueryString: true,
+         triggeringPrincipal:
+           Services.scriptSecurityManager.getSystemPrincipal(),
+-      }
++      },
++      userContextId
+     );
+     if (newLoad) {
+       newLoad = !win.switchToTabHavingURI(
+@@ -441,9 +448,11 @@
+         {
+           ignoreFragment: shouldReplaceFragment,
+           replaceQueryString: true,
++          userContextId,
+           triggeringPrincipal:
+             Services.scriptSecurityManager.getSystemPrincipal(),
+-        }
++        },
++        userContextId
+       );
+     }
+     browser = win.gBrowser.selectedBrowser;
+--- a/browser/base/content/nsContextMenu.sys.mjs
++++ b/browser/base/content/nsContextMenu.sys.mjs
+@@ -7,6 +7,9 @@
+ ChromeUtils.defineESModuleGetters(lazy, {
+   AIWindow:
+     "moz-src:///browser/components/aiwindow/ui/modules/AIWindow.sys.mjs",
++  BrandImageSearch: "resource:///modules/brandbrowser/BrandImageSearch.sys.mjs",
++  BrandWindowController:
++    "resource:///modules/brandbrowser/BrandWindowController.sys.mjs",
+   BrowserSearchTelemetry:
+     "moz-src:///browser/components/search/BrowserSearchTelemetry.sys.mjs",
+   BrowserUtils: "resource://gre/modules/BrowserUtils.sys.mjs",
+@@ -2909,6 +2912,14 @@
+    */
+   showAndFormatVisualSearchContextItem() {
+     let menuitem = this.window.document.getElementById("context-visual-search");
++    if (
++      this.onImage &&
++      lazy.BrandWindowController.forWindow(this.window)?.chromeReady &&
++      lazy.BrandImageSearch.getEnabledServices().length
++    ) {
++      menuitem.hidden = true;
++      return;
++    }
+     this.#updateSearchMenuitem({
+       menuitem,
+       isContextRelevant:

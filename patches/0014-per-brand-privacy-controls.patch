@@ -1,0 +1,1189 @@
+diff --git a/tmp/w2-acc-mod/caps/BrandPrivacyPolicy.cpp b/caps/BrandPrivacyPolicy.cpp
+new file mode 100644
+index 0000000..21b463e
+--- /dev/null
++++ b/caps/BrandPrivacyPolicy.cpp
+@@ -0,0 +1,269 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
++
++#include "mozilla/BrandPrivacyPolicy.h"
++
++#include <algorithm>
++#include <charconv>
++#include <iterator>
++#include <string_view>
++#include <system_error>
++
++#include "mozilla/Assertions.h"
++#include "mozilla/DataMutex.h"
++#include "mozilla/Atomics.h"
++#include "mozilla/Preferences.h"
++#include "mozilla/StaticPrefs_dom.h"
++#include "mozilla/StaticPrefs_geo.h"
++#include "mozilla/StaticPrefs_media.h"
++#include "mozilla/StaticPrefs_privacy.h"
++#include "nsTHashMap.h"
++#include "nsThreadUtils.h"
++
++namespace mozilla {
++namespace {
++
++using PrivacyMap = nsTHashMap<uint32_t, BrandPrivacyFlags>;
++constexpr char kOverrides[] = "brandbrowser.privacy.overrides";
++constexpr char kParts[] = "brandbrowser.privacy.overrideParts";
++static StaticDataMutex<Maybe<PrivacyMap>> sBrandSettings("BrandPrivacyPolicy");
++static Atomic<bool, Relaxed> sBrandInitQueued(false);
++static Atomic<bool, Relaxed> sNativeGeoDisabled(false);
++static Atomic<bool, Relaxed> sNativeScreenLockDisabled(false);
++
++// Accessed exclusively on the main thread.
++static bool sObservingBrandPrivacy = false;
++static void (*sBrandChangeListener)() = nullptr;
++
++// Accept only the catalog's object-of-objects schema with unescaped ASCII keys
++// and boolean values. A malformed write never partially replaces the live map.
++class BrandOverridesReader {
++ public:
++  explicit BrandOverridesReader(const nsCString& aValue)
++      : mInput(aValue.get(), aValue.Length()) {}
++
++  bool Read(PrivacyMap& aMap) {
++    if (!Take("{")) {
++      return false;
++    }
++    if (!Take("}")) {
++      do {
++        std::string_view key;
++        if (!Key(key) || key.empty() || key.front() == '0') {
++          return false;
++        }
++        uint32_t id = 0;
++        const auto* end = key.data() + key.size();
++        auto result = std::from_chars(key.data(), end, id);
++        BrandPrivacyFlags flags;
++        if (result.ec != std::errc{} || result.ptr != end || !ReadFlags(flags) ||
++            aMap.Contains(id)) {
++          return false;
++        }
++        aMap.InsertOrUpdate(id, flags);
++      } while (Take(","));
++      if (!Take("}")) {
++        return false;
++      }
++    }
++    SkipWhitespace();
++    return mInput.empty();
++  }
++
++ private:
++  void SkipWhitespace() {
++    mInput.remove_prefix(std::min(mInput.find_first_not_of(" \t\r\n"),
++                                  mInput.size()));
++  }
++
++  bool Take(std::string_view aToken) {
++    SkipWhitespace();
++    if (!mInput.starts_with(aToken)) {
++      return false;
++    }
++    mInput.remove_prefix(aToken.size());
++    return true;
++  }
++
++  bool Key(std::string_view& aKey) {
++    if (!Take("\"")) {
++      return false;
++    }
++    auto end = mInput.find('"');
++    if (end == std::string_view::npos) {
++      return false;
++    }
++    aKey = mInput.substr(0, end);
++    mInput.remove_prefix(end + 1);
++    return Take(":");
++  }
++
++  bool ReadFlags(BrandPrivacyFlags& aFlags) {
++    if (!Take("{")) {
++      return false;
++    }
++    if (Take("}")) {
++      return true;
++    }
++    static constexpr struct {
++      std::string_view name;
++      bool BrandPrivacyFlags::*member;
++    } fields[] = {
++        {"resistFingerprinting", &BrandPrivacyFlags::resistFingerprinting},
++        {"letterboxing", &BrandPrivacyFlags::letterboxing},
++        {"spoofTimezoneUtc", &BrandPrivacyFlags::spoofTimezoneUtc},
++        {"allowDynamicTheme", &BrandPrivacyFlags::allowDynamicTheme},
++        {"strictFirstPartyIsolation", &BrandPrivacyFlags::strictFirstPartyIsolation},
++        {"mockBeaconApi", &BrandPrivacyFlags::mockBeaconApi},
++        {"geoEnabled", &BrandPrivacyFlags::geoEnabled},
++        {"geoUseNetwork", &BrandPrivacyFlags::geoUseNetwork},
++        {"screenWakeLock", &BrandPrivacyFlags::screenWakeLock},
++        {"videoWakeLock", &BrandPrivacyFlags::videoWakeLock},
++    };
++    do {
++      std::string_view key;
++      if (!Key(key)) {
++        return false;
++      }
++      bool value = Take("true");
++      if (!value && !Take("false")) {
++        return false;
++      }
++      auto field = std::find_if(std::begin(fields), std::end(fields),
++                                [key](const auto& f) { return f.name == key; });
++      if (field == std::end(fields)) {
++        return false;
++      }
++      aFlags.*(field->member) = value;
++    } while (Take(","));
++    return Take("}");
++  }
++
++  std::string_view mInput;
++};
++
++void ReadNativeGates(const char*, void*) {
++  sNativeGeoDisabled =
++      Preferences::GetInt("brandbrowser.privacy.disabledGate.geoEnabled", 0) != 0;
++  sNativeScreenLockDisabled =
++      Preferences::GetInt("brandbrowser.privacy.disabledGate.screenWakeLock", 0) != 0;
++}
++
++void ReadBrandOverrides(const char*, void*) {
++  MOZ_ASSERT(NS_IsMainThread());
++  nsCString json;
++  const int32_t parts = Preferences::GetInt(kParts, 0);
++  if (parts) {
++    // Gecko omits individual strings over 4 KiB from child pref updates.
++    // A signed count commits a complete set of chunks even at the same size.
++    const int64_t count = parts < 0 ? -int64_t(parts) : parts;
++    if (count > 256) {
++      return;
++    }
++    for (int64_t i = 0; i < count; ++i) {
++      nsAutoCString name(kParts);
++      name.Append('.');
++      name.AppendInt(static_cast<int32_t>(i));
++      nsAutoCString part;
++      if (NS_FAILED(Preferences::GetCString(name.get(), part))) {
++        return;
++      }
++      json.Append(part);
++    }
++  } else if (NS_FAILED(Preferences::GetCString(kOverrides, json))) {
++    json.AssignLiteral("{}");
++  }
++
++  PrivacyMap parsed;
++  if (!BrandOverridesReader(json).Read(parsed)) {
++    return;
++  }
++  {
++    auto settings = sBrandSettings.Lock();
++    settings->reset();
++    settings->emplace(std::move(parsed));
++  }
++  if (sBrandChangeListener) {
++    sBrandChangeListener();
++  }
++}
++
++}  // namespace
++
++void BrandPrivacyPolicy::Init() {
++  MOZ_ASSERT(NS_IsMainThread());
++  if (!sObservingBrandPrivacy) {
++    sObservingBrandPrivacy = true;
++    Preferences::RegisterCallback(
++        ReadNativeGates, "brandbrowser.privacy.disabledGate.geoEnabled");
++    Preferences::RegisterCallbackAndCall(
++        ReadNativeGates, "brandbrowser.privacy.disabledGate.screenWakeLock");
++    Preferences::RegisterCallback(ReadBrandOverrides, kParts);
++    Preferences::RegisterCallbackAndCall(ReadBrandOverrides, kOverrides);
++  }
++}
++
++void BrandPrivacyPolicy::SetChangeListener(void (*aListener)()) {
++  MOZ_ASSERT(NS_IsMainThread());
++  sBrandChangeListener = aListener;
++}
++
++Maybe<BrandPrivacyFlags> BrandPrivacyPolicy::GetFlags(uint32_t aUserContextId) {
++  if (!aUserContextId) {
++    return Nothing();
++  }
++  if (NS_IsMainThread()) {
++    Init();
++  }
++  {
++    auto settings = sBrandSettings.Lock();
++    if (settings->isSome()) {
++      return settings->ref().MaybeGet(aUserContextId);
++    }
++  }
++  // Auxiliary processes can query origin attributes before DOM startup.
++  // Never wait on the main thread while a networking lock might be held.
++  if (!NS_IsMainThread() && !sBrandInitQueued.exchange(true)) {
++    if (NS_FAILED(NS_DispatchToMainThread(
++            NS_NewRunnableFunction("BrandPrivacyPolicy::Init", [] { Init(); })))) {
++      sBrandInitQueued = false;
++    }
++  }
++  return Nothing();
++}
++
++bool BrandPrivacyPolicy::IsFirstPartyIsolated(uint32_t aUserContextId) {
++  auto flags = GetFlags(aUserContextId);
++  return flags ? flags->strictFirstPartyIsolation
++               : StaticPrefs::privacy_firstparty_isolate();
++}
++
++bool BrandPrivacyPolicy::ShouldMockBeacon(uint32_t aUserContextId) {
++  auto flags = GetFlags(aUserContextId);
++  return flags && flags->mockBeaconApi;
++}
++
++bool BrandPrivacyPolicy::IsGeoEnabled(uint32_t aUserContextId) {
++  auto flags = GetFlags(aUserContextId);
++  return flags ? flags->geoEnabled
++               : StaticPrefs::geo_enabled() && !sNativeGeoDisabled;
++}
++
++bool BrandPrivacyPolicy::IsGeoNetworkEnabled(uint32_t aUserContextId) {
++  auto flags = GetFlags(aUserContextId);
++  return !flags || flags->geoUseNetwork;
++}
++
++bool BrandPrivacyPolicy::IsScreenWakeLockEnabled(uint32_t aUserContextId) {
++  auto flags = GetFlags(aUserContextId);
++  return flags ? flags->screenWakeLock
++               : StaticPrefs::dom_screenwakelock_enabled() && !sNativeScreenLockDisabled;
++}
++
++bool BrandPrivacyPolicy::IsVideoWakeLockEnabled(uint32_t aUserContextId) {
++  auto flags = GetFlags(aUserContextId);
++  return flags ? flags->videoWakeLock : StaticPrefs::media_video_wakelock();
++}
++
++}  // namespace mozilla
+diff --git a/tmp/w2-acc-mod/caps/BrandPrivacyPolicy.h b/caps/BrandPrivacyPolicy.h
+new file mode 100644
+index 0000000..d4917ac
+--- /dev/null
++++ b/caps/BrandPrivacyPolicy.h
+@@ -0,0 +1,44 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
++
++#ifndef mozilla_BrandPrivacyPolicy_h
++#define mozilla_BrandPrivacyPolicy_h
++
++#include <stdint.h>
++
++#include "mozilla/Maybe.h"
++
++namespace mozilla {
++
++struct BrandPrivacyFlags {
++  bool resistFingerprinting = false;
++  bool letterboxing = false;
++  bool spoofTimezoneUtc = true;
++  bool allowDynamicTheme = true;
++  bool strictFirstPartyIsolation = false;
++  bool mockBeaconApi = false;
++  bool geoEnabled = false;
++  bool geoUseNetwork = false;
++  bool screenWakeLock = false;
++  bool videoWakeLock = true;
++};
++
++class BrandPrivacyPolicy final {
++ public:
++  // The main thread installs the preference callback before DOM startup.
++  // Notify documents only after publishing a complete replacement snapshot.
++  static void Init();
++  static void SetChangeListener(void (*aListener)());
++  static Maybe<BrandPrivacyFlags> GetFlags(uint32_t aUserContextId);
++  static bool IsFirstPartyIsolated(uint32_t aUserContextId);
++  static bool ShouldMockBeacon(uint32_t aUserContextId);
++  static bool IsGeoEnabled(uint32_t aUserContextId);
++  static bool IsGeoNetworkEnabled(uint32_t aUserContextId);
++  static bool IsScreenWakeLockEnabled(uint32_t aUserContextId);
++  static bool IsVideoWakeLockEnabled(uint32_t aUserContextId);
++};
++
++}  // namespace mozilla
++
++#endif  // mozilla_BrandPrivacyPolicy_h
+diff --git a/caps/OriginAttributes.cpp b/caps/OriginAttributes.cpp
+index e4ff8b0..7a4f971 100644
+--- a/caps/OriginAttributes.cpp
++++ b/caps/OriginAttributes.cpp
+@@ -4,6 +4,7 @@
+ 
+ #include "mozilla/OriginAttributes.h"
+ #include "mozilla/Assertions.h"
++#include "mozilla/BrandPrivacyPolicy.h"
+ #include "mozilla/Preferences.h"
+ #include "mozilla/dom/BlobURLProtocolHandler.h"
+ #include "mozilla/dom/quota/QuotaManager.h"
+@@ -19,6 +20,10 @@ static const char kSanitizedChar = '+';
+ 
+ namespace mozilla {
+ 
++bool OriginAttributes::IsFirstPartyEnabledForContext(uint32_t aUserContextId) {
++  return BrandPrivacyPolicy::IsFirstPartyIsolated(aUserContextId);
++}
++
+ static void MakeTopLevelInfo(const nsACString& aScheme, const nsACString& aHost,
+                              bool aForeignByAncestorContext, bool aUseSite,
+                              nsAString& aTopLevelInfo) {
+@@ -177,7 +182,7 @@ static void PopulateTopLevelInfoFromURI(const bool aIsTopLevelDocument,
+ void OriginAttributes::SetFirstPartyDomain(const bool aIsTopLevelDocument,
+                                            nsIURI* aURI, bool aForced) {
+   PopulateTopLevelInfoFromURI(
+-      aIsTopLevelDocument, aURI, false, IsFirstPartyEnabled(), aForced,
++      aIsTopLevelDocument, aURI, false, IsFirstPartyEnabledForContext(mUserContextId), aForced,
+       StaticPrefs::privacy_firstparty_isolate_use_site(),
+       &OriginAttributes::mFirstPartyDomain, *this);
+ }
+@@ -191,7 +196,7 @@ void OriginAttributes::SetFirstPartyDomain(const bool aIsTopLevelDocument,
+                                            const nsAString& aDomain,
+                                            bool aForced) {
+   // If the pref is off or this is not a top level load, bail out.
+-  if ((!IsFirstPartyEnabled() || !aIsTopLevelDocument) && !aForced) {
++  if ((!IsFirstPartyEnabledForContext(mUserContextId) || !aIsTopLevelDocument) && !aForced) {
+     return;
+   }
+ 
+@@ -202,7 +207,7 @@ void OriginAttributes::SetPartitionKey(nsIURI* aURI,
+                                        bool aForeignByAncestorContext) {
+   PopulateTopLevelInfoFromURI(
+       false /* aIsTopLevelDocument */, aURI, aForeignByAncestorContext,
+-      IsFirstPartyEnabled(), true /* aForced */,
++      IsFirstPartyEnabledForContext(mUserContextId), true /* aForced */,
+       StaticPrefs::privacy_dynamic_firstparty_use_site(),
+       &OriginAttributes::mPartitionKey, *this);
+ }
+diff --git a/caps/OriginAttributes.h b/caps/OriginAttributes.h
+index 77c9173..b10a990 100644
+--- a/caps/OriginAttributes.h
++++ b/caps/OriginAttributes.h
+@@ -146,6 +146,8 @@ class OriginAttributes : public dom::OriginAttributesDictionary {
+   // flags. Once all other flags are removed, this can be removed too.
+   void SyncAttributesWithPrivateBrowsing(bool aInPrivateBrowsing);
+ 
++  static bool IsFirstPartyEnabledForContext(uint32_t aUserContextId);
++
+   // check if "privacy.firstparty.isolate" is enabled.
+   static inline bool IsFirstPartyEnabled() {
+     return StaticPrefs::privacy_firstparty_isolate();
+diff --git a/caps/moz.build b/caps/moz.build
+index 8f2d442..9ec8bf5 100644
+--- a/caps/moz.build
++++ b/caps/moz.build
+@@ -28,6 +28,7 @@ EXPORTS += [
+ 
+ EXPORTS.mozilla = [
+     "BasePrincipal.h",
++    "BrandPrivacyPolicy.h",
+     "ContentPrincipal.h",
+     "ExpandedPrincipal.h",
+     "NullPrincipal.h",
+@@ -44,6 +45,7 @@ SOURCES += [
+ ]
+ 
+ UNIFIED_SOURCES += [
++    "BrandPrivacyPolicy.cpp",
+     "ContentPrincipal.cpp",
+     "DomainPolicy.cpp",
+     "ExpandedPrincipal.cpp",
+diff --git a/dom/base/Document.cpp b/dom/base/Document.cpp
+index d80e3d4..ee5bac3 100644
+--- a/dom/base/Document.cpp
++++ b/dom/base/Document.cpp
+@@ -48,6 +48,7 @@
+ #include "mozilla/AttributeStyles.h"
+ #include "mozilla/Base64.h"
+ #include "mozilla/BasePrincipal.h"
++#include "mozilla/BrandPrivacyPolicy.h"
+ #include "mozilla/BounceTrackingProtection.h"
+ #include "mozilla/CSSEnabledState.h"
+ #include "mozilla/Components.h"
+@@ -17979,7 +17980,15 @@ bool Document::RecomputeResistFingerprinting(bool aForceRefreshRTPCallerType) {
+                     this->NodePrincipal()->GetIsNullPrincipal());
+   };
+ 
+-  if (shouldInheritFrom(mParentDocument)) {
++  if (auto flags = BrandPrivacyPolicy::GetFlags(
++          NodePrincipal()->OriginAttributesRef().mUserContextId)) {
++    mShouldResistFingerprinting =
++        flags->resistFingerprinting && !nsContentUtils::IsChromeDoc(this) &&
++        nsContentUtils::ShouldResistFingerprinting_dangerous(
++            NodePrincipal(), "Brand document",
++            RFPTarget::IsAlwaysEnabledForPrecompute);
++    mOverriddenFingerprintingSettings = Some(nsRFPService::BrandTargets(*flags));
++  } else if (shouldInheritFrom(mParentDocument)) {
+     MOZ_LOG(
+         nsContentUtils::ResistFingerprintingLog(), LogLevel::Debug,
+         ("Inside RecomputeResistFingerprinting with URI %s and deferring "
+@@ -18044,8 +18053,16 @@ bool Document::RecomputeResistFingerprinting(bool aForceRefreshRTPCallerType) {
+ }
+ 
+ bool Document::ShouldResistFingerprinting(RFPTarget aTarget) const {
++  if (!mShouldResistFingerprinting) {
++    return false;
++  }
++  if (auto flags = BrandPrivacyPolicy::GetFlags(
++          NodePrincipal()->OriginAttributesRef().mUserContextId)) {
++    return nsRFPService::IsBrandTargetEnabled(
++        *flags, aTarget, mOverriddenFingerprintingSettings);
++  }
+   return mShouldResistFingerprinting &&
+-         nsRFPService::IsRFPEnabledFor(this->IsInPrivateBrowsing(), aTarget,
++         nsRFPService::IsRFPEnabledFor(IsInPrivateBrowsing(), aTarget,
+                                        mOverriddenFingerprintingSettings);
+ }
+ 
+diff --git a/dom/base/Navigator.cpp b/dom/base/Navigator.cpp
+index 46331de..5e54757 100644
+--- a/dom/base/Navigator.cpp
++++ b/dom/base/Navigator.cpp
+@@ -11,6 +11,9 @@
+ #include "mozilla/ContentBlockingNotifier.h"
+ #include "mozilla/MemoryReporting.h"
+ #include "mozilla/Preferences.h"
++#include "mozilla/BrandPrivacyPolicy.h"
++#include "mozilla/OriginAttributes.h"
++#include "nsIPrincipal.h"
+ #include "mozilla/StaticPrefs_dom.h"
+ #include "mozilla/dom/BodyExtractor.h"
+ #include "mozilla/dom/FetchBinding.h"
+@@ -1287,6 +1290,11 @@ bool Navigator::SendBeaconInternal(const nsAString& aUrl,
+     return false;
+   }
+ 
++  if (BrandPrivacyPolicy::ShouldMockBeacon(
++          doc->NodePrincipal()->OriginAttributesRef().mUserContextId)) {
++    return true;
++  }
++
+   nsCOMPtr<nsIInputStream> in;
+   nsAutoCString contentTypeWithCharset;
+   nsAutoCString charset;
+diff --git a/dom/base/nsContentUtils.cpp b/dom/base/nsContentUtils.cpp
+index 0d7dece..93faf84 100644
+--- a/dom/base/nsContentUtils.cpp
++++ b/dom/base/nsContentUtils.cpp
+@@ -65,6 +65,7 @@
+ #include "mozilla/BackgroundHangMonitor.h"
+ #include "mozilla/Base64.h"
+ #include "mozilla/BasePrincipal.h"
++#include "mozilla/BrandPrivacyPolicy.h"
+ #include "mozilla/BasicEvents.h"
+ #include "mozilla/BloomFilter.h"
+ #include "mozilla/CORSMode.h"
+@@ -1110,6 +1111,9 @@ nsresult nsContentUtils::Init() {
+   uio->Init();
+   uio.forget(&sUserInteractionObserver);
+ 
++  BrandPrivacyPolicy::Init();
++  BrandPrivacyPolicy::SetChangeListener(
++      [] { RecomputeResistFingerprintingAllDocs(nullptr, nullptr); });
+   for (const auto& pref : kRfpPrefs) {
+     Preferences::RegisterCallback(RecomputeResistFingerprintingAllDocs, pref);
+   }
+@@ -2285,6 +2289,7 @@ void nsContentUtils::Shutdown() {
+     NS_RELEASE(sUserInteractionObserver);
+   }
+ 
++  BrandPrivacyPolicy::SetChangeListener(nullptr);
+   for (const auto& pref : kRfpPrefs) {
+     Preferences::UnregisterCallback(RecomputeResistFingerprintingAllDocs, pref);
+   }
+@@ -2573,6 +2578,11 @@ bool nsContentUtils::ShouldResistFingerprinting(nsIGlobalObject* aGlobalObject,
+   if (!aGlobalObject) {
+     return ShouldResistFingerprinting("Null Object", aTarget);
+   }
++  if (nsIPrincipal* principal = aGlobalObject->PrincipalOrNull()) {
++    if (BrandPrivacyPolicy::GetFlags(principal->OriginAttributesRef().mUserContextId)) {
++      return ShouldResistFingerprinting_dangerous(principal, "Brand global", aTarget);
++    }
++  }
+   return aGlobalObject->ShouldResistFingerprinting(aTarget);
+ }
+ 
+@@ -2686,7 +2696,8 @@ inline bool PartionKeyIsAlsoExempted(
+   // We arbitrarily use https as the scheme, but it doesn't matter.
+   nsresult rv = NS_ERROR_NOT_INITIALIZED;
+   nsCOMPtr<nsIURI> uri;
+-  if (StaticPrefs::privacy_firstparty_isolate() &&
++  if (OriginAttributes::IsFirstPartyEnabledForContext(
++          aOriginAttributes.mUserContextId) &&
+       !aOriginAttributes.mFirstPartyDomain.IsEmpty()) {
+     rv = NS_NewURI(getter_AddRefs(uri),
+                    u"https://"_ns + aOriginAttributes.mFirstPartyDomain);
+@@ -2797,6 +2808,23 @@ bool nsContentUtils::ShouldResistFingerprinting(nsIChannel* aChannel,
+     return ShouldResistFingerprinting("Null Object", aTarget);
+   }
+ 
++  if (auto flags = BrandPrivacyPolicy::GetFlags(
++          loadInfo->GetOriginAttributes().mUserContextId)) {
++    nsCOMPtr<nsIURI> uri;
++    if (!flags->resistFingerprinting ||
++        NS_FAILED(NS_GetFinalChannelURI(aChannel, getter_AddRefs(uri))) ||
++        !uri || SchemeSaysShouldNotResistFingerprinting(uri)) {
++      return false;
++    }
++    auto* principal = loadInfo->GetLoadingPrincipal();
++    if (principal && (principal->IsSystemPrincipal() ||
++                      SchemeSaysShouldNotResistFingerprinting(principal) ||
++                      principal->GetIsAddonOrExpandedAddonPrincipal())) {
++      return false;
++    }
++    return nsRFPService::IsBrandTargetEnabled(*flags, aTarget);
++  }
++
+   // With this check, we can ensure that the prefs and target say yes, so only
+   // an exemption would cause us to return false.
+   if (!ShouldResistFingerprinting_("Positive return check", isPBM, aTarget)) {
+@@ -2898,6 +2926,10 @@ bool nsContentUtils::ShouldResistFingerprinting_dangerous(
+     const char* aJustification, RFPTarget aTarget) {
+   // With this check, we can ensure that the prefs and target say yes, so only
+   // an exemption would cause us to return false.
++  if (auto flags = BrandPrivacyPolicy::GetFlags(aOriginAttributes.mUserContextId)) {
++    return !SchemeSaysShouldNotResistFingerprinting(aURI) &&
++           nsRFPService::IsBrandTargetEnabled(*flags, aTarget);
++  }
+   bool isPBM = aOriginAttributes.IsPrivateBrowsing();
+ 
+   MOZ_LOG(nsContentUtils::ResistFingerprintingLog(), LogLevel::Debug,
+@@ -2959,6 +2991,12 @@ bool nsContentUtils::ShouldResistFingerprinting_dangerous(
+       BasePrincipal::Cast(aPrincipal)->OriginAttributesRef();
+   // With this check, we can ensure that the prefs and target say yes, so only
+   // an exemption would cause us to return false.
++  if (auto flags = BrandPrivacyPolicy::GetFlags(originAttributes.mUserContextId)) {
++    return !aPrincipal->IsSystemPrincipal() &&
++           !aPrincipal->GetIsAddonOrExpandedAddonPrincipal() &&
++           !SchemeSaysShouldNotResistFingerprinting(aPrincipal) &&
++           nsRFPService::IsBrandTargetEnabled(*flags, aTarget);
++  }
+   bool isPBM = originAttributes.IsPrivateBrowsing();
+ 
+   if (MOZ_LOG_TEST(nsContentUtils::ResistFingerprintingLog(),
+diff --git a/dom/geolocation/Geolocation.cpp b/dom/geolocation/Geolocation.cpp
+index 87b78f8..e324baf 100644
+--- a/dom/geolocation/Geolocation.cpp
++++ b/dom/geolocation/Geolocation.cpp
+@@ -7,6 +7,9 @@
+ #include "GeolocationIPCUtils.h"
+ #include "GeolocationSystem.h"
+ #include "mozilla/ClearOnShutdown.h"
++#include "mozilla/BrandPrivacyPolicy.h"
++#include "mozilla/OriginAttributes.h"
++#include "nsIPrincipal.h"
+ #include "mozilla/CycleCollectedJSContext.h"  // for nsAutoMicroTask
+ #include "mozilla/EventStateManager.h"
+ #include "mozilla/Preferences.h"
+@@ -37,8 +40,6 @@
+ #include "nsThreadUtils.h"
+ #include "nsXULAppAPI.h"
+ 
+-class nsIPrincipal;
+-
+ #ifdef MOZ_WIDGET_ANDROID
+ #  include "AndroidLocationProvider.h"
+ #endif
+@@ -71,6 +72,34 @@ using namespace mozilla::dom::geolocation;
+ 
+ mozilla::LazyLogModule gGeolocationLog("Geolocation");
+ 
++// The parent process receives a non-window request on behalf of listeners
++// which were checked in their content process before sending the provider IPC.
++static bool GeoEnabledFor(nsIPrincipal* aPrincipal) {
++  return BrandPrivacyPolicy::IsGeoEnabled(
++      aPrincipal ? aPrincipal->OriginAttributesRef().mUserContextId : 0);
++}
++
++static bool GeoNetworkEnabledFor(nsIPrincipal* aPrincipal) {
++  return !aPrincipal || BrandPrivacyPolicy::IsGeoNetworkEnabled(
++                            aPrincipal->OriginAttributesRef().mUserContextId);
++}
++
++// Platform location providers do not perform the browser's networked
++// geolocation lookup. Networked providers are only selected below when no
++// enabled local provider exists, so this compile-time/pref check also
++// describes the provider that the shared service will use.
++static bool HasLocalGeolocationProvider() {
++#if defined(MOZ_WIDGET_ANDROID)
++  return true;
++#elif defined(MOZ_WIDGET_COCOA)
++  return Preferences::GetBool("geo.provider.use_corelocation", true);
++#elif defined(XP_WIN)
++  return Preferences::GetBool("geo.provider.ms-windows-location", false);
++#else
++  return false;
++#endif
++}
++
+ class nsGeolocationRequest final : public ContentPermissionRequestBase,
+                                    public nsIGeolocationUpdate,
+                                    public SupportsWeakPtr {
+@@ -399,6 +428,23 @@ nsGeolocationRequest::Allow(JS::Handle<JS::Value> aChoices) {
+     return NS_OK;
+   }
+ 
++  nsIPrincipal* principal = GetPrincipal();
++  if (!GeoEnabledFor(principal)) {
++    return Cancel();
++  }
++  RefPtr<nsGeolocationService> gs = nsGeolocationService::GetGeolocationService(
++      mLocator->GetBrowsingContext());
++  const bool networkAllowed = GeoNetworkEnabledFor(principal);
++  // The shared device and position cache have no per-result provenance.
++  // Networkless requests may use explicit overrides or platform providers,
++  // but never the browser's networked location providers.
++  const bool usesOverride = gs && gs != nsGeolocationService::sService.get();
++  const bool usesLocalProvider = usesOverride || HasLocalGeolocationProvider();
++  if (!gs || (!networkAllowed && !usesLocalProvider)) {
++    NotifyError(GeolocationPositionError_Binding::POSITION_UNAVAILABLE);
++    return NS_OK;
++  }
++
+   auto onSystemPermissionResult =
+       [self = RefPtr{this}](GeolocationPermissionStatus
+                                 aResult) MOZ_CAN_RUN_SCRIPT_BOUNDARY_LAMBDA {
+@@ -434,8 +480,6 @@ nsGeolocationRequest::Allow(JS::Handle<JS::Value> aChoices) {
+     return NS_OK;
+   }
+ 
+-  RefPtr<nsGeolocationService> gs = nsGeolocationService::GetGeolocationService(
+-      mLocator->GetBrowsingContext());
+   bool canUseCache = false;
+   CachedPositionAndAccuracy lastPosition = gs->GetCachedPosition();
+   if (lastPosition.position) {
+@@ -464,6 +508,9 @@ nsGeolocationRequest::Allow(JS::Handle<JS::Value> aChoices) {
+   if (XRE_IsParentProcess()) {
+     // On content process this info will be passed together via
+     // SendAddGeolocationListener called by StartDevice below
++    if (gs == nsGeolocationService::sService.get()) {
++      gs->EnsureProvider();
++    }
+     gs->UpdateAccuracy(WantsHighAccuracy());
+   }
+ 
+@@ -541,6 +588,21 @@ void nsGeolocationRequest::SendLocation(nsIDOMGeoPosition* aPosition) {
+     return;
+   }
+ 
++  nsIPrincipal* principal = GetPrincipal();
++  bool enabled = GeoEnabledFor(principal);
++  auto* bc = mLocator->GetBrowsingContext();
++  const bool usesLocalProvider =
++      (bc && bc->GetGeolocationServiceOverride()) ||
++      HasLocalGeolocationProvider();
++  if (!enabled ||
++      (!GeoNetworkEnabledFor(principal) && !usesLocalProvider)) {
++    Shutdown();
++    mLocator->RemoveRequest(this);
++    NotifyError(enabled ? GeolocationPositionError_Binding::POSITION_UNAVAILABLE
++                        : GeolocationPositionError_Binding::PERMISSION_DENIED);
++    return;
++  }
++
+   if (mOptions && mOptions->mMaximumAge > 0) {
+     EpochTimeStamp positionTime_ms;
+     aPosition->GetTimestamp(&positionTime_ms);
+@@ -723,10 +785,6 @@ NS_IMPL_ADDREF(nsGeolocationService)
+ NS_IMPL_RELEASE(nsGeolocationService)
+ 
+ nsresult nsGeolocationService::Init() {
+-  if (!StaticPrefs::geo_enabled()) {
+-    return NS_ERROR_FAILURE;
+-  }
+-
+   if (XRE_IsContentProcess()) {
+     return NS_OK;
+   }
+@@ -738,7 +796,16 @@ nsresult nsGeolocationService::Init() {
+   }
+ 
+   obs->AddObserver(this, "xpcom-shutdown", false);
++  return NS_OK;
++}
+ 
++// Provider selection can itself probe Geoclue over D-Bus. Defer it until
++// after a permitted request is ready to access the shared location device.
++void nsGeolocationService::EnsureProvider() {
++  MOZ_ASSERT(XRE_IsParentProcess());
++  if (mProvider) {
++    return;
++  }
+ #ifdef MOZ_WIDGET_ANDROID
+   mProvider = new AndroidLocationProvider();
+ #endif
+@@ -784,7 +851,7 @@ nsresult nsGeolocationService::Init() {
+   }
+ #endif
+ 
+-  if (Preferences::GetBool("geo.provider.use_mls", false)) {
++  if (!mProvider && Preferences::GetBool("geo.provider.use_mls", false)) {
+     mProvider = do_CreateInstance("@mozilla.org/geolocation/mls-provider;1");
+   }
+ 
+@@ -793,7 +860,11 @@ nsresult nsGeolocationService::Init() {
+   // the provider, and some tests rely on the network provider being used.
+   // "geo.provider.testing" is always set for all plain and browser chrome
+   // mochitests, and also for xpcshell tests.
+-  if (!mProvider || Preferences::GetBool("geo.provider.testing", false)) {
++  // Do not replace an available platform provider: local providers remain
++  // usable by Brands which prohibit networked location lookups.
++  if (!mProvider ||
++      (Preferences::GetBool("geo.provider.testing", false) &&
++       !HasLocalGeolocationProvider())) {
+     nsCOMPtr<nsIGeolocationProvider> geoTestProvider =
+         do_GetService(NS_GEOLOCATION_PROVIDER_CONTRACTID);
+ 
+@@ -801,8 +872,6 @@ nsresult nsGeolocationService::Init() {
+       mProvider = std::move(geoTestProvider);
+     }
+   }
+-
+-  return NS_OK;
+ }
+ 
+ nsGeolocationService::~nsGeolocationService() = default;
+@@ -880,10 +949,6 @@ CachedPositionAndAccuracy nsGeolocationService::GetCachedPosition() {
+ }
+ 
+ nsresult nsGeolocationService::StartDevice() {
+-  if (!StaticPrefs::geo_enabled()) {
+-    return NS_ERROR_NOT_AVAILABLE;
+-  }
+-
+   // We do not want to keep the geolocation devices online
+   // indefinitely.
+   // Close them down after a reasonable period of inactivity.
+@@ -909,9 +974,16 @@ nsresult nsGeolocationService::StartDevice() {
+     return NS_ERROR_FAILURE;
+   }
+ 
++  // Content processes only send AddGeolocationListener after their per-Brand
++  // policy checks. Create the parent provider at that first demand point.
++  EnsureProvider();
++
+   if (!mProvider) {
+     return NS_ERROR_FAILURE;
+   }
++  if (mHigherAccuracy) {
++    mProvider->SetHighAccuracy(true);
++  }
+ 
+   nsresult rv;
+ 
+@@ -959,6 +1031,10 @@ void nsGeolocationService::UpdateAccuracy(bool aForceHigh) {
+     return;
+   }
+ 
++  if (!mProvider) {
++    mHigherAccuracy = highRequired;
++    return;
++  }
+   mProvider->SetHighAccuracy(!mHigherAccuracy && highRequired);
+   mHigherAccuracy = highRequired;
+ }
+@@ -1332,7 +1408,7 @@ nsresult Geolocation::GetCurrentPosition(GeoPositionCallback callback,
+       this, std::move(callback), std::move(errorCallback), std::move(options),
+       target);
+ 
+-  if (!StaticPrefs::geo_enabled() || ShouldBlockInsecureRequests() ||
++  if (!GeoEnabledFor(mPrincipal) || ShouldBlockInsecureRequests() ||
+       !request->CheckPermissionDelegate()) {
+     request->RequestDelayedTask(target,
+                                 nsGeolocationRequest::DelayedTaskType::Deny);
+@@ -1405,7 +1481,7 @@ int32_t Geolocation::WatchPosition(GeoPositionCallback aCallback,
+       this, std::move(aCallback), std::move(aErrorCallback),
+       std::move(aOptions), target, true, watchId);
+ 
+-  if (!StaticPrefs::geo_enabled() || ShouldBlockInsecureRequests() ||
++  if (!GeoEnabledFor(mPrincipal) || ShouldBlockInsecureRequests() ||
+       !request->CheckPermissionDelegate()) {
+     request->RequestDelayedTask(target,
+                                 nsGeolocationRequest::DelayedTaskType::Deny);
+diff --git a/dom/geolocation/Geolocation.h b/dom/geolocation/Geolocation.h
+index 0e1d906..c0a74e0 100644
+--- a/dom/geolocation/Geolocation.h
++++ b/dom/geolocation/Geolocation.h
+@@ -64,6 +64,7 @@ class nsGeolocationService final : public nsIGeolocationUpdate,
+   nsGeolocationService() = default;
+ 
+   nsresult Init();
++  void EnsureProvider();
+ 
+   // Management of the Geolocation objects
+   void AddLocator(mozilla::dom::Geolocation* aLocator);
+diff --git a/dom/media/mediaelement/HTMLVideoElement.cpp b/dom/media/mediaelement/HTMLVideoElement.cpp
+index 2662ff5..a649328 100644
+--- a/dom/media/mediaelement/HTMLVideoElement.cpp
++++ b/dom/media/mediaelement/HTMLVideoElement.cpp
+@@ -5,6 +5,10 @@
+ #include "mozilla/dom/HTMLVideoElement.h"
+ 
+ #include "mozilla/AppShutdown.h"
++#include "mozilla/BrandPrivacyPolicy.h"
++#include "mozilla/OriginAttributes.h"
++#include "mozilla/dom/Document.h"
++#include "nsIPrincipal.h"
+ #include "mozilla/AsyncEventDispatcher.h"
+ #include "mozilla/dom/BrowserChild.h"
+ #include "mozilla/dom/HTMLVideoElementBinding.h"
+@@ -498,7 +502,8 @@ void HTMLVideoElement::UpdateWakeLock() {
+ }
+ 
+ bool HTMLVideoElement::ShouldCreateVideoWakeLock() const {
+-  if (!StaticPrefs::media_video_wakelock()) {
++  if (!BrandPrivacyPolicy::IsVideoWakeLockEnabled(
++          OwnerDoc()->NodePrincipal()->OriginAttributesRef().mUserContextId)) {
+     return false;
+   }
+   // Only request wake lock for video with audio or video from media
+diff --git a/dom/power/WakeLockJS.cpp b/dom/power/WakeLockJS.cpp
+index 9974c1a..166bf25 100644
+--- a/dom/power/WakeLockJS.cpp
++++ b/dom/power/WakeLockJS.cpp
+@@ -9,6 +9,9 @@
+ #include "WakeLockSentinel.h"
+ #include "mozilla/AlreadyAddRefed.h"
+ #include "mozilla/Assertions.h"
++#include "mozilla/BrandPrivacyPolicy.h"
++#include "mozilla/OriginAttributes.h"
++#include "nsIPrincipal.h"
+ #include "mozilla/Hal.h"
+ #include "mozilla/Logging.h"
+ #include "mozilla/StaticPrefs_dom.h"
+@@ -68,7 +71,8 @@ WakeLockJS::RequestError WakeLockJS::WakeLockAllowedForDocument(
+   }
+ 
+   // Step 3. Deny wake lock for user agent specific reasons
+-  if (!StaticPrefs::dom_screenwakelock_enabled()) {
++  if (!BrandPrivacyPolicy::IsScreenWakeLockEnabled(
++          aDoc->NodePrincipal()->OriginAttributesRef().mUserContextId)) {
+     return RequestError::PrefDisabled;
+   }
+ 
+@@ -213,6 +217,8 @@ void WakeLockJS::AttachListeners() {
+   DebugOnly<nsresult> rv =
+       prefBranch->AddObserver("dom.screenwakelock.enabled", this, true);
+   MOZ_ASSERT(NS_SUCCEEDED(rv));
++  rv = prefBranch->AddObserver("brandbrowser.privacy.", this, true);
++  MOZ_ASSERT(NS_SUCCEEDED(rv));
+ }
+ 
+ void WakeLockJS::DetachListeners() {
+@@ -221,17 +227,26 @@ void WakeLockJS::DetachListeners() {
+   if (nsCOMPtr<nsIPrefBranch> prefBranch =
+           do_GetService(NS_PREFSERVICE_CONTRACTID)) {
+     prefBranch->RemoveObserver("dom.screenwakelock.enabled", this);
++    prefBranch->RemoveObserver("brandbrowser.privacy.", this);
+   }
+ }
+ 
+ NS_IMETHODIMP WakeLockJS::Observe(nsISupports* aSubject, const char* aTopic,
+                                   const char16_t* aData) {
+   if (nsCRT::strcmp(aTopic, NS_PREFBRANCH_PREFCHANGE_TOPIC_ID) == 0) {
+-    if (!StaticPrefs::dom_screenwakelock_enabled()) {
+-      nsCOMPtr<Document> doc = mWindow->GetExtantDoc();
+-      MOZ_ASSERT(doc);
+-      doc->UnlockAllWakeLocks(WakeLockType::Screen);
+-    }
++    // A pref observer can run before the policy cache's callback. Recheck
++    // after all callbacks have consumed the new snapshot.
++    NS_DispatchToCurrentThread(NS_NewRunnableFunction(
++        "WakeLockJS::RecheckPolicy", [self = RefPtr{this}] {
++          if (!self->mWindow) {
++            return;
++          }
++          nsCOMPtr<Document> doc = self->mWindow->GetExtantDoc();
++          if (doc && !BrandPrivacyPolicy::IsScreenWakeLockEnabled(
++                         doc->NodePrincipal()->OriginAttributesRef().mUserContextId)) {
++            doc->UnlockAllWakeLocks(WakeLockType::Screen);
++          }
++        }));
+   }
+   return NS_OK;
+ }
+diff --git a/toolkit/components/resistfingerprinting/RFPHelper.sys.mjs b/toolkit/components/resistfingerprinting/RFPHelper.sys.mjs
+index f82d730..b1b2459 100644
+--- a/toolkit/components/resistfingerprinting/RFPHelper.sys.mjs
++++ b/toolkit/components/resistfingerprinting/RFPHelper.sys.mjs
+@@ -9,6 +9,8 @@ const kPrefResistFingerprinting = "privacy.resistFingerprinting";
+ const kPrefSpoofEnglish = "privacy.spoof_english";
+ const kTopicHttpOnModifyRequest = "http-on-modify-request";
+ 
++const kBrandOverrides = "brandbrowser.privacy.overrides";
++const kBrandPrivacyChanged = "brandbrowser-privacy-changed";
+ const kPrefLetterboxing = "privacy.resistFingerprinting.letterboxing";
+ const kPrefLetterboxingDimensions =
+   "privacy.resistFingerprinting.letterboxing.dimensions";
+@@ -55,6 +57,8 @@ class _RFPHelper {
+     // Add unconditional observers
+     Services.prefs.addObserver(kPrefResistFingerprinting, this);
+     Services.prefs.addObserver(kPrefLetterboxing, this);
++    Services.prefs.addObserver(kBrandOverrides, this);
++    Services.obs.addObserver(this, kBrandPrivacyChanged);
+     XPCOMUtils.defineLazyPreferenceGetter(
+       this,
+       "_letterboxingDimensions",
+@@ -84,12 +88,22 @@ class _RFPHelper {
+     // Remove unconditional observers
+     Services.prefs.removeObserver(kPrefResistFingerprinting, this);
+     Services.prefs.removeObserver(kPrefLetterboxing, this);
++    Services.prefs.removeObserver(kBrandOverrides, this);
++    Services.obs.removeObserver(this, kBrandPrivacyChanged);
++    if (this._letterboxingPrefObserversAdded) {
++      Services.ww.unregisterNotification(this);
++      this._letterboxingPrefObserversAdded = false;
++      this._detachAllWindows();
++    }
+     // Remove the RFP observers, swallowing exceptions if they weren't present
+     this._removeLanguagePrefObservers();
+   }
+ 
+   observe(subject, topic, data) {
+     switch (topic) {
++      case kBrandPrivacyChanged:
++        this._handleLetterboxingPrefChanged();
++        break;
+       case "nsPref:changed":
+         this._handlePrefChanged(data);
+         break;
+@@ -132,6 +146,7 @@ class _RFPHelper {
+       case kPrefSpoofEnglish:
+         this._handleSpoofEnglishChanged();
+         break;
++      case kBrandOverrides:
+       case kPrefLetterboxing:
+         this._handleLetterboxingPrefChanged();
+         break;
+@@ -292,18 +307,30 @@ class _RFPHelper {
+   }
+ 
+   _handleLetterboxingPrefChanged() {
+-    if (Services.prefs.getBoolPref(kPrefLetterboxing, false)) {
++    try {
++      const overrides = JSON.parse(
++        Services.prefs.getStringPref(kBrandOverrides, "{}")
++      );
++      if (!overrides || typeof overrides !== "object" || Array.isArray(overrides)) {
++        return;
++      }
++      this._brandOverrides = overrides;
++    } catch {
++      return;
++    }
++    this._globalLetterboxing = Services.prefs.getBoolPref(kPrefLetterboxing, false);
++    if (this._globalLetterboxing || Object.values(this._brandOverrides).some(
++      flags => flags?.resistFingerprinting && flags.letterboxing
++    )) {
+       if (!this._letterboxingPrefObserversAdded) {
+         Services.ww.registerNotification(this);
+         this._letterboxingPrefObserversAdded = true;
+       }
+       this._attachAllWindows();
+-    } else {
++    } else if (this._letterboxingPrefObserversAdded) {
++      Services.ww.unregisterNotification(this);
++      this._letterboxingPrefObserversAdded = false;
+       this._detachAllWindows();
+-      if (this._letterboxingPrefObserversAdded) {
+-        Services.ww.unregisterNotification(this);
+-        this._letterboxingPrefObserversAdded = false;
+-      }
+     }
+   }
+ 
+@@ -353,7 +380,15 @@ class _RFPHelper {
+     })());
+   }
+ 
+-  _noLetterBoxingFor({ contentPrincipal, currentURI }) {
++  _noLetterBoxingFor(browser) {
++    const { contentPrincipal, currentURI } = browser;
++    const id = browser.getAttribute("usercontextid") ||
++      contentPrincipal?.originAttributes?.userContextId;
++    const flags = this._brandOverrides?.[id];
++    if (!(flags ? flags.resistFingerprinting && flags.letterboxing
++                : this._globalLetterboxing) || !contentPrincipal) {
++      return true;
++    }
+     // we don't want letterboxing on...
+     return (
+       // ... privileged pages
+@@ -592,7 +627,7 @@ class _RFPHelper {
+   }
+ 
+   _resetContentSize(aBrowser) {
+-    aBrowser.parentElement.classList.add("exclude-letterboxing");
++    aBrowser?.parentElement?.classList.add("exclude-letterboxing");
+   }
+ 
+   _updateSizeForTabsInWindow(aWindow) {
+@@ -612,6 +647,13 @@ class _RFPHelper {
+   }
+ 
+   _attachWindow(aWindow) {
++    if (!this._letterboxingPrefObserversAdded) {
++      return;
++    }
++    if (this._resizeObservers.has(aWindow)) {
++      this._updateSizeForTabsInWindow(aWindow);
++      return;
++    }
+     aWindow.gBrowser.addTabsProgressListener(this);
+     aWindow.addEventListener("TabOpen", this);
+     let resizeObserver = new aWindow.ResizeObserver(entries => {
+diff --git a/toolkit/components/resistfingerprinting/nsRFPService.cpp b/toolkit/components/resistfingerprinting/nsRFPService.cpp
+index 8d3088f..9d7d7dc 100644
+--- a/toolkit/components/resistfingerprinting/nsRFPService.cpp
++++ b/toolkit/components/resistfingerprinting/nsRFPService.cpp
+@@ -32,6 +32,9 @@
+ #include "mozilla/LookAndFeel.h"
+ #include "mozilla/OriginAttributes.h"
+ #include "mozilla/Preferences.h"
++#include "mozilla/BrandPrivacyPolicy.h"
++#include "mozilla/dom/WorkerPrivate.h"
++#include "mozilla/dom/WorkerCommon.h"
+ #include "mozilla/ProfilerMarkers.h"
+ #include "mozilla/RefPtr.h"
+ #include "mozilla/Services.h"
+@@ -330,12 +333,85 @@ bool nsRFPService::IsTargetActiveForMode(RFPTarget aTarget,
+   }
+ }
+ 
++/* static */
++RFPTargetSet nsRFPService::BrandTargets(const BrandPrivacyFlags& aFlags) {
++  RFPTargetSet targets;
++  if (!aFlags.resistFingerprinting) {
++    return targets;
++  }
++  // Match full RFP, including future targets. The two meta-values are not
++  // protectable surfaces and IsAlwaysEnabledForPrecompute is special-cased.
++  std::bitset<128> all;
++  all.set();
++  targets = RFPTargetSet(all);
++  targets -= RFPTargetSet(RFPTarget::AllTargets);
++  targets -= RFPTargetSet(RFPTarget::IsAlwaysEnabledForPrecompute);
++  if (!aFlags.spoofTimezoneUtc) {
++    targets -= RFPTargetSet(RFPTarget::JSDateTimeUTC);
++  }
++  if (aFlags.allowDynamicTheme) {
++    targets -= RFPTargetSet(RFPTarget::CSSPrefersColorScheme);
++  }
++  if (StaticPrefs::privacy_spoof_english_DoNotUseDirectly() != 2) {
++    targets -= RFPTargetSet(RFPTarget::JSLocale);
++  }
++  return targets;
++}
++
++/* static */
++bool nsRFPService::IsBrandTargetEnabled(
++    const BrandPrivacyFlags& aFlags, RFPTarget aTarget,
++    const Maybe<RFPTargetSet>& aOverriddenFingerprintingSettings) {
++  MOZ_ASSERT(aTarget != RFPTarget::AllTargets);
++  if (!aFlags.resistFingerprinting) {
++    return false;
++  }
++  if (aTarget == RFPTarget::IsAlwaysEnabledForPrecompute) {
++    return true;
++  }
++  // JSLocale is additionally gated by the user's language-spoofing choice and
++  // must remain dynamic when that pref changes after document creation.
++  if (aTarget == RFPTarget::JSLocale) {
++    return StaticPrefs::privacy_spoof_english_DoNotUseDirectly() == 2;
++  }
++  if (aOverriddenFingerprintingSettings) {
++    return aOverriddenFingerprintingSettings->contains(aTarget);
++  }
++  return BrandTargets(aFlags).contains(aTarget);
++}
++
+ /* static */
+ bool nsRFPService::IsRFPEnabledFor(
+     bool aIsPrivateMode, RFPTarget aTarget,
+     const Maybe<RFPTargetSet>& aOverriddenFingerprintingSettings) {
+   MOZ_ASSERT(aTarget != RFPTarget::AllTargets);
+ 
++  if (!NS_IsMainThread()) {
++    if (auto* worker = dom::GetCurrentThreadWorkerPrivate()) {
++      if (auto flags = BrandPrivacyPolicy::GetFlags(
++              worker->GetOriginAttributes().mUserContextId)) {
++        nsIPrincipal* principal = worker->GetPrincipal();
++        if (!principal || principal->IsSystemPrincipal() ||
++            principal->GetIsAddonOrExpandedAddonPrincipal() ||
++            principal->SchemeIs("chrome") || principal->SchemeIs("resource") ||
++            principal->SchemeIs("view-source") ||
++            principal->SchemeIs("moz-extension")) {
++          return false;
++        }
++        if (principal->SchemeIs("about")) {
++          bool isContentAccessibleAboutURI = false;
++          if (NS_FAILED(principal->IsContentAccessibleAboutURI(
++                  &isContentAccessibleAboutURI)) ||
++              !isContentAccessibleAboutURI) {
++            return false;
++          }
++        }
++        return IsBrandTargetEnabled(*flags, aTarget,
++                                    aOverriddenFingerprintingSettings);
++      }
++    }
++  }
++
+   FingerprintingProtectionType mode =
+       GetFingerprintingProtectionType(aIsPrivateMode);
+   if (mode == FingerprintingProtectionType::None) {
+@@ -2850,6 +2926,11 @@ Maybe<RFPTargetSet> nsRFPService::GetOverriddenFingerprintingSettingsForChannel(
+     return Nothing();
+   }
+ 
++  if (auto flags = BrandPrivacyPolicy::GetFlags(
++          loadInfo->GetOriginAttributes().mUserContextId)) {
++    return Some(BrandTargets(*flags));
++  }
++
+   bool isPrivate = loadInfo->GetOriginAttributes().IsPrivateBrowsing();
+ 
+   // The channel is for the first-party load.
+diff --git a/toolkit/components/resistfingerprinting/nsRFPService.h b/toolkit/components/resistfingerprinting/nsRFPService.h
+index 73637fa..b029609 100644
+--- a/toolkit/components/resistfingerprinting/nsRFPService.h
++++ b/toolkit/components/resistfingerprinting/nsRFPService.h
+@@ -71,6 +71,7 @@ class nsIChannel;
+ class nsICanvasRenderingContextInternal;
+ 
+ namespace mozilla {
++struct BrandPrivacyFlags;
+ class WidgetKeyboardEvent;
+ class OriginAttributes;
+ class OriginAttributesPattern;
+@@ -400,6 +401,12 @@ class nsRFPService final : public nsIObserver, public nsIRFPService {
+   // as the difference will not matter to you.
+   static bool IsRFPPrefEnabled(bool aIsPrivateMode);
+ 
++  static RFPTargetSet BrandTargets(const BrandPrivacyFlags& aFlags);
++
++  static bool IsBrandTargetEnabled(
++      const BrandPrivacyFlags& aFlags, RFPTarget aTarget,
++      const Maybe<RFPTargetSet>& aOverriddenFingerprintingSettings = Nothing());
++
+   static bool IsRFPEnabledFor(
+       bool aIsPrivateMode, RFPTarget aTarget,
+       const Maybe<RFPTargetSet>& aOverriddenFingerprintingSettings);
