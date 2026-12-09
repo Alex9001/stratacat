@@ -25,8 +25,30 @@ ChromeUtils.defineESModuleGetters(lazy, {
     "resource:///modules/brandbrowser/BrandAgentServer.sys.mjs",
 });
 const windowTopic = "browser-delayed-startup-finished";
+const LEGACY_PREF_PREFIX = "brandbrowser.";
+const STRATACAT_PREF_PREFIX = "stratacat.";
+const MIGRATED_PREF_KEYS = [
+  "tabsOnBottom",
+  "imageSearch.config",
+  "privacy.overrides",
+  "privacy.overrideParts",
+  "catalog.recoveryContexts",
+  "agent.enabled",
+  "unloader.interval_ms",
+  "version",
+];
+const OBSOLETE_LEGACY_PREF_KEYS = [
+  "sidebar.disabled",
+  "guard_containers",
+  "defaultThemeApplied",
+];
+const MIGRATED_PREF_BRANCHES = [
+  "privacy.overrideParts.",
+  "privacy.overrides.part.",
+  "privacy.disabledGate.",
+];
 const locks = {
-  "brandbrowser.guard_containers": true,
+  "stratacat.guard_containers": true,
   "privacy.userContext.enabled": true,
   "privacy.userContext.ui.enabled": true,
   "permissions.isolateBy.userContext": true,
@@ -96,7 +118,7 @@ const locks = {
   "browser.ipProtection.enabled": false,
   "browser.newtabpage.enabled": false,
   "browser.startup.homepage.abouthome_cache.enabled": false,
-  "brandbrowser.sidebar.disabled": true,
+  "stratacat.sidebar.disabled": true,
   "sidebar.revamp": false,
   "sidebar.verticalTabs": false,
   "sidebar.visibility": "hide-sidebar",
@@ -113,8 +135,9 @@ export const BrandBrowserGlue = {
     return this._ready;
   },
   async _init() {
+    this._migrateLegacyPrefs();
     const branch = Services.prefs.getDefaultBranch("");
-    branch.setBoolPref("brandbrowser.agent.enabled", false);
+    branch.setBoolPref("stratacat.agent.enabled", false);
     for (const [name, value] of Object.entries(locks)) {
       if (Services.prefs.prefIsLocked(name)) {
         Services.prefs.unlockPref(name);
@@ -132,7 +155,7 @@ export const BrandBrowserGlue = {
     BrandCatalog.primeRetiredContexts();
     Services.obs.addObserver(this, windowTopic);
     AsyncShutdown.profileChangeTeardown.addBlocker(
-      "Brand Browser services",
+      "Stratacat services",
       () => this.shutdown(),
     );
     const attempt = async (label, operation) => {
@@ -161,39 +184,104 @@ export const BrandBrowserGlue = {
       await this._ensureDefaultThemeOnce();
     }
   },
+  _copyLegacyPref(legacyName, modernName) {
+    const prefs = Services.prefs;
+    if (!prefs.prefHasUserValue(legacyName)) {
+      return;
+    }
+    if (prefs.prefIsLocked(modernName)) {
+      return;
+    }
+    try {
+      if (!prefs.prefHasUserValue(modernName)) {
+        switch (prefs.getPrefType(legacyName)) {
+          case prefs.PREF_BOOL:
+            prefs.setBoolPref(modernName, prefs.getBoolPref(legacyName));
+            break;
+          case prefs.PREF_INT:
+            prefs.setIntPref(modernName, prefs.getIntPref(legacyName));
+            break;
+          case prefs.PREF_STRING:
+            prefs.setStringPref(modernName, prefs.getStringPref(legacyName));
+            break;
+        }
+      }
+      prefs.clearUserPref(legacyName);
+    } catch (ex) {
+      console.error(`BrandBrowserGlue: failed to migrate ${legacyName}`, ex);
+    }
+  },
+  _migrateLegacyPrefBranch(branch) {
+    const legacyBranch = LEGACY_PREF_PREFIX + branch;
+    let children = [];
+    try {
+      children = Services.prefs.getChildList(legacyBranch);
+    } catch (ex) {
+      console.error(`BrandBrowserGlue: failed to enumerate ${legacyBranch}`, ex);
+    }
+    for (const legacyName of children) {
+      if (legacyName.startsWith(legacyBranch)) {
+        this._copyLegacyPref(
+          legacyName,
+          STRATACAT_PREF_PREFIX + branch + legacyName.slice(legacyBranch.length),
+        );
+      }
+    }
+  },
+  _migrateLegacyPrefs() {
+    for (const key of MIGRATED_PREF_KEYS) {
+      this._copyLegacyPref(
+        LEGACY_PREF_PREFIX + key,
+        STRATACAT_PREF_PREFIX + key,
+      );
+    }
+    for (const branch of MIGRATED_PREF_BRANCHES) {
+      this._migrateLegacyPrefBranch(branch);
+    }
+    for (const key of OBSOLETE_LEGACY_PREF_KEYS) {
+      const legacyName = LEGACY_PREF_PREFIX + key;
+      if (Services.prefs.prefHasUserValue(legacyName)) {
+        Services.prefs.clearUserPref(legacyName);
+      }
+    }
+  },
   _ensureDefaultThemeOnce() {
     if (!this._defaultThemeReady) {
       this._defaultThemeReady = this._ensureDefaultTheme().catch((ex) => {
-        console.error("BrandBrowserGlue: DefaultTheme initialization failed", ex);
+        console.error("BrandBrowserGlue: theme cleanup failed", ex);
       });
     }
     return this._defaultThemeReady;
   },
-  async _ensureDefaultTheme() {
-    const appliedPref = "brandbrowser.defaultThemeApplied";
-    if (Services.prefs.getBoolPref(appliedPref, false)) {
-      return;
-    }
-    const themeId = "cyber-brand@cyberbrand.net";
+  _ensureDefaultTheme() {
+    return this._cleanupRemovedCyberBrandTheme();
+  },
+  async _cleanupRemovedCyberBrandTheme() {
+    const removedThemeId = "cyber-brand@cyberbrand.net";
+    const defaultThemeId = "default-theme@mozilla.org";
     const activeThemeId = Services.prefs.getStringPref(
       "extensions.activeThemeID",
-      "default-theme@mozilla.org",
+      defaultThemeId,
     );
-    if (
-      activeThemeId !== "default-theme@mozilla.org" &&
-      activeThemeId !== themeId
-    ) {
-      Services.prefs.setBoolPref(appliedPref, true);
-      return;
-    }
     await lazy.AddonManager.readyPromise;
-    await lazy.BuiltInThemes.ensureBuiltInThemes();
-    const addon = await lazy.AddonManager.getAddonByID(themeId);
-    if (addon && !addon.isActive) {
-      await addon.enable();
+    if (activeThemeId === removedThemeId) {
+      await lazy.BuiltInThemes.ensureBuiltInThemes();
+      const defaultTheme = await lazy.AddonManager.getAddonByID(defaultThemeId);
+      if (defaultTheme && !defaultTheme.isActive) {
+        await defaultTheme.enable();
+      }
+      Services.prefs.setStringPref("extensions.activeThemeID", defaultThemeId);
     }
-    if (addon?.isActive) {
-      Services.prefs.setBoolPref(appliedPref, true);
+    const removedTheme = await lazy.AddonManager.getAddonByID(removedThemeId);
+    if (
+      removedTheme &&
+      (removedTheme.permissions & lazy.AddonManager.PERM_CAN_UNINSTALL)
+    ) {
+      try {
+        await removedTheme.uninstall();
+      } catch (ex) {
+        console.error("BrandBrowserGlue: failed to uninstall legacy theme", ex);
+      }
     }
   },
   observe(win, topic) {

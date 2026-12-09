@@ -13,8 +13,9 @@ import {
 } from "resource:///modules/brandbrowser/core/BrandAgentProtocol.mjs";
 import { BrandAgentManager } from "resource:///modules/brandbrowser/BrandAgentManager.sys.mjs";
 
-const ENABLED_PREF = "brandbrowser.agent.enabled";
-const ENABLE_ENV = "BRANDBROWSER_ENABLE_AGENT";
+const ENABLED_PREF = "stratacat.agent.enabled";
+const ENABLE_ENV = "STRATACAT_ENABLE_AGENT";
+const LEGACY_ENABLE_ENV = "BRANDBROWSER_ENABLE_AGENT";
 const MAX_LINE_BYTES = 1024 * 1024;
 const MAX_OUTPUT_QUEUE_BYTES = 32 * 1024 * 1024;
 const READ_CHUNK_BYTES = 64 * 1024;
@@ -350,6 +351,7 @@ export const BrandAgentServer = {
   _enabled() {
     return (
       Services.env.get(ENABLE_ENV) == "1" ||
+      Services.env.get(LEGACY_ENABLE_ENV) == "1" ||
       Services.prefs.getBoolPref(ENABLED_PREF, false)
     );
   },

@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="288" height="60" viewBox="0 0 288 60" role="img">
+  <title>Stratacat — CYBER FRACTURE</title>
+  <defs>
+    <linearGradient id="accent" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#8ce6ff"/>
+      <stop offset="55%" stop-color="#9aa8d6"/>
+      <stop offset="100%" stop-color="#6b78a8"/>
+    </linearGradient>
+  </defs>
+  <style>
+    .title { fill: #121524; fill: context-fill; font: 800 26px/1 'Inter', 'Cantarell', 'Noto Sans', system-ui, sans-serif; letter-spacing: -0.02em; }
+    .sub { fill: #4a577a; fill: context-fill; fill-opacity: 0.82; font: 700 10.5px/1 'Inter', 'Cantarell', 'Noto Sans', system-ui, sans-serif; letter-spacing: 0.22em; }
+    @media (prefers-color-scheme: dark) {
+      .title { fill: #f2f5ff; fill: context-fill; }
+      .sub { fill: #a4d9f5; fill: context-fill; fill-opacity: 0.84; }
+    }
+    @media (forced-colors: active) {
+      .title, .sub { fill: CanvasText; fill-opacity: 1; }
+    }
+  </style>
+  <text class="title" x="0" y="26">Stratacat</text>
+  <rect x="0" y="34" width="72" height="2.5" fill="url(#accent)"/>
+  <text class="sub" x="0" y="52">BY CYBER FRACTURE</text>
+</svg>

@@ -20,8 +20,8 @@ import {
 } from "resource:///modules/brandbrowser/core/BrandSchema.mjs";
 import { normalizeAllowedOrigins } from "resource:///modules/brandbrowser/core/BrandAgentProtocol.mjs";
 
-const PRIVACY_PREF = "brandbrowser.privacy.overrides";
-const PRIVACY_PARTS = "brandbrowser.privacy.overrideParts";
+const PRIVACY_PREF = "stratacat.privacy.overrides";
+const PRIVACY_PARTS = "stratacat.privacy.overrideParts";
 const PREF_IPC_LIMIT = 4096;
 
 // Navigator's WebIDL exposure gates are global. Remember a disabled gate
@@ -32,7 +32,7 @@ function syncExposurePref(pref, setting, needed) {
   if (prefs.prefIsLocked(pref)) {
     return;
   }
-  const saved = `brandbrowser.privacy.disabledGate.${setting}`;
+  const saved = `stratacat.privacy.disabledGate.${setting}`;
   const previous = prefs.getIntPref(saved, 0);
   if (needed && !prefs.getBoolPref(pref)) {
     if (!previous) {
@@ -52,11 +52,11 @@ function syncExposurePref(pref, setting, needed) {
 const DATABASE_FILE = "brands.sqlite";
 // An unavailable catalog cannot distinguish a native container from one whose
 // route is mandatory. Publish a small recovery index independent of SQLite.
-const RECOVERY_PREF = "brandbrowser.catalog.recoveryContexts";
+const RECOVERY_PREF = "stratacat.catalog.recoveryContexts";
 const AVATAR_DIRECTORY = "avatars";
 const ROUTE_DIRECTORY = "routes";
 const BRAND_FILES_DIRECTORY = "brand-files";
-const DEFAULT_BRAND_NAME = "Default Brand";
+const DEFAULT_BRAND_NAME = "Default Profile";
 export const BRAND_COLOR_PALETTE = Object.freeze([
   "#7c5cff",
   "#00c2ff",
@@ -696,7 +696,7 @@ export const BrandCatalog = {
     const brand =
       this.getCachedBrand(uuid) ?? this.getCachedBrandByContextId(uuid);
     if (!brand || this.isDeletionPendingCached(uuid)) {
-      throw new Error("Unknown or retired brand");
+      throw new Error("Unknown or retired profile");
     }
     return brand;
   },
@@ -743,7 +743,7 @@ export const BrandCatalog = {
     brand.uuid = old?.uuid ?? newBrandUuid();
     brand.name = String(brand.name ?? "").trim();
     if (!brand.name) {
-      throw new Error("A brand needs a name");
+      throw new Error("A profile needs a name");
     }
     const service = this._prepareIdentityService();
     const identities = numericUserContextIds([
@@ -1000,7 +1000,7 @@ export const BrandCatalog = {
 
   async _putItem(brandUuid, item, key) {
     if (!item.url) {
-      throw new Error("Brand item needs a URL");
+      throw new Error("Profile item needs a URL");
     }
     const uuid = newBrandUuid();
     const type = item.type ?? "bookmark";
@@ -1167,7 +1167,7 @@ export const BrandCatalog = {
     await this.init();
     let brand = await this.getBrand(uuid);
     if (!brand) {
-      throw new Error(`Unknown brand: ${uuid}`);
+      throw new Error(`Unknown profile: ${uuid}`);
     }
     let [items, history, downloads, bookmarks] = await Promise.all([
       this.listItems(uuid),

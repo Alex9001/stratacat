@@ -1,6 +1,6 @@
 # Third-party notices
 
-Brand Browser 1.0 is based on Mozilla Firefox ESR 153.8.0
+Stratacat 1.0 (by CYBER FRACTURE, https://cyberfracture.com) is based on Mozilla Firefox ESR 153.8.0
 (`153.8.0esr` in [upstream.lock](upstream.lock)). Firefox source covered by
 the Mozilla Public License 2.0 uses the terms in [LICENSE](LICENSE).
 Firefox includes components with their own license terms. See Firefox's

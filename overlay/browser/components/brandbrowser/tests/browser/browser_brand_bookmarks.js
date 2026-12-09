@@ -8,6 +8,8 @@ const { UrlbarTestUtils: bookmarkUrlbarTests } = ChromeUtils.importESModule(
 requestLongerTimeout(3);
 
 async function assertBookmarkSidebarDisabled(win) {
+  ok(Services.prefs.prefIsLocked("stratacat.sidebar.disabled"), "stratacat.sidebar.disabled is locked");
+  is(Services.prefs.getBoolPref("stratacat.sidebar.disabled"), true, "stratacat.sidebar.disabled is true");
   is(await win.SidebarController.show("viewBookmarksSidebar"), false,
     "The built-in bookmarks sidebar cannot be opened");
   ok(win.document.getElementById("sidebar-box").hidden,

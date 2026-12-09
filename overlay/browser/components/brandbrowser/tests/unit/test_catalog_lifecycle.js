@@ -1,7 +1,7 @@
 add_task(async function lifecycleSurvivesReopen() {
   const catalog = brandModule("BrandCatalog");
   const [first] = await catalog.listBrands();
-  Assert.equal(first.name, "Default Brand");
+  Assert.equal(first.name, "Default Profile");
   const second = await catalog.saveBrand({
     name: "Support",
     socialTemplates: [

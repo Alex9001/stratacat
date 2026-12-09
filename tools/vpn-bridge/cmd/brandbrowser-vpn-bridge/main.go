@@ -42,7 +42,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 	case "_netns-socks":
 		err = openvpn.ServeProxy(os.Stdin, os.Stdout)
 	case "version":
-		fmt.Fprintf(stdout, "brandbrowser-vpn-bridge %s\n", version)
+		fmt.Fprintf(stdout, "stratacat-vpn-bridge %s\n", version)
 	case "help", "-h", "--help":
 		usage(stdout)
 	default:
@@ -56,15 +56,16 @@ func run(args []string, stdout, stderr io.Writer) int {
 }
 
 func usage(w io.Writer) {
-	fmt.Fprint(w, `brandbrowser-vpn-bridge - local VPN bridge sidecar
+	fmt.Fprint(w, `stratacat-vpn-bridge - local VPN bridge sidecar
 
 Usage:
-  brandbrowser-vpn-bridge validate -type wireguard|openvpn -config PATH
-  brandbrowser-vpn-bridge generate-wireproxy -config PATH -output PATH [-print-credentials]
-  brandbrowser-vpn-bridge serve-control [-addr 127.0.0.1:PORT | -socket PATH] -token-file PATH [-workdir DIR]
-  brandbrowser-vpn-bridge version
+  stratacat-vpn-bridge validate -type wireguard|openvpn -config PATH
+  stratacat-vpn-bridge generate-wireproxy -config PATH -output PATH [-print-credentials]
+  stratacat-vpn-bridge serve-control [-addr 127.0.0.1:PORT | -socket PATH] -token-file PATH [-workdir DIR]
+  stratacat-vpn-bridge version
 
-The control bearer token may also be supplied with BRANDBROWSER_VPN_BRIDGE_TOKEN.
+The control bearer token may also be supplied with STRATACAT_VPN_BRIDGE_TOKEN
+(BRANDBROWSER_VPN_BRIDGE_TOKEN remains accepted).
 `)
 }
 
@@ -188,7 +189,7 @@ func runServeControl(args []string, stdout, stderr io.Writer) error {
 		if err != nil {
 			return errors.New("workdir is required when user cache directory is unavailable")
 		}
-		*workdir = filepath.Join(cacheDir, "brandbrowser", "vpn-bridge")
+		*workdir = filepath.Join(cacheDir, "stratacat", "vpn-bridge")
 	}
 	manager, err := control.NewManager(control.ManagerConfig{
 		WorkDir:               *workdir,
@@ -241,8 +242,10 @@ func resolveToken(flagToken, tokenFile string) (string, error) {
 		}
 		return strings.TrimSpace(string(data)), nil
 	}
-	if env := strings.TrimSpace(os.Getenv(childprocess.ControlTokenEnv)); env != "" {
-		return env, nil
+	for _, key := range []string{childprocess.ControlTokenEnv, "BRANDBROWSER_VPN_BRIDGE_TOKEN"} {
+		if env := strings.TrimSpace(os.Getenv(key)); env != "" {
+			return env, nil
+		}
 	}
-	return "", errors.New("serve-control requires -token-file, -token, or BRANDBROWSER_VPN_BRIDGE_TOKEN")
+	return "", errors.New("serve-control requires -token-file, -token, or STRATACAT_VPN_BRIDGE_TOKEN")
 }

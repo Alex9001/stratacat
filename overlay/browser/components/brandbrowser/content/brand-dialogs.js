@@ -338,7 +338,7 @@ var BrandDialogs = class {
     const { controller } = this;
     if (file.size > 8 * 1024 * 1024 ||
         !/^image\/(png|jpeg|webp|gif|avif)$/.test(file.type)) {
-      throw new Error("Unsupported brand photo");
+      throw new Error("Unsupported profile photo");
     }
     const bitmap = await controller.window.createImageBitmap(file);
     try {

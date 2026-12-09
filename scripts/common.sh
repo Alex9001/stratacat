@@ -8,7 +8,7 @@ patch_dir="$repo_dir/patches"
 overlay_dir="$repo_dir/overlay"
 
 die() {
-    printf 'Brand Browser: %s\n' "$*" >&2
+    printf 'Stratacat: %s\n' "$*" >&2
     exit 1
 }
 
@@ -78,8 +78,10 @@ select_source() {
         } | sha256sum
     ) || die "Could not hash patch and overlay inputs"
     source_dir="$build_dir/$UPSTREAM_EXTRACTED_DIR/${UPSTREAM_SHA256:0:16}-${patch_id:0:16}"
-    source_dir=$(realpath -m -- "${BRANDBROWSER_SRC_DIR:-$source_dir}")
-    obj_dir=$(realpath -m -- "${BRANDBROWSER_OBJ_DIR:-$source_dir/obj-brand-browser}")
+    local src_override="${STRATACAT_SRC_DIR:-${BRANDBROWSER_SRC_DIR:-$source_dir}}"
+    local obj_override="${STRATACAT_OBJ_DIR:-${BRANDBROWSER_OBJ_DIR:-$source_dir/obj-brand-browser}}"
+    source_dir=$(realpath -m -- "$src_override")
+    obj_dir=$(realpath -m -- "$obj_override")
 }
 
 enter_source() {
@@ -110,6 +112,7 @@ run_mach() {
     else
         die "Install Python 3.12 or install it with uv python install 3.12."
     fi
+    STRATACAT_REPO_DIR="$repo_dir" STRATACAT_OBJ_DIR="$obj_dir" \
     BRANDBROWSER_REPO_DIR="$repo_dir" BRANDBROWSER_OBJ_DIR="$obj_dir" \
         MACH_BUILD_PYTHON_NATIVE_PACKAGE_SOURCE=none \
         MOZCONFIG="${MOZCONFIG:-$repo_dir/scripts/mozconfig}" \

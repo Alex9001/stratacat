@@ -72,7 +72,7 @@ diff --git a/browser/components/preferences/config/tabs-browsing.mjs b/browser/c
    // Browser layout
    { id: "sidebar.verticalTabs", type: "bool" },
    { id: "sidebar.revamp", type: "bool" },
-+  { id: "brandbrowser.tabsOnBottom", type: "bool" },
++  { id: "stratacat.tabsOnBottom", type: "bool" },
 +  { id: "browser.tabs.inTitlebar", type: "int" },
  ]);
  
@@ -83,7 +83,7 @@ diff --git a/browser/components/preferences/config/tabs-browsing.mjs b/browser/c
  
 +Preferences.addSetting({
 +  id: "browserLayoutTabsOnBottom",
-+  pref: "brandbrowser.tabsOnBottom",
++  pref: "stratacat.tabsOnBottom",
 +  deps: ["browserLayoutRadioGroup"],
 +  disabled: ({ browserLayoutRadioGroup }) =>
 +    browserLayoutRadioGroup.value === "true",

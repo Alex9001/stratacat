@@ -1,4 +1,4 @@
-// Package mcp serves Brand Browser tools over MCP's stdio transport.
+// Package mcp serves Stratacat tools over MCP's stdio transport.
 package mcp
 
 import (
@@ -178,7 +178,7 @@ func handle(req request) response {
 		return success(req.ID, map[string]any{
 			"protocolVersion": version,
 			"capabilities":    map[string]any{"tools": struct{}{}},
-			"serverInfo":      map[string]string{"name": "brandbrowser-agent", "version": "1.0"},
+			"serverInfo":      map[string]string{"name": "stratacat-agent", "version": "1.0"},
 		})
 	case "ping":
 		return success(req.ID, struct{}{})

@@ -14,7 +14,6 @@ const AGENT_STATE = "brand-agent-state";
 const TAB_AGENT_STATES = new Set(["active", "paused", "handoff", "shared"]);
 const DEFAULT_ACCENT = "#7c5cff";
 const TINTABLE_THEME_IDS = new Set([
-  "cyber-brand@cyberbrand.net",
   "default-theme@mozilla.org",
   "firefox-compact-dark@mozilla.org",
   "firefox-compact-light@mozilla.org",
@@ -41,7 +40,7 @@ const BADGES = {
 };
 
 /**
- * Attach after browser delayed startup with the profile's Brand Browser backend.
+ * Attach after browser delayed startup with the profile's Stratacat backend.
  *
  * listBrands() returns brands in rail order, including archived brands. Each
  * brand has uuid, name and a unique positive Firefox userContextId. Optional
@@ -156,6 +155,7 @@ export class BrandWindowController {
 
     this.titleObserver = new window.MutationObserver(() => this.updateTitle());
     this.titleObserver.observe(document.head, { childList: true, subtree: true, characterData: true });
+    this.observeUserContext();
 
     for (const name of ["TabOpen", "TabClose", "TabSelect", "TabShow",
       "TabHide", "TabAttrModified", "SSTabRestoring"]) {
@@ -241,15 +241,6 @@ export class BrandWindowController {
   }
 
   mountAgentShareControls() {
-    const pageActions = this.document.getElementById("page-action-buttons");
-    if (pageActions) {
-      const button = this.mount(pageActions, "button", "brandbrowser-agent-share-button");
-      button.type = "button";
-      button.setAttribute("data-l10n-attrs", "tooltiptext");
-      this.listen(button, "click", () => this.toggleTabAgentShare(this.browser.selectedTab));
-      this.agentShareButton = button;
-    }
-
     const menu = this.document.getElementById("tabContextMenu");
     if (menu) {
       const item = this.document.createXULElement("menuitem");
@@ -361,10 +352,26 @@ export class BrandWindowController {
     this.imageSearchMenuItem = item;
   }
 
+  tabAgentState(tab) {
+    const attribute = tab?.getAttribute?.(AGENT_STATE);
+    if (TAB_AGENT_STATES.has(attribute)) {
+      return attribute;
+    }
+    const reported = this.backend.getTabAgentState?.(tab);
+    return TAB_AGENT_STATES.has(reported) ? reported : null;
+  }
+
   isAgentBrandTab(tab) {
-    return this.isAvailable(this.brandOfTab(tab)) && !tab.closing &&
-      !tab.linkedBrowser?.browsingContext?.originAttributes?.privateBrowsingId &&
-      !PrivateBrowsingUtils.isWindowPrivate(this.window);
+    if (!tab || tab.closing || !this.isAvailable(this.brandOfTab(tab))) {
+      return false;
+    }
+    if (tab.linkedBrowser?.browsingContext?.originAttributes?.privateBrowsingId ||
+        PrivateBrowsingUtils.isWindowPrivate(this.window)) {
+      return false;
+    }
+    const brand = this.brandsByUuid.get(this.brandOfTab(tab));
+    // Keep revoke available after agent access is turned off.
+    return brand?.agentAllowed === true || Boolean(this.tabAgentState(tab));
   }
 
   updateTabAgentState(tab) {
@@ -388,24 +395,15 @@ export class BrandWindowController {
       return;
     }
     const state = tab.getAttribute(AGENT_STATE) ?? "idle";
-    const id = control === this.agentShareButton ? "agent-share-button" : "agent-share-menu";
     if (control.getAttribute(AGENT_STATE) === state) {
       return;
     }
     control.setAttribute(AGENT_STATE, state);
-    this.label(control, id, { state });
-    if (control === this.agentShareButton) {
-      control.setAttribute("aria-pressed", String(state !== "idle"));
-      control.textContent = { idle: "✧", shared: "⇄", paused: "⏸", handoff: "!" }[state] ?? "✦";
-    } else {
-      control.setAttribute("checked", String(state !== "idle"));
-    }
+    this.label(control, "agent-share-menu", { state });
+    control.setAttribute("checked", String(state !== "idle"));
   }
 
   updateAgentShareControls() {
-    if (this.agentShareButton) {
-      this.updateAgentShareControl(this.agentShareButton, this.browser.selectedTab);
-    }
     if (this.agentShareMenuItem?.parentElement?.state === "open") {
       this.updateAgentShareControl(this.agentShareMenuItem, this.agentShareContextTab);
     }
@@ -689,6 +687,8 @@ export class BrandWindowController {
       case "TabSelect":
         this.updateTabAgentState(tab);
         this.updateAgentShareControls();
+        this.syncUserContextIndicator();
+        this.scheduleUserContextSync();
         if (this.selectingBrandTab) {
           break;
         }
@@ -912,14 +912,202 @@ export class BrandWindowController {
     root.style.setProperty("--brandbrowser-accent", this.accent(brand));
     this.updateTitle();
     this.rail.render();
+    this.syncUserContextIndicator();
+    this.scheduleUserContextSync();
+  }
+
+  monogram(name) {
+    return String(name ?? "").trim().split(/\s+/u).slice(0, 2)
+      .map(word => Array.from(word.toLocaleUpperCase())[0] ?? "").join("");
+  }
+
+  userContextBrand() {
+    const uuid = this.brandOfTab(this.browser?.selectedTab);
+    return uuid ? this.brandsByUuid.get(uuid) ?? null : null;
+  }
+
+  observeUserContext() {
+    if (this.userContextObserver || this.destroyed) {
+      return;
+    }
+    const icons = this.document.getElementById("userContext-icons");
+    const label = this.document.getElementById("userContext-label");
+    if (!icons && !label) {
+      return;
+    }
+    this.userContextObserver = new this.window.MutationObserver(() => {
+      this.scheduleUserContextSync();
+    });
+    const options = { attributes: true, childList: true, characterData: true, subtree: true };
+    if (icons) {
+      this.userContextObserver.observe(icons, options);
+    }
+    if (label && !icons?.contains(label)) {
+      this.userContextObserver.observe(label, options);
+    }
+  }
+
+  scheduleUserContextSync() {
+    if (this.destroyed || this.userContextSyncQueued) {
+      return;
+    }
+    this.userContextSyncQueued = true;
+    const run = () => {
+      this.userContextSyncQueued = false;
+      if (!this.destroyed) {
+        this.syncUserContextIndicator();
+      }
+    };
+    if (typeof queueMicrotask === "function") {
+      queueMicrotask(run);
+    } else {
+      Promise.resolve().then(run);
+    }
+  }
+
+  setUserContextHidden(node, hidden) {
+    if (!node) {
+      return;
+    }
+    node.hidden = hidden;
+    if (hidden) {
+      if (node.getAttribute("hidden") !== "true") {
+        node.setAttribute("hidden", "true");
+      }
+    } else if (node.hasAttribute("hidden")) {
+      node.removeAttribute("hidden");
+    }
+  }
+
+  setUserContextClass(node, className, present) {
+    if (!node) {
+      return;
+    }
+    const has = node.classList.contains(className);
+    if (present && !has) {
+      node.classList.add(className);
+    } else if (!present && has) {
+      node.classList.remove(className);
+    }
+  }
+
+  clearUserContextLogo(indicator) {
+    if (!indicator) {
+      return;
+    }
+    this.setUserContextClass(indicator, "stratacat-profile-logo", false);
+    if (indicator.style.getPropertyValue("background-image")) {
+      indicator.style.removeProperty("background-image");
+    }
+    if (indicator.style.getPropertyValue("list-style-image")) {
+      indicator.style.removeProperty("list-style-image");
+    }
+    if (indicator.hasAttribute("src")) {
+      indicator.removeAttribute("src");
+    }
+  }
+
+  resetUserContextIndicator() {
+    const icons = this.document.getElementById("userContext-icons");
+    const label = this.document.getElementById("userContext-label");
+    const indicator = this.document.getElementById("userContext-indicator");
+    if (icons?.hasAttribute("data-stratacat-profile")) {
+      icons.removeAttribute("data-stratacat-profile");
+    }
+    this.setUserContextClass(label, "stratacat-profile-monogram", false);
+    this.clearUserContextLogo(indicator);
+  }
+
+  profileBadgeText(brand) {
+    const icon = String(brand?.icon ?? "").trim();
+    const customSymbol = Array.from(icon).length <= 2 ? icon : "";
+    return customSymbol || this.monogram(brand?.name) || "?";
+  }
+
+  syncUserContextIndicator() {
+    if (this.destroyed || this.syncingUserContext) {
+      return;
+    }
+    const icons = this.document.getElementById("userContext-icons");
+    if (!icons) {
+      return;
+    }
+    const label = this.document.getElementById("userContext-label");
+    const indicator = this.document.getElementById("userContext-indicator");
+    const brand = this.userContextBrand();
+    this.syncingUserContext = true;
+    try {
+      if (!brand) {
+        this.resetUserContextIndicator();
+        this.setUserContextHidden(icons, true);
+        return;
+      }
+      const fullName = String(brand.name ?? "").replace(/[\t\n\f\r ]+/g, " ").trim();
+      if (icons.getAttribute("tooltiptext") !== fullName) {
+        icons.setAttribute("tooltiptext", fullName);
+      }
+      this.setUserContextHidden(icons, false);
+      const avatarSrc = this.avatarURL(brand.avatar);
+      if (avatarSrc) {
+        this.applyUserContextLogo(indicator, avatarSrc);
+        this.setUserContextClass(label, "stratacat-profile-monogram", false);
+        this.setUserContextHidden(label, true);
+        if (icons.getAttribute("data-stratacat-profile") !== "logo") {
+          icons.setAttribute("data-stratacat-profile", "logo");
+        }
+      } else {
+        this.applyUserContextMonogram(label, this.profileBadgeText(brand));
+        this.clearUserContextLogo(indicator);
+        this.setUserContextHidden(indicator, true);
+        if (icons.getAttribute("data-stratacat-profile") !== "monogram") {
+          icons.setAttribute("data-stratacat-profile", "monogram");
+        }
+      }
+    } finally {
+      this.userContextObserver?.takeRecords();
+      this.syncingUserContext = false;
+    }
+  }
+
+  applyUserContextLogo(indicator, avatarSrc) {
+    if (!indicator) {
+      return;
+    }
+    this.setUserContextHidden(indicator, false);
+    this.setUserContextClass(indicator, "stratacat-profile-logo", true);
+    const escapedSrc = avatarSrc.replace(/["\\\r\n]/g, "\\$&");
+    const image = `url("${escapedSrc}")`;
+    if (indicator.style.getPropertyValue("background-image") !== image) {
+      indicator.style.setProperty("background-image", image);
+    }
+    if (indicator.style.getPropertyValue("list-style-image") !== "none") {
+      indicator.style.setProperty("list-style-image", "none");
+    }
+    if (indicator.hasAttribute("src")) {
+      indicator.removeAttribute("src");
+    }
+  }
+
+  applyUserContextMonogram(label, text) {
+    if (!label) {
+      return;
+    }
+    this.setUserContextHidden(label, false);
+    this.setUserContextClass(label, "stratacat-profile-monogram", true);
+    if (label.textContent !== text) {
+      label.textContent = text;
+    }
+    // XUL labels paint the value attribute; keep that in sync with textContent.
+    if (label.getAttribute("value") !== text) {
+      label.setAttribute("value", text);
+    }
   }
 
   avatar(brand) {
     const avatar = this.element("span", "brandbrowser-avatar");
     avatar.setAttribute("aria-hidden", "true");
     avatar.style.setProperty("--brandbrowser-avatar-accent", this.accent(brand));
-    const initials = (brand.name ?? "").trim().split(/\s+/u).slice(0, 2)
-      .map(word => Array.from(word.toLocaleUpperCase())[0] ?? "").join("");
+    const initials = this.monogram(brand.name);
     const icon = String(brand.icon ?? "").trim();
     // Legacy container icon names such as "circle" fall back to initials.
     const customSymbol = Array.from(icon).length <= 2 ? icon : "";
@@ -1131,6 +1319,9 @@ export class BrandWindowController {
     } catch {}
     this.unsubscribe?.();
     this.titleObserver?.disconnect();
+    this.userContextObserver?.disconnect();
+    this.userContextObserver = null;
+    this.resetUserContextIndicator();
     this.window.cancelAnimationFrame(this.curtainFrame ?? 0);
     this.window.cancelAnimationFrame(this.statusFrame ?? 0);
     this.dialogs?.destroy();

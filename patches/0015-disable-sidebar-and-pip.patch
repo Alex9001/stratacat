@@ -6,7 +6,7 @@ diff --git a/browser/components/sidebar/browser-sidebar.js b/browser/components/
    },
  
 +  _hideIfDisabled() {
-+    if (!Services.prefs.getBoolPref("brandbrowser.sidebar.disabled", false)) {
++    if (!Services.prefs.getBoolPref("stratacat.sidebar.disabled", false)) {
 +      return false;
 +    }
 +
@@ -123,7 +123,7 @@ diff --git a/browser/components/customizableui/CustomizableUI.sys.mjs b/browser/
  XPCOMUtils.defineLazyPreferenceGetter(
    lazy,
 +  "sidebarDisabled",
-+  "brandbrowser.sidebar.disabled",
++  "stratacat.sidebar.disabled",
 +  false
 +);
 +

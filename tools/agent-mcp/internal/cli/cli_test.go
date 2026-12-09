@@ -361,7 +361,7 @@ func TestCLISessionRoundTrips(t *testing.T) {
 	t.Setenv("XDG_CACHE_HOME", cache)
 	t.Setenv("BRANDBROWSER_SESSION", "")
 	t.Setenv("BRANDBROWSER_SESSION_TOKEN", "")
-	cachePath := filepath.Join(cache, "brandbrowser-agent", "session.json")
+	cachePath := filepath.Join(cache, "stratacat-agent", "session.json")
 
 	var mu sync.Mutex
 	var auth []string

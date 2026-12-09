@@ -3,18 +3,18 @@
 # file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 brandbrowser-rail =
-    .aria-label = Brands
+    .aria-label = Profiles
 brandbrowser-rail-pinned =
-    .aria-label = Pinned brands
+    .aria-label = Pinned profiles
 brandbrowser-add-action =
-    .aria-label = Add brand
-    .title = Add brand
+    .aria-label = Add profile
+    .title = Add profile
 brandbrowser-switch-action =
-    .aria-label = Search brands
-    .title = Search brands (Ctrl+Alt+K)
+    .aria-label = Search profiles
+    .title = Search profiles (Ctrl+Alt+K)
 brandbrowser-library-action =
-    .aria-label = Brand library
-    .title = Brand library
+    .aria-label = Profile library
+    .title = Profile library
 
 brandbrowser-badge-audio =
     .aria-label = Playing audio
@@ -26,7 +26,7 @@ brandbrowser-badge-capture =
     .tooltiptext = { brandbrowser-badge-capture.title }
 brandbrowser-badge-upload =
     .aria-label = Upload in progress
-    .title = Upload in progress — a tab in this brand is actively uploading data
+    .title = Upload in progress — a tab in this profile is actively uploading data
     .tooltiptext = { brandbrowser-badge-upload.title }
 brandbrowser-vpn-connected =
     .aria-label = Network route connected
@@ -62,7 +62,7 @@ brandbrowser-badge-agent-handoff =
     }
     .tooltiptext = { brandbrowser-badge-agent-handoff.title }
 
-# $brand (String) - The brand name.
+# $brand (String) - The profile name.
 # $audio, $capture, $upload (String) - "on" or "off".
 # $vpn (String) - The network route status or "none".
 # $state (String) - The agent status.
@@ -109,22 +109,28 @@ brandbrowser-agent-share-menu =
         [idle] Share Tab with AI
        *[other] Stop Sharing Tab with AI
     }
-    .tooltiptext = { brandbrowser-agent-share-button.title }
+    .tooltiptext = { $state ->
+        [active] AI agent is using this tab — click to stop sharing
+        [paused] AI agent is paused on this tab — click to stop sharing
+        [handoff] AI agent needs your attention on this tab — click to stop sharing
+        [shared] This tab is shared with AI and waiting for an agent — click to stop sharing
+       *[idle] Share Tab with AI — allow an AI agent to use this tab
+    }
 
 brandbrowser-edit-menu =
-    .label = Edit Brand…
+    .label = Edit Profile…
 brandbrowser-new-tab-menu =
     .label = New Tab
 brandbrowser-new-window-menu =
     .label = Open in New Window
 brandbrowser-pin-menu =
-    .label = Pin Brand
+    .label = Pin Profile
 brandbrowser-unpin-menu =
-    .label = Unpin Brand
+    .label = Unpin Profile
 brandbrowser-archive-menu =
-    .label = Archive Brand
+    .label = Archive Profile
 brandbrowser-delete-menu =
-    .label = Delete Brand…
+    .label = Delete Profile…
 brandbrowser-agent-watch-menu =
     .label = Watch Agent Live
 brandbrowser-agent-pause-menu =
@@ -144,11 +150,11 @@ brandbrowser-context-image-search-menu =
 brandbrowser-context-image-search-all =
     .label = Search with All Enabled Services
 
-brandbrowser-create-title = Create Brand
-brandbrowser-edit-title = Edit Brand
-brandbrowser-identity-section = Brand identity
+brandbrowser-create-title = Create Profile
+brandbrowser-edit-title = Edit Profile
+brandbrowser-identity-section = Profile identity
 brandbrowser-name = Name
-brandbrowser-name-required = Enter a brand name.
+brandbrowser-name-required = Enter a profile name.
 brandbrowser-group = Folder or group
 brandbrowser-icon = Icon
 brandbrowser-icon-monogram = Monogram
@@ -223,57 +229,57 @@ brandbrowser-agent-allowed = Allow local AI agent access
 brandbrowser-agent-allowed-origins = Allowed origins (one per line, optional; use * for any site)
 
 brandbrowser-cancel = Cancel
-brandbrowser-save = Save Brand
+brandbrowser-save = Save Profile
 brandbrowser-ok = OK
-brandbrowser-error-title = Brand Browser
-brandbrowser-error = Brand Browser couldn’t complete this action.
+brandbrowser-error-title = Stratacat
+brandbrowser-error = Stratacat couldn’t complete this action.
 
-brandbrowser-switch-title = Switch Brand
+brandbrowser-switch-title = Switch Profile
 brandbrowser-switch-input =
-    .aria-label = Search brands
+    .aria-label = Search profiles
     .placeholder = Search by name, group, or handle
-brandbrowser-switch-empty = No matching brands.
-brandbrowser-external-title = Open Link in a Brand
-brandbrowser-external-empty = Create a brand to open links in it.
-brandbrowser-delete-title = Delete Brand
+brandbrowser-switch-empty = No matching profiles.
+brandbrowser-external-title = Open Link in a Profile
+brandbrowser-external-empty = Create a profile to open links in it.
+brandbrowser-delete-title = Delete Profile
 
-# $count (Number) - Open tabs for the brand across all windows.
+# $count (Number) - Open tabs for the profile across all windows.
 brandbrowser-delete-summary =
     { $count ->
-        [0] This brand has no open tabs. Deleting it permanently removes its brand data.
-        [one] Deleting this brand will close its { $count } open tab and permanently remove its brand data.
-       *[other] Deleting this brand will close its { $count } open tabs and permanently remove its brand data.
+        [0] This profile has no open tabs. Deleting it permanently removes its profile data.
+        [one] Deleting this profile will close its { $count } open tab and permanently remove its profile data.
+       *[other] Deleting this profile will close its { $count } open tabs and permanently remove its profile data.
     }
-brandbrowser-delete-confirm-name = Type the brand name to confirm
-brandbrowser-delete-submit = Delete Brand
+brandbrowser-delete-confirm-name = Type the profile name to confirm
+brandbrowser-delete-submit = Delete Profile
 
-# $brand (String) - The active brand's name.
+# $brand (String) - The active profile's name.
 brandbrowser-drawer-title = { $brand } Library
 brandbrowser-close-drawer =
-    .aria-label = Close brand library
-    .title = Close brand library
+    .aria-label = Close profile library
+    .title = Close profile library
 brandbrowser-drawer-views =
-    .aria-label = Brand library views
+    .aria-label = Profile library views
 brandbrowser-drawer-bookmarks = Bookmarks
 brandbrowser-drawer-history = History
 brandbrowser-drawer-downloads = Downloads
 brandbrowser-drawer-agent = Agent
 brandbrowser-pinned-apps = Pinned Apps
 brandbrowser-bookmarks-title = Bookmarks
-brandbrowser-pinned-empty = No pinned apps for this brand.
-brandbrowser-bookmarks-empty = No bookmarks for this brand.
-brandbrowser-history-empty = No history for this brand.
+brandbrowser-pinned-empty = No pinned apps for this profile.
+brandbrowser-bookmarks-empty = No bookmarks for this profile.
+brandbrowser-history-empty = No history for this profile.
 brandbrowser-history-no-results = No matching history.
-brandbrowser-downloads-empty = No downloads for this brand.
+brandbrowser-downloads-empty = No downloads for this profile.
 brandbrowser-history-search =
-    .aria-label = Search brand history
-    .placeholder = Search brand history
-brandbrowser-history-clear = Clear Brand History
+    .aria-label = Search profile history
+    .placeholder = Search profile history
+brandbrowser-history-clear = Clear Profile History
 brandbrowser-open-download-folder = Open Containing Folder
-brandbrowser-library-loading = Loading brand library…
-brandbrowser-library-error = Couldn’t load the brand library.
+brandbrowser-library-loading = Loading profile library…
+brandbrowser-library-error = Couldn’t load the profile library.
 
-# $brand (String) - The watched brand's name.
+# $brand (String) - The watched profile's name.
 brandbrowser-agent-watch-title = { $brand } Agent
 brandbrowser-agent-status-running = Running
 brandbrowser-agent-status-paused = Paused
@@ -289,7 +295,7 @@ brandbrowser-agent-watch-tab = Agent tab
 brandbrowser-agent-watch-loading = Waiting for the live agent preview…
 brandbrowser-agent-watch-unavailable = Live agent preview is unavailable.
 brandbrowser-agent-watch-error = Couldn’t load the live agent preview.
-# $brand (String) - The watched brand's name.
+# $brand (String) - The watched profile's name.
 brandbrowser-agent-watch-image =
     .alt = Live preview of the { $brand } AI agent tab
 brandbrowser-agent-watch-take-over = Take Over

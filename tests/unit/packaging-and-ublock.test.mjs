@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, copyFileSync, readdirSync, rmSync, existsSync, symlinkSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, copyFileSync, readdirSync, rmSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -92,7 +92,7 @@ run_mach() {
     fi
 }
 `);
-  const env = { ...process.env, BRANDBROWSER_PREBUILT_AGENT: '1', BRANDBROWSER_PREBUILT_VPN_BRIDGE: '1' };
+  const env = { ...process.env, STRATACAT_PREBUILT_AGENT: '1', STRATACAT_PREBUILT_VPN_BRIDGE: '1' };
   delete env.MOZ_BUILD_DATE;
   const run = (args, overrides = {}) => execFileSync('bash', args, {
     cwd: dir,
@@ -137,7 +137,7 @@ test('packaging checks BuildIDs, installs both XPIs, and excludes the Gecko cach
     'matching BuildIDs': {},
     'application.ini fallback': { omitHeader: true },
     'cache marker': { markCache: true, rebuild: true },
-    'stale executable': { staleBinary: 'brand-browser', rebuild: true },
+    'stale executable': { staleBinary: 'stratacat', rebuild: true },
     'stale libxul with a caller-supplied build date': {
       staleBinary: 'libxul.so', rebuild: true, buildDate: '20261201010101',
     },
@@ -153,25 +153,39 @@ test('packaging checks BuildIDs, installs both XPIs, and excludes the Gecko cach
       if (!options.omitHeader) {
         writeFileSync(join(objDir, 'buildid.h'), `#define MOZ_BUILDID ${buildId}\n`);
       }
-      for (const binary of ['brand-browser', 'libxul.so']) {
+      for (const binary of ['stratacat', 'libxul.so']) {
         writeFileSync(join(binDir, binary), `\0${binary === options.staleBinary ? olderId : buildId}\0`);
       }
       if (options.markCache) {
         writeFileSync(marker, '');
       }
 
-      symlinkSync(join(root, 'overlay'), join(dir, 'overlay'), 'dir');
+      const branding = join(dir, 'overlay/browser/branding/stratacat');
+      mkdirSync(join(branding, 'content'), { recursive: true });
+      const realBranding = join(root, 'overlay/browser/branding/stratacat');
+      const legacyBranding = join(root, 'overlay/browser/branding/brandbrowser');
+      const brandingSource = existsSync(realBranding) ? realBranding : legacyBranding;
+      for (const size of [16, 22, 24, 32, 48, 64, 128, 256]) {
+        const iconName = `default${size}.png`;
+        const source = join(brandingSource, iconName);
+        writeFileSync(join(branding, iconName), existsSync(source) ? readFileSync(source) : `png${size}`);
+      }
+      const svgSource = join(brandingSource, 'content/about-logo.svg');
+      writeFileSync(
+        join(branding, 'content/about-logo.svg'),
+        existsSync(svgSource) ? readFileSync(svgSource) : '<svg xmlns="http://www.w3.org/2000/svg"/>',
+      );
       mkdirSync(join(dir, 'build', 'bin'));
-      for (const binary of ['brandbrowser-agent', 'brandbrowser-vpn-bridge']) {
+      for (const binary of ['stratacat-agent', 'stratacat-vpn-bridge']) {
         writeFileSync(join(dir, 'build', 'bin', binary), '');
       }
       const payload = join(dir, 'payload');
-      const app = join(payload, 'brand-browser');
+      const app = join(payload, 'stratacat');
       mkdirSync(join(app, 'browser'), { recursive: true });
       writeFileSync(join(app, 'application.ini'), applicationIni);
       writeFileSync(join(app, 'browser', '.purgecaches'), '');
-      const inputTarball = join(objDir, 'dist', 'brand-browser-fixture.tar.xz');
-      execFileSync('tar', ['-cJf', inputTarball, '-C', payload, 'brand-browser']);
+      const inputTarball = join(objDir, 'dist', 'stratacat-fixture.tar.xz');
+      execFileSync('tar', ['-cJf', inputTarball, '-C', payload, 'stratacat']);
 
       const overrides = options.buildDate ? { MOZ_BUILD_DATE: options.buildDate } : {};
       const output = run(['scripts/package.sh'], overrides);
@@ -187,10 +201,10 @@ test('packaging checks BuildIDs, installs both XPIs, and excludes the Gecko cach
       assert.deepEqual(output, ['package']);
       assert.equal(existsSync(marker), false);
       const files = execFileSync('tar', ['-tJf', artifact], { encoding: 'utf8' }).trim().split('\n');
-      assert.ok(files.includes('brand-browser/application.ini'));
-      assert.ok(!files.includes('brand-browser/browser/.purgecaches'));
+      assert.ok(files.includes('stratacat/application.ini'));
+      assert.ok(!files.includes('stratacat/browser/.purgecaches'));
       for (const { prefix, content } of extensions) {
-        const file = `brand-browser/distribution/extensions/${expected[`${prefix}_XPI`]}`;
+        const file = `stratacat/distribution/extensions/${expected[`${prefix}_XPI`]}`;
         assert.equal(execFileSync('tar', ['-xJOf', artifact, file], { encoding: 'utf8' }), content);
       }
     });

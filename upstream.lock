@@ -1,4 +1,4 @@
-# Pinned upstream Mozilla Firefox ESR baseline for Brand Browser 1.0
+# Pinned upstream Mozilla Firefox ESR baseline for Stratacat 1.0 (CYBER FRACTURE)
 UPSTREAM_PRODUCT=firefox
 UPSTREAM_VERSION=153.8.0esr
 UPSTREAM_TAG=FIREFOX_153_8_0esr_RELEASE

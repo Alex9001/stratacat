@@ -35,7 +35,7 @@ func (o *options) useCachedSession() error {
 	if o.session.ID != "" && o.session.ID != cached.ID {
 		return nil
 	}
-	if o.target != (client.Target{}) || os.Getenv("BRANDBROWSER_AGENT_SOCK") != "" {
+	if o.target != (client.Target{}) || client.AgentSocketEnv() != "" {
 		target, err := o.target.Resolve()
 		if err != nil {
 			return err
@@ -57,7 +57,7 @@ func sessionDirectory() (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return filepath.Join(base, "brandbrowser-agent"), nil
+	return filepath.Join(base, "stratacat-agent"), nil
 }
 
 // The lock covers both replacement and the compare-and-remove on session stop.

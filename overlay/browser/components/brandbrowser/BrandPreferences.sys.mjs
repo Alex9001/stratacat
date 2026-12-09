@@ -87,13 +87,13 @@ function contextBar(win, doc) {
       // A tab's container is immutable. Switch to the destination container
       // before navigating, leaving this document bound to its original Brand.
       if (!controller?.switchBrand(brand.uuid, { newTab: !existing })) {
-        throw new Error("Could not select the destination Brand");
+        throw new Error("Could not select the destination Profile");
       }
       if (existing) {
         browser.selectedTab = existing;
       }
       if (Number(browser.selectedTab.getAttribute("usercontextid")) !== brand.userContextId) {
-        throw new Error("Destination tab changed while switching Brands");
+        throw new Error("Destination tab changed while switching Profiles");
       }
       chrome.openTrustedLinkIn("about:preferences" + win.location.hash, "current", {
         userContextId: brand.userContextId,

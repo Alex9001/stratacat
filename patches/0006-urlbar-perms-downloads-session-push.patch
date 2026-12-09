@@ -434,7 +434,7 @@
 +  try {
 +    return (
 +      !Services.prefs.getBoolPref("places.history.enabled", true) ||
-+      Services.prefs.getBoolPref("brandbrowser.guard_containers", false)
++      Services.prefs.getBoolPref("stratacat.guard_containers", false)
 +    );
 +  } catch (ex) {}
 +  return false;

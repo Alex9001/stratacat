@@ -1,0 +1,67 @@
+#aboutDialogContainer {
+  --about-link-color: #2f5578;
+  --about-link-hover-color: #183452;
+
+  box-sizing: border-box;
+  border-block-start: 2px solid #5e7aa6;
+  background-color: #f3f5fa;
+  color: #121524;
+}
+
+#rightBox {
+  background-size: 268px auto;
+  margin-inline: 30px;
+  padding-top: 74px;
+}
+
+#bottomBox {
+  background-color: #e6ebf5;
+  padding: 15px 10px;
+}
+
+#trademark {
+  margin: 8px 0 0;
+  text-align: center;
+}
+
+#aboutDialogContainer .text-link {
+  color: var(--about-link-color) !important;
+}
+
+#aboutDialogContainer .text-link:is(:hover, :focus-visible) {
+  color: var(--about-link-hover-color) !important;
+  text-decoration-thickness: 2px;
+}
+
+#aboutDialogContainer .text-link:focus-visible {
+  outline-color: currentColor;
+}
+
+@media (prefers-color-scheme: dark) {
+  #aboutDialogContainer {
+    --about-link-color: #a4d9f5;
+    --about-link-hover-color: #d6f1ff;
+
+    background-color: #0b0d17;
+    color: #f2f5ff;
+  }
+
+  #bottomBox {
+    background-color: #121626;
+  }
+}
+
+@media (prefers-contrast: more), (forced-colors: active) {
+  #aboutDialogContainer {
+    --about-link-color: LinkText;
+    --about-link-hover-color: LinkText;
+
+    border-block-start-color: CanvasText;
+  }
+
+  #aboutDialogContainer,
+  #bottomBox {
+    background-color: Canvas;
+    color: CanvasText;
+  }
+}

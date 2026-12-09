@@ -45,7 +45,7 @@
        return;
      }
  
-+    if (Services.prefs.getBoolPref("brandbrowser.guard_containers", false)) {
++    if (Services.prefs.getBoolPref("stratacat.guard_containers", false)) {
 +      this._resetDefaultState();
 +      if (error?.name != "NotFoundError") {
 +        Services.obs.notifyObservers(
@@ -227,7 +227,7 @@
      let data = JSON.parse(lazy.gTextDecoder.decode(bytes));
      if (data.version == 1) {
 -      this.resetDefault();
-+      if (Services.prefs.getBoolPref("brandbrowser.guard_containers", false)) {
++      if (Services.prefs.getBoolPref("stratacat.guard_containers", false)) {
 +        this._resetDefaultState();
 +      } else {
 +        this.resetDefault();
@@ -253,7 +253,7 @@
        let file = new lazy.FileUtils.File(this._path);
        if (!file.exists()) {
 -        this.resetDefault();
-+        if (Services.prefs.getBoolPref("brandbrowser.guard_containers", false)) {
++        if (Services.prefs.getBoolPref("stratacat.guard_containers", false)) {
 +          this._resetDefaultState();
 +        } else {
 +          this.resetDefault();

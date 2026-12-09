@@ -12,7 +12,7 @@ const BrandUnloaderLogic =
 
 const MEMORY_PRESSURE_TOPIC = "memory-pressure";
 const DEFAULT_INTERVAL_MS = 60000;
-const INTERVAL_PREF = "brandbrowser.unloader.interval_ms";
+const INTERVAL_PREF = "stratacat.unloader.interval_ms";
 const LARGE_UPLOAD_BYTES = 65536;
 
 function numberOrZero(value) {

@@ -180,7 +180,7 @@ async function readStreamFully(stream) {
     }
     output += chunk;
     if (output.length > 1024 * 1024) {
-      throw new Error("brandbrowser-agent produced too much output");
+      throw new Error("stratacat-agent produced too much output");
     }
   }
   return output;
@@ -189,7 +189,7 @@ async function readStreamFully(stream) {
 function parseStageOutput(output, fallbackPath) {
   const text = output.trim();
   if (!text) {
-    throw new Error("brandbrowser-agent stage-file produced no result");
+    throw new Error("stratacat-agent stage-file produced no result");
   }
   const lastLine = text.split(/\r?\n/u).filter(Boolean).at(-1);
   try {
@@ -199,6 +199,22 @@ function parseStageOutput(output, fallbackPath) {
     }
   } catch (ex) {}
   return { path: lastLine || fallbackPath };
+}
+
+function greBinaryFile(leafName) {
+  const binary = cloneFile(Services.dirsvc.get("GreBinD", Ci.nsIFile));
+  binary.append(leafName);
+  return binary;
+}
+
+function resolveAgentBinary() {
+  const windows = Services.appinfo.OS === "WINNT";
+  const primary = greBinaryFile(windows ? "stratacat-agent.exe" : "stratacat-agent");
+  if (primary.exists()) {
+    return primary;
+  }
+  const legacy = greBinaryFile(windows ? "brandbrowser-agent.exe" : "brandbrowser-agent");
+  return legacy.exists() ? legacy : primary;
 }
 
 export const BrandAgentFileBroker = {
@@ -235,15 +251,12 @@ export const BrandAgentFileBroker = {
   },
 
   agentBinaryFile() {
-    const override = Services.env.get("BRANDBROWSER_AGENT_BIN");
+    const override = Services.env.get("STRATACAT_AGENT_BIN") ||
+      Services.env.get("BRANDBROWSER_AGENT_BIN");
     if (override) {
       return new FileUtils.File(override);
     }
-    const binary = cloneFile(Services.dirsvc.get("GreBinD", Ci.nsIFile));
-    binary.append(
-      Services.appinfo.OS === "WINNT" ? "brandbrowser-agent.exe" : "brandbrowser-agent",
-    );
-    return binary;
+    return resolveAgentBinary();
   },
 
   async ensureSessionStaging(session) {
@@ -266,7 +279,7 @@ export const BrandAgentFileBroker = {
   async stageFile(session, candidatePath) {
     const binary = this.agentBinaryFile();
     if (!binary.exists() || !binary.isFile()) {
-      throw new Error(`Missing brandbrowser-agent binary: ${binary.path}`);
+      throw new Error(`Missing stratacat-agent binary: ${binary.path}`);
     }
     if (typeof candidatePath != "string" || !candidatePath) {
       throw new Error("file.stage requires a path");
@@ -299,7 +312,7 @@ export const BrandAgentFileBroker = {
       ]);
       const exitCode = typeof waitResult == "object" ? waitResult.exitCode : waitResult;
       if (exitCode !== 0 && exitCode !== undefined) {
-        throw new Error(`brandbrowser-agent stage-file exited with ${exitCode}`);
+        throw new Error(`stratacat-agent stage-file exited with ${exitCode}`);
       }
       const staged = parseStageOutput(output, candidatePath);
       const stagedPath = staged.staged_path ?? staged.stagedPath ?? staged.path;

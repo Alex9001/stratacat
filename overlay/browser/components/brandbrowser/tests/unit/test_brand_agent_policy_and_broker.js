@@ -217,7 +217,7 @@ function connectAgent(path) {
 
 add_task({ skip_if: () => Services.appinfo.OS !== "Linux" }, async function socketAuthControlLaneAndLivePref() {
   const server = brandModule("BrandAgentServer");
-  const enabled = "brandbrowser.agent.enabled";
+  const enabled = "stratacat.agent.enabled";
   const runtimeDir = await IOUtils.createUniqueDirectory(PathUtils.tempDir, "bb-test-", 0o700);
   const previousRuntime = Services.env.get("XDG_RUNTIME_DIR");
   const previousEnabled = Services.env.get("BRANDBROWSER_ENABLE_AGENT");
@@ -453,8 +453,8 @@ add_task(async function adoptLiveTabsAndReturnThemWithoutNavigation() {
   second.linkedBrowser.getBoundingClientRect = () => ({ width: 0, height: 0 });
   const privateTab = makeTab(3, "https://private.example", { privateBrowsingId: 1 });
   const ordinary = makeTab(4, "https://other.example", { userContextId: 0 });
-  await Assert.rejects(agent.toggleTabAgentShare(privateTab), /non-private Brand tab/);
-  await Assert.rejects(agent.toggleTabAgentShare(ordinary), /non-private Brand tab/);
+  await Assert.rejects(agent.toggleTabAgentShare(privateTab), /non-private Profile tab/);
+  await Assert.rejects(agent.toggleTabAgentShare(ordinary), /non-private Profile tab/);
   const disabled = await backend.saveBrand({ name: "Sharing disabled", agentAllowed: false });
   const disabledTab = makeTab(5, policyOrigin, { userContextId: disabled.userContextId });
   await Assert.rejects(agent.toggleTabAgentShare(disabledTab), /does not allow agent sharing/);

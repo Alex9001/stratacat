@@ -424,8 +424,8 @@ add_task(async function test_image_search_context_menu_toolbar_tabs_and_disabled
 
   try {
     // 1. Verify built-in Firefox Sidebar and Picture-in-Picture are locked disabled.
-    ok(Services.prefs.prefIsLocked("brandbrowser.sidebar.disabled"), "brandbrowser.sidebar.disabled is locked");
-    is(Services.prefs.getBoolPref("brandbrowser.sidebar.disabled"), true, "Firefox sidebar is disabled");
+    ok(Services.prefs.prefIsLocked("stratacat.sidebar.disabled"), "stratacat.sidebar.disabled is locked");
+    is(Services.prefs.getBoolPref("stratacat.sidebar.disabled"), true, "Firefox sidebar is disabled");
     ok(
       Services.prefs.prefIsLocked("media.videocontrols.picture-in-picture.enabled"),
       "Picture-in-Picture master pref is locked",
@@ -441,7 +441,7 @@ add_task(async function test_image_search_context_menu_toolbar_tabs_and_disabled
     }
 
     // 2. Verify tabs-on-bottom default and square zero-padding tab geometry.
-    is(Services.prefs.getBoolPref("brandbrowser.tabsOnBottom"), true, "tabsOnBottom defaults to true");
+    is(Services.prefs.getBoolPref("stratacat.tabsOnBottom"), true, "tabsOnBottom defaults to true");
     const navBarRect = document.getElementById("nav-bar").getBoundingClientRect();
     const tabsToolbarRect = document.getElementById("TabsToolbar").getBoundingClientRect();
     ok(
@@ -458,6 +458,12 @@ add_task(async function test_image_search_context_menu_toolbar_tabs_and_disabled
     is(tabsBeforeStyle.display, "none", "No hidden-button divider or left padding before leftmost tab");
     const tabsToolbarStyle = getComputedStyle(document.getElementById("TabsToolbar"));
     is(tabsToolbarStyle.boxShadow, "none", "TabsToolbar sits contained with no popping box-shadow");
+    const tabsToolbarClientHeight = document.getElementById("TabsToolbar").clientHeight;
+    const tabBgRect = tabBg.getBoundingClientRect();
+    ok(
+      tabBgRect.height >= tabsToolbarClientHeight - 2,
+      `Active tab fills TabsToolbar with no top or bottom leakage (tab height=${tabBgRect.height}, toolbar clientHeight=${tabsToolbarClientHeight})`,
+    );
     const visibleTabs = Array.from(gBrowser.tabs).filter(t => t.getAttribute("brand-hidden") !== "true");
     if (visibleTabs.length) {
       is(
@@ -489,27 +495,73 @@ add_task(async function test_image_search_context_menu_toolbar_tabs_and_disabled
     }
 
     // 3. Verify Search Bar placed in Bookmarks Toolbar is right-confined, bounded, and rectangular.
+    const personalToolbar = document.getElementById("PersonalToolbar");
+    const wasBookmarksCollapsed = personalToolbar?.collapsed ?? true;
     await SpecialPowers.pushPrefEnv({
       set: [["browser.toolbars.bookmarks.visibility", "always"]],
     });
+    CustomizableUI.setToolbarVisibility("PersonalToolbar", true);
     CustomizableUI.addWidgetToArea("search-container", CustomizableUI.AREA_BOOKMARKS);
     const searchContainer = document.getElementById("search-container");
     ok(
       searchContainer?.closest("#PersonalToolbar"),
       "Search container successfully placed in Bookmarks Toolbar",
     );
+    await BrowserTestUtils.waitForCondition(
+      () => !personalToolbar.collapsed && searchContainer.getBoundingClientRect().width >= 140,
+      "Bookmarks Toolbar is visible and search container is laid out",
+    );
     const searchStyle = getComputedStyle(searchContainer);
     is(searchStyle.flexGrow, "0", "Search container in Bookmarks Toolbar does not flex-grow");
     const maxW = parseFloat(searchStyle.maxWidth);
     ok(maxW > 0 && maxW <= 260, `Search container max-width is confined (${searchStyle.maxWidth})`);
-    const searchBox = searchContainer.querySelector("#searchbar, #searchbar-new .urlbar-background, .urlbar-background");
+    const isNewSearchWidget = Services.prefs.getBoolPref("browser.search.widget.new", false);
+    const activeSearch = isNewSearchWidget
+      ? searchContainer.querySelector("#searchbar-new")
+      : searchContainer.querySelector("#searchbar");
+    ok(activeSearch, "Active search bar widget exists");
+    const searchBox = isNewSearchWidget
+      ? activeSearch.querySelector(".urlbar-background")
+      : activeSearch;
     if (searchBox) {
       is(getComputedStyle(searchBox).borderTopLeftRadius, "0px", "Search bar has square corners (0px)");
+    }
+    const engineButton = isNewSearchWidget
+      ? activeSearch.querySelector(".searchmode-switcher")
+      : activeSearch.querySelector(".searchbar-search-button");
+    const searchText = isNewSearchWidget
+      ? activeSearch.querySelector(".urlbar-input")
+      : activeSearch.querySelector(".searchbar-textbox");
+    ok(engineButton, "Search picker button exists");
+    ok(searchText, "Search box text field exists");
+    const engineRect = engineButton.getBoundingClientRect();
+    const searchTextRect = searchText.getBoundingClientRect();
+    ok(engineRect.width > 0 && searchTextRect.width > 0, `Search box controls have positive width (button=${engineRect.width}, text=${searchTextRect.width})`);
+    ok(
+      engineRect.left >= searchTextRect.right - 2,
+      `Search picker dropdown is ordered to the right of the search box (button left=${engineRect.left}, text right=${searchTextRect.right})`,
+    );
+    const urlbarInputBox = document.querySelector("#urlbar .urlbar-input-box");
+    const pageActionButtons = document.getElementById("page-action-buttons");
+    if (urlbarInputBox && pageActionButtons) {
+      ok(
+        urlbarInputBox.getBoundingClientRect().right <= pageActionButtons.getBoundingClientRect().left + 2,
+        "Main #urlbar input box stays left of #page-action-buttons",
+      );
+    }
+    if (wasBookmarksCollapsed) {
+      CustomizableUI.setToolbarVisibility("PersonalToolbar", false);
     }
 
     // 4. Verify right-click Image Search context menu (single service -> direct item; 2+ -> submenu).
     imageSearch.resetDefaults();
     await switchToBrand(a);
+    const contextIcons = document.getElementById("userContext-icons");
+    ok(contextIcons, "#userContext-icons is present");
+    const monogram = contextIcons.textContent.replace(/\s+/g, "");
+    ok(monogram.length > 0 && monogram.length < a.name.replace(/\s+/g, "").length, `userContext-icons shows a compact monogram (${monogram})`);
+    ok(!monogram.includes(a.name.replace(/\s+/g, "")), "userContext-icons does not show the full profile name");
+    is(contextIcons.getAttribute("tooltiptext"), a.name, "userContext-icons tooltiptext is the full profile name");
     const pageUrl = `${srv.baseUrl}/page`;
     const tab = brandTab(a, pageUrl);
     gBrowser.selectedTab = tab;
@@ -555,6 +607,23 @@ add_task(async function test_image_search_context_menu_toolbar_tabs_and_disabled
     ok(subItems.includes("Yandex Images"), "Submenu includes Yandex Images");
     is(subItems.length, 3, "Submenu includes the 2 enabled services plus 'Search with All'");
     await closeContextMenu(menu);
+
+    await BrowserTestUtils.withNewTab({ gBrowser, url: "about:preferences#home" }, async browser => {
+      await BrowserTestUtils.waitForCondition(
+        () => browser.contentDocument?.getElementById("browserRestoreSession") &&
+          browser.contentDocument.getElementById("alwaysCheckDefault"),
+        "Startup checkboxes are present in about:preferences#home",
+      );
+      const restore = browser.contentDocument.getElementById("browserRestoreSession");
+      const alwaysCheck = browser.contentDocument.getElementById("alwaysCheckDefault");
+      const restoreRect = restore.getBoundingClientRect();
+      const alwaysCheckRect = alwaysCheck.getBoundingClientRect();
+      ok(restoreRect.height > 0 && alwaysCheckRect.height > 0, "Startup checkboxes are visible");
+      ok(
+        alwaysCheckRect.top >= restoreRect.bottom,
+        `Startup checkboxes do not overlap (alwaysCheck top=${alwaysCheckRect.top}, restore bottom=${restoreRect.bottom})`,
+      );
+    });
 
     await BrowserTestUtils.removeTab(tab);
   } finally {

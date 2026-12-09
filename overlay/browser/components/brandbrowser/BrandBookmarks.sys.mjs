@@ -109,7 +109,7 @@ async function restoreNestedRoots(guid) {
 }
 
 async function ensureContainer() {
-  containerGuid = await ensureFolder(containerGuid, bookmarks.unfiledGuid, "Brand Accounts",
+  containerGuid = await ensureFolder(containerGuid, bookmarks.unfiledGuid, "Profile Bookmarks",
     async guid => {
       await BrandCatalog.setMeta(containerKey, guid);
       containerGuid = guid;
@@ -150,7 +150,7 @@ async function removeOwnedTree(root) {
     }
     if (parents.get(root) !== containerGuid || parents.get(containerGuid) !== bookmarks.unfiledGuid ||
         containsOwnedFolder(root) || (guid !== root && !isUnder(current.parentGuid, root))) {
-      throw new Error("Brand bookmark membership changed during deletion");
+      throw new Error("Profile bookmark membership changed during deletion");
     }
     await bookmarks.remove(guid, { preventRemovalOfNonEmptyFolders: true });
   }
@@ -563,7 +563,7 @@ export const BrandBookmarks = {
         await restoreNestedRoots(guid);
         if (PlacesUtils.isRootItem(guid) || parents.get(guid) !== containerGuid ||
             parents.get(containerGuid) !== bookmarks.unfiledGuid || containsOwnedFolder(guid)) {
-          throw new Error("Cannot safely remove the Brand bookmark folder");
+          throw new Error("Cannot safely remove the Profile bookmark folder");
         }
         await removeOwnedTree(guid);
       }

@@ -32,7 +32,7 @@ type Target struct {
 func (target Target) Resolve() (Discovery, error) {
 	socket := target.Socket
 	if socket == "" && target.Profile == "" {
-		socket = os.Getenv("BRANDBROWSER_AGENT_SOCK")
+		socket = AgentSocketEnv()
 	}
 	if socket != "" {
 		path, err := filepath.Abs(socket)
@@ -61,14 +61,23 @@ func (target Target) Resolve() (Discovery, error) {
 	switch len(matches) {
 	case 0:
 		if target.Profile != "" {
-			return Discovery{}, fmt.Errorf("no live Brand Browser agent for profile %q", target.Profile)
+			return Discovery{}, fmt.Errorf("no live Stratacat agent for profile %q", target.Profile)
 		}
-		return Discovery{}, errors.New("no live Brand Browser agent sockets found")
+		return Discovery{}, errors.New("no live Stratacat agent sockets found")
 	case 1:
 		return matches[0], nil
 	default:
-		return Discovery{}, errors.New("multiple live Brand Browser agent sockets match; use --profile or --socket")
+		return Discovery{}, errors.New("multiple live Stratacat agent sockets match; use --profile or --socket")
 	}
+}
+
+// AgentSocketEnv returns STRATACAT_AGENT_SOCK, or BRANDBROWSER_AGENT_SOCK when
+// the Stratacat variable is unset or empty.
+func AgentSocketEnv() string {
+	if value := os.Getenv("STRATACAT_AGENT_SOCK"); value != "" {
+		return value
+	}
+	return os.Getenv("BRANDBROWSER_AGENT_SOCK")
 }
 
 // Discover ignores stale and untrusted records and returns each socket once.

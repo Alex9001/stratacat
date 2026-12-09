@@ -269,7 +269,7 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
-	writeJSON(w, http.StatusOK, HealthResponse{OK: true, Service: "brandbrowser-vpn-bridge", Version: s.cfg.Version})
+	writeJSON(w, http.StatusOK, HealthResponse{OK: true, Service: "stratacat-vpn-bridge", Version: s.cfg.Version})
 }
 
 func (s *Server) handleTunnels(w http.ResponseWriter, r *http.Request) {

@@ -1,7 +1,7 @@
 [DEFAULT]
 head = "head.js"
 firefox-appdir = "browser"
-brand-browser-appdir = "browser"
+stratacat-appdir = "browser"
 
 ["test_backend_adapter.js"]
 ["test_catalog_lifecycle.js"]

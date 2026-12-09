@@ -430,15 +430,64 @@ add_task(async function test_shared_tab_optimal_browsing_and_chrome_defaults() {
     form.append(card);
   });
 
-  const shareButton = document.getElementById("brandbrowser-agent-share-button");
-  Assert.ok(
-    shareButton && !shareButton.hidden,
-    "The one-click share button is available for the selected Brand tab",
+  Assert.equal(
+    document.getElementById("brandbrowser-agent-share-button"),
+    null,
+    "The page-action share button is removed",
   );
-  shareButton.click();
+  Assert.equal(
+    document.querySelector("#page-action-buttons #brandbrowser-agent-share-button"),
+    null,
+    "The share button is not mounted in #page-action-buttons",
+  );
+  is(
+    Services.prefs.getBoolPref("stratacat.agent.enabled", true),
+    false,
+    "stratacat.agent.enabled defaults to false",
+  );
+  ok(
+    !Services.prefs.prefIsLocked("stratacat.agent.enabled"),
+    "stratacat.agent.enabled remains user-configurable",
+  );
+
+  const openTabContextMenu = async tab => {
+    const menu = document.getElementById("tabContextMenu");
+    const shown = BrowserTestUtils.waitForEvent(menu, "popupshown");
+    EventUtils.synthesizeMouseAtCenter(tab, { type: "contextmenu", button: 2 });
+    await shown;
+    return menu;
+  };
+  const closeTabContextMenu = async menu => {
+    if (menu.state !== "open" && menu.state !== "showing") {
+      return;
+    }
+    const hidden = BrowserTestUtils.waitForEvent(menu, "popuphidden");
+    menu.hidePopup();
+    await hidden;
+  };
+  const shareFromTabMenu = async () => {
+    const menu = await openTabContextMenu(userTab);
+    const shareItem = document.getElementById("brandbrowser-tab-agent-share");
+    Assert.ok(shareItem, "The tab context menu includes #brandbrowser-tab-agent-share");
+    ok(!shareItem.hidden, "The tab share command is visible when agentAllowed is enabled");
+    shareItem.doCommand();
+    await closeTabContextMenu(menu);
+  };
+
+  await shareFromTabMenu();
   await BrowserTestUtils.waitForCondition(
     () => userTab.getAttribute("brand-agent-state") === "shared",
-    "One click marks the user tab as shared",
+    "The tab context menu shares the user tab",
+  );
+  await shareFromTabMenu();
+  await BrowserTestUtils.waitForCondition(
+    () => userTab.getAttribute("brand-agent-state") !== "shared",
+    "The tab context menu revokes the shared user tab",
+  );
+  await shareFromTabMenu();
+  await BrowserTestUtils.waitForCondition(
+    () => userTab.getAttribute("brand-agent-state") === "shared",
+    "The tab context menu shares the user tab again",
   );
 
   const session = await manager.dispatch("session.start", {
@@ -554,4 +603,15 @@ add_task(async function test_shared_tab_optimal_browsing_and_chrome_defaults() {
     ok(stopped.ok, "The agent session stopped cleanly");
   }
   ok(userTab.isConnected, "Stopping the session leaves the released user tab open");
+
+  await catalog.setBrandAgentPolicy(brand.uuid, { agentAllowed: false });
+  await BrowserTestUtils.waitForCondition(
+    () => controller.brandsByUuid.get(brand.uuid)?.agentAllowed === false,
+    "Controller reflected agentAllowed=false update",
+  );
+  const hiddenMenu = await openTabContextMenu(userTab);
+  const hiddenShare = document.getElementById("brandbrowser-tab-agent-share");
+  Assert.ok(hiddenShare, "The tab share command stays in the menu when the agent is disallowed");
+  ok(hiddenShare.hidden, "The tab share command stays hidden when agentAllowed is false");
+  await closeTabContextMenu(hiddenMenu);
 });

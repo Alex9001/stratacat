@@ -31,8 +31,8 @@ index 0000000..21b463e
 +namespace {
 +
 +using PrivacyMap = nsTHashMap<uint32_t, BrandPrivacyFlags>;
-+constexpr char kOverrides[] = "brandbrowser.privacy.overrides";
-+constexpr char kParts[] = "brandbrowser.privacy.overrideParts";
++constexpr char kOverrides[] = "stratacat.privacy.overrides";
++constexpr char kParts[] = "stratacat.privacy.overrideParts";
 +static StaticDataMutex<Maybe<PrivacyMap>> sBrandSettings("BrandPrivacyPolicy");
 +static Atomic<bool, Relaxed> sBrandInitQueued(false);
 +static Atomic<bool, Relaxed> sNativeGeoDisabled(false);
@@ -151,9 +151,9 @@ index 0000000..21b463e
 +
 +void ReadNativeGates(const char*, void*) {
 +  sNativeGeoDisabled =
-+      Preferences::GetInt("brandbrowser.privacy.disabledGate.geoEnabled", 0) != 0;
++      Preferences::GetInt("stratacat.privacy.disabledGate.geoEnabled", 0) != 0;
 +  sNativeScreenLockDisabled =
-+      Preferences::GetInt("brandbrowser.privacy.disabledGate.screenWakeLock", 0) != 0;
++      Preferences::GetInt("stratacat.privacy.disabledGate.screenWakeLock", 0) != 0;
 +}
 +
 +void ReadBrandOverrides(const char*, void*) {
@@ -202,9 +202,9 @@ index 0000000..21b463e
 +  if (!sObservingBrandPrivacy) {
 +    sObservingBrandPrivacy = true;
 +    Preferences::RegisterCallback(
-+        ReadNativeGates, "brandbrowser.privacy.disabledGate.geoEnabled");
++        ReadNativeGates, "stratacat.privacy.disabledGate.geoEnabled");
 +    Preferences::RegisterCallbackAndCall(
-+        ReadNativeGates, "brandbrowser.privacy.disabledGate.screenWakeLock");
++        ReadNativeGates, "stratacat.privacy.disabledGate.screenWakeLock");
 +    Preferences::RegisterCallback(ReadBrandOverrides, kParts);
 +    Preferences::RegisterCallbackAndCall(ReadBrandOverrides, kOverrides);
 +  }
@@ -883,7 +883,7 @@ index 9974c1a..166bf25 100644
    DebugOnly<nsresult> rv =
        prefBranch->AddObserver("dom.screenwakelock.enabled", this, true);
    MOZ_ASSERT(NS_SUCCEEDED(rv));
-+  rv = prefBranch->AddObserver("brandbrowser.privacy.", this, true);
++  rv = prefBranch->AddObserver("stratacat.privacy.", this, true);
 +  MOZ_ASSERT(NS_SUCCEEDED(rv));
  }
  
@@ -892,7 +892,7 @@ index 9974c1a..166bf25 100644
    if (nsCOMPtr<nsIPrefBranch> prefBranch =
            do_GetService(NS_PREFSERVICE_CONTRACTID)) {
      prefBranch->RemoveObserver("dom.screenwakelock.enabled", this);
-+    prefBranch->RemoveObserver("brandbrowser.privacy.", this);
++    prefBranch->RemoveObserver("stratacat.privacy.", this);
    }
  }
  
@@ -928,7 +928,7 @@ index f82d730..b1b2459 100644
  const kPrefSpoofEnglish = "privacy.spoof_english";
  const kTopicHttpOnModifyRequest = "http-on-modify-request";
  
-+const kBrandOverrides = "brandbrowser.privacy.overrides";
++const kBrandOverrides = "stratacat.privacy.overrides";
 +const kBrandPrivacyChanged = "brandbrowser-privacy-changed";
  const kPrefLetterboxing = "privacy.resistFingerprinting.letterboxing";
  const kPrefLetterboxingDimensions =

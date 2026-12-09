@@ -4,7 +4,7 @@
 
 import test from "node:test";
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 import vm from "node:vm";
 import { fileURLToPath } from "node:url";
@@ -125,6 +125,8 @@ class TestClassList {
 
   write(tokens) {
     this.element.className = [...tokens].join(" ");
+    // Per WHATWG DOMTokenList spec, add/remove always queue a class attribute mutation.
+    notifyDomMutation(this.element, "attributes", "class");
   }
 
   add(...names) {
@@ -224,14 +226,24 @@ class TestElement extends TestEventTarget {
   }
 
   set textContent(value) {
+    const next = String(value ?? "");
+    if (this.children.length === 0 && this.__textContent === next) {
+      return;
+    }
+    const removedChildren = this.children.length > 0;
     for (const child of this.children) {
       child.parentElement = null;
     }
     this.children = [];
-    this.__textContent = String(value ?? "");
+    this.__textContent = next;
+    if (removedChildren) {
+      notifyDomMutation(this, "childList");
+    }
+    notifyDomMutation(this, "characterData");
   }
 
   append(...nodes) {
+    let added = false;
     for (const node of nodes) {
       if (!node) {
         continue;
@@ -241,6 +253,10 @@ class TestElement extends TestEventTarget {
       }
       node.parentElement = this;
       this.children.push(node);
+      added = true;
+    }
+    if (added) {
+      notifyDomMutation(this, "childList");
     }
   }
 
@@ -266,12 +282,14 @@ class TestElement extends TestEventTarget {
   }
 
   remove() {
-    if (!this.parentElement) {
+    const parent = this.parentElement;
+    if (!parent) {
       return;
     }
-    const siblings = this.parentElement.children;
+    const siblings = parent.children;
     siblings.splice(siblings.indexOf(this), 1);
     this.parentElement = null;
+    notifyDomMutation(parent, "childList");
   }
 
   contains(node) {
@@ -294,7 +312,12 @@ class TestElement extends TestEventTarget {
   }
 
   setAttribute(name, value) {
-    this.attributes.set(name, String(value));
+    const next = String(value);
+    if (this.attributes.get(name) === next) {
+      return;
+    }
+    this.attributes.set(name, next);
+    notifyDomMutation(this, "attributes", name);
   }
 
   getAttribute(name) {
@@ -306,7 +329,11 @@ class TestElement extends TestEventTarget {
   }
 
   removeAttribute(name) {
+    if (!this.attributes.has(name)) {
+      return;
+    }
     this.attributes.delete(name);
+    notifyDomMutation(this, "attributes", name);
   }
 
   toggleAttribute(name, force) {
@@ -401,9 +428,86 @@ class TestDocument extends TestEventTarget {
   }
 }
 
+const liveMutationObservers = new Set();
+let mutationFlushScheduled = false;
+
+function scheduleMutationDelivery() {
+  if (mutationFlushScheduled) {
+    return;
+  }
+  mutationFlushScheduled = true;
+  queueMicrotask(() => {
+    mutationFlushScheduled = false;
+    for (const observer of [...liveMutationObservers]) {
+      if (!observer.records.length) {
+        continue;
+      }
+      const records = observer.records.splice(0, observer.records.length);
+      observer.callback(records, observer);
+    }
+  });
+}
+
+function mutationRecordMatches(spec, target, type, attributeName) {
+  const { target: root, options } = spec;
+  if (type === "attributes") {
+    if (!options.attributes) {
+      return false;
+    }
+    if (options.attributeFilter && !options.attributeFilter.includes(attributeName)) {
+      return false;
+    }
+  } else if (type === "characterData") {
+    if (!options.characterData) {
+      return false;
+    }
+  } else if (!options.childList) {
+    return false;
+  }
+  if (root === target) {
+    return true;
+  }
+  return Boolean(options.subtree && root.contains?.(target));
+}
+
+function notifyDomMutation(target, type, attributeName) {
+  let queued = false;
+  for (const observer of liveMutationObservers) {
+    for (const spec of observer.observing) {
+      if (!mutationRecordMatches(spec, target, type, attributeName)) {
+        continue;
+      }
+      observer.records.push({ type, target, attributeName });
+      queued = true;
+    }
+  }
+  if (queued) {
+    scheduleMutationDelivery();
+  }
+}
+
 class TestMutationObserver {
-  observe() {}
-  disconnect() {}
+  constructor(callback) {
+    this.callback = callback;
+    this.records = [];
+    this.observing = [];
+    liveMutationObservers.add(this);
+  }
+
+  observe(target, options = {}) {
+    this.observing.push({ target, options });
+  }
+
+  disconnect() {
+    this.observing = [];
+    this.records = [];
+    liveMutationObservers.delete(this);
+  }
+
+  takeRecords() {
+    const records = this.records.splice(0, this.records.length);
+    return records;
+  }
 }
 
 let nextPanelId = 1;
@@ -556,6 +660,17 @@ function createBrowserWindow({ shareControls = false } = {}) {
   contentBox.id = "tabbrowser-tabbox";
   browserBox.append(contentBox);
   window.document.body.append(browserBox, toolbox);
+  const userContextIcons = window.document.createXULElement("hbox");
+  userContextIcons.id = "userContext-icons";
+  userContextIcons.hidden = true;
+  const userContextIndicator = window.document.createXULElement("image");
+  userContextIndicator.id = "userContext-indicator";
+  const userContextLabel = window.document.createXULElement("label");
+  userContextLabel.id = "userContext-label";
+  userContextLabel.textContent = "Alpha";
+  userContextIcons.setAttribute("tooltiptext", "Alpha");
+  userContextIcons.append(userContextIndicator, userContextLabel);
+  toolbox.append(userContextIcons);
   if (shareControls) {
     const pageActions = window.document.createXULElement("hbox");
     pageActions.id = "page-action-buttons";
@@ -716,7 +831,7 @@ function createSessionStore() {
 function installTestGlobals() {
   const windows = [];
   const observerListeners = new Map();
-  const prefValues = new Map([["extensions.activeThemeID", "cyber-brand@cyberbrand.net"]]);
+  const prefValues = new Map([["extensions.activeThemeID", "default-theme@mozilla.org"]]);
   const prefObservers = [];
   const notifyPrefObservers = name => {
     for (const { observed, observer } of [...prefObservers]) {
@@ -959,11 +1074,13 @@ test("the pinned rail starts with brand buttons and no heading", async t => {
   assert.doesNotMatch(section.textContent, /◆/);
 });
 
-test("agent status updates, page action, and tab context menu share and highlight the intended tab", async t => {
+test("agent status updates and the tab context menu shares the intended tab when agents are allowed", async t => {
   const states = new Map();
   const toggles = [];
   const switches = [];
+  const brands = baseBrands().map(brand => ({ ...brand, agentAllowed: true }));
   const { backend, browser, controller, window } = await setupController({
+    brands,
     shareControls: true,
     backendOverrides: {
       getTabAgentState: tab => states.get(tab) ?? null,
@@ -976,38 +1093,43 @@ test("agent status updates, page action, and tab context menu share and highligh
   });
   t.after(() => controller.destroy());
   const { document } = window;
-  const button = document.getElementById("brandbrowser-agent-share-button");
+  assert.equal(document.getElementById("brandbrowser-agent-share-button"), null);
   const item = document.getElementById("brandbrowser-tab-agent-share");
-  assert.equal(button.parentElement.id, "page-action-buttons");
   assert.equal(item.parentElement.id, "tabContextMenu");
   assert.deepEqual(switches, [[window, "brand-a"]]);
 
   const tab = browser.selectedTab;
-  assert.equal(button.hidden, false);
-  assert.equal(button.getAttribute("aria-pressed"), "false");
-  assert.equal(button.getAttribute("data-l10n-id"), "brandbrowser-agent-share-button");
-  button.click();
+  const menu = item.parentElement;
+  window.TabContextMenu = { contextTab: tab };
+  menu.dispatchEvent(new TestEvent("popupshowing"));
+  menu.state = "open";
+  assert.equal(item.hidden, false);
+  assert.equal(item.getAttribute("checked"), "false");
+  assert.equal(item.getAttribute("data-l10n-id"), "brandbrowser-agent-share-menu");
+  item.dispatchEvent(new TestEvent("command"));
   await flushMicrotasks();
   assert.deepEqual(toggles, [tab]);
   assert.equal(tab.getAttribute("brand-agent-state"), "shared");
-  assert.equal(button.getAttribute("aria-pressed"), "true");
-  assert.equal(button.getAttribute("brand-agent-state"), "shared");
+  menu.dispatchEvent(new TestEvent("popupshowing"));
+  assert.equal(item.getAttribute("checked"), "true");
+  assert.equal(item.getAttribute("brand-agent-state"), "shared");
 
   states.set(tab, "active");
   backend.notify("status");
   flushAnimationFrames(window);
   assert.equal(tab.getAttribute("brand-agent-state"), "active");
-  assert.equal(button.getAttribute("brand-agent-state"), "active");
-  button.click();
+  assert.equal(item.getAttribute("brand-agent-state"), "active");
+  item.dispatchEvent(new TestEvent("command"));
   await flushMicrotasks();
   assert.deepEqual(toggles, [tab, tab]);
   assert.equal(tab.hasAttribute("brand-agent-state"), false);
-  assert.equal(button.getAttribute("aria-pressed"), "false");
+  menu.dispatchEvent(new TestEvent("popupshowing"));
+  assert.equal(item.getAttribute("checked"), "false");
 
   const other = browser.addTrustedTab("about:blank", { userContextId: 1 });
   browser.tabContainer.dispatchEvent(new TestEvent("TabOpen", { target: other }));
-  const menu = item.parentElement;
   window.TabContextMenu = { contextTab: other };
+  menu.state = "closed";
   menu.dispatchEvent(new TestEvent("popupshowing"));
   menu.state = "open";
   assert.equal(item.getAttribute("checked"), "false");
@@ -1037,9 +1159,10 @@ test("agent status updates, page action, and tab context menu share and highligh
 
   browser.selectedTab = other;
   states.set(other, "handoff");
+  menu.state = "open";
   browser.tabContainer.dispatchEvent(new TestEvent("TabSelect", { target: other }));
   assert.equal(other.getAttribute("brand-agent-state"), "handoff");
-  assert.equal(button.getAttribute("brand-agent-state"), "handoff");
+  assert.equal(item.getAttribute("brand-agent-state"), "handoff");
 
   const unbranded = browser.addTrustedTab("about:blank");
   window.TabContextMenu.contextTab = unbranded;
@@ -1047,9 +1170,11 @@ test("agent status updates, page action, and tab context menu share and highligh
   assert.equal(item.hidden, true);
   menu.dispatchEvent(new TestEvent("popuphidden"));
   other.linkedBrowser.browsingContext = { originAttributes: { privateBrowsingId: 1 } };
+  window.TabContextMenu.contextTab = other;
   backend.notify("status");
   flushAnimationFrames(window);
-  assert.equal(button.hidden, true);
+  menu.dispatchEvent(new TestEvent("popupshowing"));
+  assert.equal(item.hidden, true);
   assert.equal(other.hasAttribute("brand-agent-state"), false);
 
   controller.switchBrand("brand-b");
@@ -1060,9 +1185,138 @@ test("agent status updates, page action, and tab context menu share and highligh
   flushAnimationFrames(window);
   assert.equal(browser.selectedTab.getAttribute("brand-agent-state"), "shared");
   controller.destroy();
-  assert.equal(document.getElementById(button.id), null);
+  assert.equal(document.getElementById("brandbrowser-agent-share-button"), null);
   assert.equal(document.getElementById(item.id), null);
   assert.ok(browser.tabs.every(liveTab => !liveTab.hasAttribute("brand-agent-state")));
+});
+
+test("tab agent share stays hidden unless the profile allows agents or sharing is already active", async t => {
+  const states = new Map();
+  const toggles = [];
+  const { browser, controller, window } = await setupController({
+    shareControls: true,
+    backendOverrides: {
+      getTabAgentState: tab => states.get(tab) ?? null,
+      async toggleTabAgentShare(tab) {
+        toggles.push(tab);
+        states.set(tab, states.get(tab) ? null : "shared");
+      },
+    },
+  });
+  t.after(() => controller.destroy());
+  const { document } = window;
+  assert.equal(document.getElementById("brandbrowser-agent-share-button"), null);
+  const item = document.getElementById("brandbrowser-tab-agent-share");
+  const menu = item.parentElement;
+  const tab = browser.selectedTab;
+  window.TabContextMenu = { contextTab: tab };
+  menu.dispatchEvent(new TestEvent("popupshowing"));
+  assert.equal(item.hidden, true, "agent access defaults off");
+
+  for (const state of ["active", "paused", "handoff", "shared"]) {
+    states.set(tab, state);
+    menu.dispatchEvent(new TestEvent("popupshowing"));
+    assert.equal(item.hidden, false, state);
+    assert.equal(tab.getAttribute("brand-agent-state"), state);
+    assert.equal(item.getAttribute("checked"), "true");
+  }
+
+  item.dispatchEvent(new TestEvent("command"));
+  await flushMicrotasks();
+  assert.deepEqual(toggles, [tab]);
+  menu.dispatchEvent(new TestEvent("popupshowing"));
+  assert.equal(item.hidden, true, "revoking the last share hides the menu again");
+  assert.equal(tab.hasAttribute("brand-agent-state"), false);
+
+  controller.activeBrand.agentAllowed = true;
+  menu.dispatchEvent(new TestEvent("popupshowing"));
+  assert.equal(item.hidden, false, "agentAllowed shows the menu before a tab is shared");
+  assert.equal(item.getAttribute("checked"), "false");
+});
+
+test("address bar profile chip shows a monogram or a 16px logo and keeps the full name on hover", async t => {
+  const { browser, controller, window } = await setupController();
+  t.after(() => controller.destroy());
+  const { document } = window;
+  const icons = document.getElementById("userContext-icons");
+  const label = document.getElementById("userContext-label");
+  const indicator = document.getElementById("userContext-indicator");
+  assert.equal(icons.hidden, false);
+  assert.equal(icons.getAttribute("data-stratacat-profile"), "monogram");
+  assert.equal(icons.getAttribute("tooltiptext"), "Alpha");
+  assert.equal(label.hidden, false);
+  assert.equal(label.textContent, "A");
+  assert.equal(label.getAttribute("value"), "A");
+  assert.equal(label.classList.contains("stratacat-profile-monogram"), true);
+  assert.equal(indicator.hidden, true);
+  assert.equal(indicator.classList.contains("stratacat-profile-logo"), false);
+
+  controller.activeBrand.name = "Delta Bravo";
+  controller.renderChrome();
+  assert.equal(label.textContent, "DB");
+  assert.equal(icons.getAttribute("tooltiptext"), "Delta Bravo");
+
+  browser.tabContainer.addEventListener("TabSelect", () => {
+    label.textContent = "Delta Bravo";
+    label.setAttribute("value", "Delta Bravo");
+    icons.setAttribute("tooltiptext", "Delta Bravo");
+  });
+  browser.tabContainer.dispatchEvent(new TestEvent("TabSelect", { target: browser.selectedTab }));
+  await flushMicrotasks();
+  assert.equal(label.textContent, "DB");
+  assert.equal(label.getAttribute("value"), "DB");
+  assert.equal(icons.getAttribute("tooltiptext"), "Delta Bravo");
+
+  label.textContent = "Delta Bravo";
+  icons.setAttribute("tooltiptext", "not the profile");
+  await flushMicrotasks();
+  assert.equal(label.textContent, "DB", "tabbrowser text updates collapse back to the monogram");
+  assert.equal(icons.getAttribute("tooltiptext"), "Delta Bravo");
+
+  const avatar = "data:image/png;base64,iVBORw0KGgo=";
+  controller.activeBrand.avatar = avatar;
+  controller.renderChrome();
+  assert.equal(icons.getAttribute("data-stratacat-profile"), "logo");
+  assert.equal(label.hidden, true);
+  assert.equal(label.classList.contains("stratacat-profile-monogram"), false);
+  assert.equal(indicator.hidden, false);
+  assert.equal(indicator.classList.contains("stratacat-profile-logo"), true);
+  assert.equal(indicator.style.getPropertyValue("background-image"), `url("${avatar}")`);
+  assert.equal(indicator.style.getPropertyValue("list-style-image"), "none");
+  assert.equal(icons.getAttribute("tooltiptext"), "Delta Bravo");
+
+  indicator.setAttribute("src", "chrome://branding/content/icon32.png");
+  await flushMicrotasks();
+  assert.equal(indicator.hasAttribute("src"), false);
+  assert.equal(indicator.style.getPropertyValue("list-style-image"), "none");
+
+  delete controller.activeBrand.avatar;
+  controller.renderChrome();
+  assert.equal(icons.getAttribute("data-stratacat-profile"), "monogram");
+  assert.equal(label.hidden, false);
+  assert.equal(label.textContent, "DB");
+  assert.equal(indicator.hidden, true);
+  assert.equal(indicator.classList.contains("stratacat-profile-logo"), false);
+  assert.equal(indicator.style.getPropertyValue("background-image"), "");
+
+  // Verify DOMTokenList mutations settle without looping in microtasks.
+  let syncCount = 0;
+  const origSync = controller.syncUserContextIndicator.bind(controller);
+  controller.syncUserContextIndicator = () => {
+    syncCount++;
+    return origSync();
+  };
+  label.textContent = "Delta Bravo";
+  for (let i = 0; i < 6; i++) {
+    await flushMicrotasks();
+  }
+  assert.equal(syncCount, 1, "MutationObserver sync settles in a single pass");
+  assert.equal(label.textContent, "DB");
+
+  controller.destroy();
+  assert.equal(icons.hasAttribute("data-stratacat-profile"), false);
+  assert.equal(label.classList.contains("stratacat-profile-monogram"), false);
+  assert.equal(indicator.classList.contains("stratacat-profile-logo"), false);
 });
 
 test("small MIME form POSTs protect tabs as active fetches without showing an upload badge", () => {
@@ -1511,6 +1765,10 @@ test("active brand tint tracks brand switches and theme preference changes", asy
     assert.equal(root.hasAttribute("brandbrowser-tint-chrome"), true, theme);
   }
 
+  services.prefs.setStringPref("extensions.activeThemeID", "cyber-brand@cyberbrand.net");
+  assert.equal(root.hasAttribute("brandbrowser-tint-chrome"), false, "CYBER BRAND Studio is not tintable");
+  assert.doesNotMatch(readFileSync(CONTROLLER_PATH, "utf8"), /cyber-brand@cyberbrand\.net/);
+
   controller.destroy();
   assert.equal(services.prefs.observerCount(), 0);
   assert.equal(root.hasAttribute("brandbrowser-tint-chrome"), false);
@@ -1798,7 +2056,7 @@ test("Brand Browser chrome uses sidebar theme tokens, tinting, and hidden stock 
   assert.match(forcedColors, /#urlbar-background\s*\{\s*background-color:\s*Field\s*!important;\s*background-image:\s*none\s*!important;\s*color:\s*FieldText;/);
   assert.doesNotMatch(css, /inset 0 -2px var\(--brandbrowser-accent\)/);
 
-  const bottomTabsRule = extractRuleBody(/@media -moz-pref\('brandbrowser\.tabsOnBottom'\)\s*\{/);
+  const bottomTabsRule = extractRuleBody(/@media -moz-pref\('stratacat\.tabsOnBottom'\)\s*\{/);
   for (const [selector, order] of [
     ["#toolbar-menubar", 0],
     ["#nav-bar", 1],
@@ -1892,7 +2150,6 @@ test("chrome surfaces are rectangular and the bottom tab bar stays flush", () =>
     ".toolbarbutton-1 > .toolbarbutton-icon,",
     ".toolbarbutton-1 > .toolbarbutton-badge-stack,",
     "#PersonalToolbar .bookmark-item,",
-    "#brandbrowser-agent-share-button,",
     ".tab-close-button,",
     ".tab-audio-button,",
     "panel,",
@@ -1930,7 +2187,28 @@ test("chrome surfaces are rectangular and the bottom tab bar stays flush", () =>
     css,
     /#TabsToolbar,\s*#TabsToolbar > \.toolbar-items,\s*#TabsToolbar-customization-target,\s*#tabbrowser-tabs\[orient='horizontal'\],\s*#tabbrowser-arrowscrollbox\s*\{[^}]*padding-inline:\s*0 !important;[^}]*margin-inline:\s*0 !important;[^}]*border-inline:\s*0 !important;/
   );
-  assert.match(css, /@media -moz-pref\('brandbrowser\.tabsOnBottom'\)\s*\{[\s\S]*#TabsToolbar > \.titlebar-spacer\s*\{\s*display:\s*none !important;/);
+  assert.match(css, /@media -moz-pref\('stratacat\.tabsOnBottom'\)\s*\{[\s\S]*#TabsToolbar > \.titlebar-spacer\s*\{\s*display:\s*none !important;/);
+  assert.doesNotMatch(css, /#brandbrowser-agent-share-button/);
+  assert.doesNotMatch(css, /brandbrowser\.tabsOnBottom/);
+  assert.match(
+    css,
+    /:root,\s*#TabsToolbar,\s*#tabbrowser-tabs\[orient='horizontal'\]\s*\{[^}]*--tab-block-margin:\s*0px !important;[^}]*--tabstrip-min-height:\s*var\(--tab-min-height,\s*29px\) !important;[^}]*--tab-overflow-clip-margin:\s*0px !important;/
+  );
+  assert.match(
+    css,
+    /#TabsToolbar,\s*#TabsToolbar > \.toolbar-items,\s*#TabsToolbar-customization-target,\s*#tabbrowser-tabs\[orient='horizontal'\],\s*#tabbrowser-arrowscrollbox,\s*#tabbrowser-arrowscrollbox::part\(scrollbox\)\s*\{[^}]*align-items:\s*stretch !important;/
+  );
+  assert.match(
+    css,
+    /#tabbrowser-tabs \.tabbrowser-tab,\s*#tabbrowser-tabs \.tab-stack,\s*#tabbrowser-tabs \.tab-background,\s*#tabbrowser-tabs \.tab-content\s*\{[^}]*align-self:\s*stretch !important;[^}]*height:\s*100% !important;[^}]*padding-block:\s*0 !important;[^}]*margin-block:\s*0 !important;/
+  );
+  assert.match(
+    css,
+    /#tabbrowser-tabs \.tab-background\s*\{[^}]*min-height:\s*var\(--tab-min-height,\s*29px\) !important;/
+  );
+  assert.match(css, /#userContext-label\.stratacat-profile-monogram\s*\{[^}]*height:\s*16px;[^}]*min-width:\s*16px;[^}]*border-radius:\s*0;/);
+  assert.match(css, /#userContext-indicator\.stratacat-profile-logo\s*\{[^}]*width:\s*16px;[^}]*height:\s*16px;[^}]*border-radius:\s*0;[^}]*list-style-image:\s*none !important;/);
+  assert.match(css, /#userContext-icons\[data-stratacat-profile="logo"\] > #userContext-label,\s*#userContext-icons\[data-stratacat-profile="monogram"\] > #userContext-indicator\s*\{\s*display:\s*none !important;/);
   assert.match(
     css,
     /#tabbrowser-tabs\[orient='horizontal'\] \.tabbrowser-tab:not\(\[brand-hidden='true'\]\) ~ \.tabbrowser-tab:not\(\[brand-hidden='true'\]\) > \.tab-stack > \.tab-background\s*\{\s*border-inline-start:\s*1px solid color-mix\(in srgb, currentColor 14%, transparent\) !important;/
@@ -1959,6 +2237,17 @@ test("the bookmarks toolbar gives the search bar a bounded width at the end", ()
   ]) {
     assert.ok(searchRule.includes(declaration), declaration);
   }
+  assert.match(css, /#searchbar > \.searchbar-search-button\s*\{\s*order:\s*3 !important;\s*\}/);
+  assert.match(css, /#searchbar > \.searchbar-textbox\s*\{\s*order:\s*1 !important;\s*padding-inline-start:\s*6px !important;\s*\}/);
+  assert.match(css, /#searchbar > \.search-go-container\s*\{\s*order:\s*2 !important;\s*\}/);
+  assert.match(
+    css,
+    /#searchbar-new > \.urlbar-input-container > \.searchmode-switcher\s*\{\s*order:\s*10 !important;\s*margin-inline-start:\s*4px !important;\s*margin-inline-end:\s*0 !important;\s*\}/
+  );
+  assert.match(css, /#searchbar-new > \.urlbar-input-container > \.urlbar-input-box\s*\{\s*order:\s*1 !important;\s*padding-inline-start:\s*6px !important;\s*\}/);
+  assert.match(css, /#searchbar-new > \.urlbar-input-container > \.urlbar-go-button\s*\{\s*order:\s*5 !important;\s*\}/);
+  assert.doesNotMatch(css, /^\.urlbar-input-box\s*\{/m);
+  assert.doesNotMatch(css, /^\.urlbar-go-button\s*\{/m);
 });
 
 test("tabs are square and stock sidebar and Picture-in-Picture controls are hidden", () => {
@@ -1984,9 +2273,10 @@ test("tabs are square and stock sidebar and Picture-in-Picture controls are hidd
 });
 
 test("local address bar suggestions are configurable and Places history stays locked off", () => {
-  const branding = readFileSync(path.join(
-    CONTENT_DIR, "../../../branding/brandbrowser/pref/firefox-branding.js"
-  ), "utf8");
+  const stratacatBranding = path.join(CONTENT_DIR, "../../../branding/stratacat/pref/firefox-branding.js");
+  const brandbrowserBranding = path.join(CONTENT_DIR, "../../../branding/brandbrowser/pref/firefox-branding.js");
+  const brandingPath = existsSync(stratacatBranding) ? stratacatBranding : brandbrowserBranding;
+  const branding = readFileSync(brandingPath, "utf8");
   const glue = readFileSync(path.join(CONTENT_DIR, "../BrandBrowserGlue.sys.mjs"), "utf8");
   const defaults = new Map();
   vm.runInNewContext(branding, { pref: (name, value) => defaults.set(name, value) });
@@ -1994,7 +2284,7 @@ test("local address bar suggestions are configurable and Places history stays lo
   assert.ok(lockSource);
   const locks = vm.runInNewContext(`(${lockSource})`);
 
-  assert.equal(defaults.get("brandbrowser.tabsOnBottom"), true);
+  assert.equal(defaults.get("stratacat.tabsOnBottom"), true);
   const enabled = [
     "browser.search.suggest.enabled",
     "browser.search.visualSearch.featureGate",
@@ -2025,7 +2315,7 @@ test("local address bar suggestions are configurable and Places history stays lo
 
   for (const [pref, value] of [
     ["places.history.enabled", false],
-    ["brandbrowser.sidebar.disabled", true],
+    ["stratacat.sidebar.disabled", true],
     ["sidebar.revamp", false],
     ["sidebar.verticalTabs", false],
     ["sidebar.visibility", "hide-sidebar"],
@@ -2455,7 +2745,7 @@ test("every rail badge binds both tooltip attributes and the brand describes its
   const status = { audio: true, capture: true, upload: true, vpn: "connected", agent: "active" };
   backend.getBrandStatus = uuid => uuid === "brand-a" ? status : {};
   const node = controller.rail.statusNodes.get("brand-a");
-  const uploadText = "Upload in progress — a tab in this brand is actively uploading data";
+  const uploadText = "Upload in progress — a tab in this profile is actively uploading data";
   const seen = new Set();
   for (const [vpn, agent] of [
     ["connected", "active"], ["blocked", "paused"], ["disconnected", "handoff"], [null, "idle"],

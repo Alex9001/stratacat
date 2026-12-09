@@ -1,0 +1,2 @@
+MOZ_APP_DISPLAYNAME="Stratacat"
+MOZ_MACBUNDLE_ID=stratacat

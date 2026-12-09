@@ -103,7 +103,7 @@ add_task(async function glueLocksIsolationAndUrlbarPrefs() {
     ["media.peerconnection.ice.default_address_only", true],
     ["media.peerconnection.ice.proxy_only_if_behind_proxy", true],
     ["places.history.enabled", false],
-    ["brandbrowser.sidebar.disabled", true],
+    ["stratacat.sidebar.disabled", true],
     ["sidebar.revamp", false],
     ["sidebar.verticalTabs", false],
     ["sidebar.visibility", "hide-sidebar"],
@@ -193,7 +193,7 @@ add_task(async function glueLocksIsolationAndUrlbarPrefs() {
 
 add_task(async function tabsOnBottomOrdersToolbarsAndAvoidsDuplicateWindowControls() {
   await awaitBrandController();
-  const tabsOnBottomPref = "brandbrowser.tabsOnBottom";
+  const tabsOnBottomPref = "stratacat.tabsOnBottom";
   const verticalTabsPref = "sidebar.verticalTabs";
   const root = document.documentElement;
   const toolbox = document.getElementById("navigator-toolbox");
@@ -302,94 +302,63 @@ add_task(async function cyberBrandStudioIsRegisteredAsDefaultUnlockedTheme() {
     "resource://gre/modules/AddonManager.sys.mjs",
   );
   const glue = brandService("BrandBrowserGlue");
-  const addon = await AddonManager.getAddonByID("cyber-brand@cyberbrand.net");
-  ok(addon, "CYBER BRAND Studio is installed");
-  is(
-    addon?.name,
-    "CYBER BRAND Studio",
-    "The installed theme has the expected name",
+  const legacyId = "cyber-brand@cyberbrand.net";
+  const defaultThemeId = "default-theme@mozilla.org";
+  const { BuiltInThemeConfig } = ChromeUtils.importESModule(
+    "resource:///modules/BuiltInThemeConfig.sys.mjs",
   );
-  // Mochitest's harness calls Tester.setupDefaultTheme() right before running
-  // tests, which activates default-theme@mozilla.org after startup. Verify
-  // startup applied CYBER BRAND Studio once, then exercise _ensureDefaultTheme()
-  // directly and confirm live tint toggling across theme switches.
-  is(
-    Services.prefs.getBoolPref("brandbrowser.defaultThemeApplied", false),
-    true,
-    "BrandBrowserGlue activated CYBER BRAND Studio on startup",
+  ok(
+    !BuiltInThemeConfig.has(legacyId),
+    "cyber-brand@cyberbrand.net is not registered in BuiltInThemeConfig",
   );
+  const defaultPrefs = Services.prefs.getDefaultBranch("");
+  is(
+    defaultPrefs.getStringPref("extensions.activeThemeID"),
+    defaultThemeId,
+    "extensions.activeThemeID defaults to default-theme@mozilla.org",
+  );
+  ok(
+    !Services.prefs.prefIsLocked("extensions.activeThemeID"),
+    "extensions.activeThemeID stays unlocked",
+  );
+
   const previousThemeId = Services.prefs.getStringPref(
     "extensions.activeThemeID",
-    "default-theme@mozilla.org",
+    defaultThemeId,
   );
+  const legacy = await AddonManager.getAddonByID(legacyId);
   try {
-    Services.prefs.clearUserPref("brandbrowser.defaultThemeApplied");
+    if (legacy) {
+      await legacy.enable();
+      ok(legacy.isActive, "The legacy theme can be activated before cleanup");
+    } else {
+      Services.prefs.setCharPref("extensions.activeThemeID", legacyId);
+    }
     await glue._ensureDefaultTheme();
-    is(addon.isActive, true, "CYBER BRAND Studio activates from default theme");
+    Assert.notEqual(
+      Services.prefs.getStringPref("extensions.activeThemeID", ""),
+      legacyId,
+      "_ensureDefaultTheme switches away from cyber-brand@cyberbrand.net",
+    );
+    const after = await AddonManager.getAddonByID(legacyId);
+    ok(
+      !after || !after.isActive,
+      "Theme cleanup removes or deactivates cyber-brand@cyberbrand.net",
+    );
     is(
-      addon.version,
-      "1.1.0",
-      "The active CYBER BRAND Studio add-on is version 1.1.0",
-    );
-    is(
-      Services.prefs.getBoolPref("brandbrowser.defaultThemeApplied", false),
-      true,
-      "brandbrowser.defaultThemeApplied is recorded after activation",
-    );
-    await BrowserTestUtils.waitForCondition(
-      () => document.documentElement.hasAttribute("brandbrowser-tint-chrome"),
-      "CYBER BRAND Studio enables dynamic brand chrome tinting",
-    );
-    const { LightweightThemeManager } = ChromeUtils.importESModule(
-      "resource://gre/modules/LightweightThemeManager.sys.mjs",
-    );
-    const sameColor = (actual, expected) => {
-      if (!actual) {
-        return false;
-      }
-      const a = InspectorUtils.colorToRGBA(actual);
-      const b = InspectorUtils.colorToRGBA(expected);
-      return Boolean(a && b && a.r === b.r && a.g === b.g && a.b === b.b && a.a === b.a);
-    };
-    await BrowserTestUtils.waitForCondition(() => {
-      const themeData = LightweightThemeManager.themeData;
-      return (
-        themeData?.theme?.version === "1.1.0" &&
-        themeData?.darkTheme?.version === "1.1.0" &&
-        sameColor(themeData?.theme?.accentcolor, "#f3f2f7") &&
-        sameColor(themeData?.darkTheme?.accentcolor, "#111015")
-      );
-    }, "CYBER BRAND Studio 1.1.0 loads obsidian and pearl frames");
-    const themeData = LightweightThemeManager.themeData;
-    is(themeData.theme.version, "1.1.0", "Loaded light theme data is version 1.1.0");
-    is(themeData.darkTheme.version, "1.1.0", "Loaded dark theme data is version 1.1.0");
-    ok(
-      sameColor(themeData.theme.accentcolor, "#f3f2f7"),
-      `The light frame is pearl #f3f2f7 rather than the stale 1.0.0 neon theme (got ${themeData.theme.accentcolor})`,
+      defaultPrefs.getStringPref("extensions.activeThemeID"),
+      defaultThemeId,
+      "The default theme remains default-theme@mozilla.org",
     );
     ok(
-      sameColor(themeData.darkTheme.accentcolor, "#111015"),
-      `The dark frame is obsidian #111015 rather than the stale 1.0.0 neon theme (got ${themeData.darkTheme.accentcolor})`,
+      !Services.prefs.prefIsLocked("extensions.activeThemeID"),
+      "Users can still change extensions.activeThemeID",
     );
-    ok(
-      document.documentElement.hasAttribute("brandbrowser-tint-chrome"),
-      "CYBER BRAND Studio enables dynamic brand chrome tinting",
-    );
-
     const alpenglow = await AddonManager.getAddonByID(
       "firefox-alpenglow@mozilla.org",
     );
     if (alpenglow) {
       await alpenglow.enable();
-      await BrowserTestUtils.waitForCondition(
-        () => !document.documentElement.hasAttribute("brandbrowser-tint-chrome"),
-        "Non-adaptive themes disable dynamic brand chrome tinting",
-      );
-      ok(
-        !document.documentElement.hasAttribute("brandbrowser-tint-chrome"),
-        "Non-adaptive themes keep their own colors without brand tinting",
-      );
-      Services.prefs.clearUserPref("brandbrowser.defaultThemeApplied");
       await glue._ensureDefaultTheme();
       is(
         alpenglow.isActive,
@@ -401,33 +370,56 @@ add_task(async function cyberBrandStudioIsRegisteredAsDefaultUnlockedTheme() {
     const restoreAddon = await AddonManager.getAddonByID(previousThemeId);
     if (restoreAddon && !restoreAddon.isActive) {
       await restoreAddon.enable();
+    } else if (!restoreAddon && previousThemeId) {
+      Services.prefs.setCharPref("extensions.activeThemeID", previousThemeId);
     }
-    Services.prefs.setBoolPref("brandbrowser.defaultThemeApplied", true);
   }
-  const { BuiltInThemeConfig } = ChromeUtils.importESModule(
-    "resource:///modules/BuiltInThemeConfig.sys.mjs",
-  );
-  ok(
-    BuiltInThemeConfig.has("cyber-brand@cyberbrand.net"),
-    "CYBER BRAND Studio is registered as a built-in theme",
-  );
-  const themeInfo = BuiltInThemeConfig.get("cyber-brand@cyberbrand.net");
-  is(themeInfo.version, "1.1.0", "CYBER BRAND Studio has the expected version");
-  is(
-    themeInfo.path,
-    "resource://builtin-themes/cyberbrand/",
-    "CYBER BRAND Studio uses the packaged cyberbrand resources",
-  );
-  const defaultPrefs = Services.prefs.getDefaultBranch("");
-  is(
-    defaultPrefs.getStringPref("extensions.activeThemeID"),
-    "cyber-brand@cyberbrand.net",
-    "CYBER BRAND Studio is the default active theme",
-  );
-  ok(
-    !Services.prefs.prefIsLocked("extensions.activeThemeID"),
-    "Users can switch away from CYBER BRAND Studio in about:addons",
-  );
+
+  // Verify one-time legacy brandbrowser.* -> stratacat.* pref migration.
+  const hadTabsPref = Services.prefs.prefHasUserValue("stratacat.tabsOnBottom");
+  const prevTabsVal = Services.prefs.getBoolPref("stratacat.tabsOnBottom", true);
+  const hadUnloaderPref = Services.prefs.prefHasUserValue("stratacat.unloader.interval_ms");
+  const prevUnloaderVal = Services.prefs.getIntPref("stratacat.unloader.interval_ms", 60000);
+  try {
+    Services.prefs.clearUserPref("stratacat.tabsOnBottom");
+    Services.prefs.setBoolPref("brandbrowser.tabsOnBottom", false);
+    Services.prefs.setIntPref("stratacat.unloader.interval_ms", 42000);
+    Services.prefs.setIntPref("brandbrowser.unloader.interval_ms", 99000);
+    Services.prefs.setBoolPref("brandbrowser.defaultThemeApplied", true);
+    glue._migrateLegacyPrefs();
+    is(
+      Services.prefs.getBoolPref("stratacat.tabsOnBottom"),
+      false,
+      "Legacy bool pref migrates to stratacat.*",
+    );
+    ok(
+      !Services.prefs.prefHasUserValue("brandbrowser.tabsOnBottom"),
+      "Migrated legacy pref is cleared after copy",
+    );
+    is(
+      Services.prefs.getIntPref("stratacat.unloader.interval_ms"),
+      42000,
+      "Existing stratacat.* user pref is not overwritten by legacy pref",
+    );
+    ok(
+      !Services.prefs.prefHasUserValue("brandbrowser.defaultThemeApplied"),
+      "Obsolete brandbrowser.defaultThemeApplied pref is cleared",
+    );
+  } finally {
+    Services.prefs.clearUserPref("brandbrowser.tabsOnBottom");
+    Services.prefs.clearUserPref("brandbrowser.unloader.interval_ms");
+    Services.prefs.clearUserPref("brandbrowser.defaultThemeApplied");
+    if (hadTabsPref) {
+      Services.prefs.setBoolPref("stratacat.tabsOnBottom", prevTabsVal);
+    } else {
+      Services.prefs.clearUserPref("stratacat.tabsOnBottom");
+    }
+    if (hadUnloaderPref) {
+      Services.prefs.setIntPref("stratacat.unloader.interval_ms", prevUnloaderVal);
+    } else {
+      Services.prefs.clearUserPref("stratacat.unloader.interval_ms");
+    }
+  }
 });
 
 add_task(async function tabAndDistributionAddonDefaultsAreUnlocked() {

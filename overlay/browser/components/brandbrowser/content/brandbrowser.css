@@ -84,7 +84,6 @@
 .toolbarbutton-1 > .toolbarbutton-icon,
 .toolbarbutton-1 > .toolbarbutton-badge-stack,
 #PersonalToolbar .bookmark-item,
-#brandbrowser-agent-share-button,
 .tab-close-button,
 .tab-audio-button,
 panel,
@@ -207,6 +206,34 @@ notification-message,
   margin-inline-start: auto !important;
 }
 
+#searchbar > .searchbar-search-button {
+  order: 3 !important;
+}
+
+#searchbar > .searchbar-textbox {
+  order: 1 !important;
+  padding-inline-start: 6px !important;
+}
+
+#searchbar > .search-go-container {
+  order: 2 !important;
+}
+
+#searchbar-new > .urlbar-input-container > .searchmode-switcher {
+  order: 10 !important;
+  margin-inline-start: 4px !important;
+  margin-inline-end: 0 !important;
+}
+
+#searchbar-new > .urlbar-input-container > .urlbar-input-box {
+  order: 1 !important;
+  padding-inline-start: 6px !important;
+}
+
+#searchbar-new > .urlbar-input-container > .urlbar-go-button {
+  order: 5 !important;
+}
+
 #tabbrowser-tabs .tabbrowser-tab,
 #tabbrowser-tabs .tab-background {
   border-radius: 0 !important;
@@ -244,6 +271,14 @@ notification-message,
   margin: 0 !important;
 }
 
+:root,
+#TabsToolbar,
+#tabbrowser-tabs[orient='horizontal'] {
+  --tab-block-margin: 0px !important;
+  --tabstrip-min-height: var(--tab-min-height, 29px) !important;
+  --tab-overflow-clip-margin: 0px !important;
+}
+
 #TabsToolbar,
 #TabsToolbar > .toolbar-items,
 #TabsToolbar-customization-target,
@@ -258,6 +293,15 @@ notification-message,
   border-inline: 0 !important;
 }
 
+#TabsToolbar,
+#TabsToolbar > .toolbar-items,
+#TabsToolbar-customization-target,
+#tabbrowser-tabs[orient='horizontal'],
+#tabbrowser-arrowscrollbox,
+#tabbrowser-arrowscrollbox::part(scrollbox) {
+  align-items: stretch !important;
+}
+
 #TabsToolbar {
   --tab-selected-shadow: none;
   --tab-outline: none;
@@ -270,7 +314,18 @@ notification-message,
   box-shadow: none !important;
 }
 
+#tabbrowser-tabs .tabbrowser-tab,
+#tabbrowser-tabs .tab-stack,
+#tabbrowser-tabs .tab-background,
+#tabbrowser-tabs .tab-content {
+  align-self: stretch !important;
+  height: 100% !important;
+  padding-block: 0 !important;
+  margin-block: 0 !important;
+}
+
 #tabbrowser-tabs .tab-background {
+  min-height: var(--tab-min-height, 29px) !important;
   border: 0 !important;
   outline: none;
 }
@@ -718,27 +773,6 @@ notification-message,
   box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--brandbrowser-accent) 22%, transparent);
 }
 
-#brandbrowser-agent-share-button {
-  align-self: center;
-  min-inline-size: 24px;
-  min-block-size: 22px;
-  padding: 0 3px;
-  border: 1px solid transparent;
-  border-radius: 0;
-  background-color: transparent;
-  color: inherit;
-  font: 700 14px/1 sans-serif;
-}
-
-#brandbrowser-agent-share-button[aria-pressed="true"] {
-  border-color: light-dark(#438693, #9ddce7);
-  color: light-dark(#007186, #9ddce7);
-}
-
-#brandbrowser-agent-share-button:hover {
-  background-color: var(--urlbar-box-hover-bgcolor, var(--toolbarbutton-hover-background));
-}
-
 :root[brandbrowser-active][brandbrowser-tint-chrome] #urlbar[focused] > .urlbar-background,
 :root[brandbrowser-active][brandbrowser-tint-chrome] #searchbar-new[focused] > .urlbar-background,
 :root[brandbrowser-active][brandbrowser-tint-chrome] #urlbar[focused] #urlbar-background {
@@ -751,6 +785,64 @@ notification-message,
 :root[brandbrowser-active] #userContext-icons {
   --identity-icon-color: var(--brandbrowser-accent);
   --identity-tab-color: var(--brandbrowser-accent);
+  align-items: center;
+  flex: 0 0 auto;
+  box-sizing: border-box;
+  width: auto;
+  min-width: 16px;
+  max-width: 26px;
+  height: 16px;
+  margin-inline: 2px;
+  padding: 0;
+  overflow: hidden;
+  border-radius: 0;
+}
+
+:root[brandbrowser-active] #userContext-icons[data-stratacat-profile="logo"] {
+  width: 16px;
+  max-width: 16px;
+}
+
+#userContext-icons[data-stratacat-profile="logo"] > #userContext-label,
+#userContext-icons[data-stratacat-profile="monogram"] > #userContext-indicator {
+  display: none !important;
+}
+
+#userContext-label.stratacat-profile-monogram {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  box-sizing: border-box;
+  width: auto;
+  height: 16px;
+  min-width: 16px;
+  max-width: 26px;
+  margin: 0;
+  padding: 0 3px;
+  overflow: hidden;
+  border-radius: 0;
+  background: var(--brandbrowser-accent);
+  color: #fff;
+  font: 700 9px/16px sans-serif;
+  letter-spacing: -0.02em;
+  text-align: center;
+}
+
+#userContext-indicator.stratacat-profile-logo {
+  display: inline-block;
+  box-sizing: border-box;
+  width: 16px;
+  height: 16px;
+  min-width: 16px;
+  min-height: 16px;
+  margin: 0;
+  padding: 0;
+  overflow: hidden;
+  border-radius: 0;
+  background-position: center;
+  background-repeat: no-repeat;
+  background-size: cover;
+  list-style-image: none !important;
 }
 
 .brandbrowser-content-box {
@@ -1211,7 +1303,7 @@ notification-message,
   flex-wrap: wrap;
 }
 
-@media -moz-pref('brandbrowser.tabsOnBottom') {
+@media -moz-pref('stratacat.tabsOnBottom') {
   #navigator-toolbox {
     display: flex;
     flex-direction: column;

@@ -13,7 +13,7 @@ import {
   validateCustomImageSearchService,
 } from "../../overlay/browser/components/brandbrowser/BrandImageSearch.sys.mjs";
 
-const CONFIG_PREF = "brandbrowser.imageSearch.config";
+const CONFIG_PREF = "stratacat.imageSearch.config";
 const [lens] = BUILTIN_IMAGE_SEARCH_SERVICES;
 const imageUrl = "https://example.com/photo.png?size=2&caption=café#preview";
 

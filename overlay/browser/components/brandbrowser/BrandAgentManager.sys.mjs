@@ -122,7 +122,7 @@ function intersectPolicyOrigins(brandOrigins, requestedOrigins) {
   if (denied.length) {
     throw agentError(
       "origin_not_allowed",
-      `Requested origins exceed the brand policy: ${denied.join(", ")}`,
+      `Requested origins exceed the profile policy: ${denied.join(", ")}`,
     );
   }
   return requested;
@@ -298,7 +298,7 @@ export const BrandAgentManager = {
     const cid = Components.ID("{bde51554-4b37-43d4-b8e5-320014317ac3}");
     const contract = "@brandbrowser/agent-navigation-policy;1";
     const factory = { createInstance: iid => this.QueryInterface(iid) };
-    registrar.registerFactory(cid, "Brand Agent Navigation Policy", contract, factory);
+    registrar.registerFactory(cid, "Profile Agent Navigation Policy", contract, factory);
     const categories = ["content-policy", "net-channel-event-sinks"];
     for (const category of categories) {
       Services.catMan.addCategoryEntry(category, contract, contract, false, true);
@@ -590,14 +590,14 @@ export const BrandAgentManager = {
       return { shared: false, state: null };
     }
     if (!this._isShareableTab(tab)) {
-      throw agentError("tab_unavailable", "Sharing requires a live non-private Brand tab");
+      throw agentError("tab_unavailable", "Sharing requires a live non-private Profile tab");
     }
     const brand = BrandCatalog.getCachedBrandByContextId(tabUserContextId(tab));
     if (!brand || brand.archived || brand.deletionState || tabJobOwnerId(tab)) {
       throw agentError("tab_unavailable", "This tab cannot be shared");
     }
     if (brand.agentAllowed !== true || BrandCatalog.isDeletionPendingCached(brand.uuid)) {
-      throw agentError("agent_not_allowed", "This Brand does not allow agent sharing");
+      throw agentError("agent_not_allowed", "This Profile does not allow agent sharing");
     }
     const session = this._sessionForBrand(brand.uuid);
     if (session && this.isLeaseCurrent(session.jobOwnerId)) {
@@ -687,17 +687,17 @@ export const BrandAgentManager = {
     }
     const record = this._findBrand(brand);
     if (!record) {
-      throw agentError("brand_not_found", `Unknown brand: ${brand}`);
+      throw agentError("brand_not_found", `Unknown profile: ${brand}`);
     }
     if (record.archived || record.deletionState || BrandCatalog.isDeletionPendingCached(record.uuid)) {
-      throw agentError("brand_unavailable", "Archived or deleting brands cannot start agent sessions");
+      throw agentError("brand_unavailable", "Archived or deleting profiles cannot start agent sessions");
     }
     if (record.agentAllowed !== true) {
-      throw agentError("agent_not_allowed", `Brand ${record.name} does not allow agent automation`);
+      throw agentError("agent_not_allowed", `Profile ${record.name} does not allow agent automation`);
     }
     const allowedOrigins = intersectPolicyOrigins(record.allowedOrigins, allowed_origins);
     if ([...this._sessions.values()].some(session => session.brandUuid === record.uuid)) {
-      throw agentError("session_exists", "This brand already has an active agent session");
+      throw agentError("session_exists", "This profile already has an active agent session");
     }
 
     const ttl = Math.max(
@@ -980,7 +980,7 @@ export const BrandAgentManager = {
     this._assertSessionMutable(session);
     const brand = BrandCatalog.getCachedBrand(session.brandUuid);
     if (!brand?.agentAllowed || BrandCatalog.isDeletionPendingCached(session.brandUuid)) {
-      throw agentError("brand_not_found", "The session brand no longer exists");
+      throw agentError("brand_not_found", "The session profile no longer exists");
     }
     this._verifyRouteReady(brand);
     this._validateNavigation(session, url);
@@ -1264,7 +1264,7 @@ export const BrandAgentManager = {
     }
     const actor = this._actorForTab(record);
     if (!actor) {
-      throw agentError("actor_unavailable", "The BrandAgent actor is not ready for this tab");
+      throw agentError("actor_unavailable", "The agent actor is not ready for this tab");
     }
     if (method === "page.extract") {
       return actor.extractPage(params, { ...context, snapshotGen: record.snapshotGen });
@@ -1329,7 +1329,7 @@ export const BrandAgentManager = {
     const record = this._tab(session, params.tab_id);
     const actor = this._actorForTab(record);
     if (!actor) {
-      throw agentError("actor_unavailable", "The BrandAgent actor is not ready for this tab");
+      throw agentError("actor_unavailable", "The agent actor is not ready for this tab");
     }
     const snapshot = await actor.captureSnapshot({
       ...params,
@@ -1455,7 +1455,7 @@ export const BrandAgentManager = {
     const record = this._tab(session, params.tab_id);
     const actor = this._actorForTab(record);
     if (!actor) {
-      throw agentError("actor_unavailable", "The BrandAgent actor is not ready for this tab");
+      throw agentError("actor_unavailable", "The agent actor is not ready for this tab");
     }
     const before = {
       url: record.browser?.currentURI?.spec ?? "",
@@ -1529,7 +1529,7 @@ export const BrandAgentManager = {
     }
     const actor = this._actorForTab(record);
     if (!actor) {
-      throw agentError("actor_unavailable", "The BrandAgent actor is not ready for this tab");
+      throw agentError("actor_unavailable", "The agent actor is not ready for this tab");
     }
     const inspected = await actor.inspectRef({ ref: params.ref }, {
       ...this._actorContext(session),

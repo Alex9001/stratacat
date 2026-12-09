@@ -1,15 +1,15 @@
-# Brand Browser VPN bridge
+# Stratacat VPN bridge
 
 This standalone Go module builds with the standard library. Running a WireGuard tunnel requires `wireproxy`. Running an OpenVPN tunnel requires Linux, elevated privileges, `ip`, and `openvpn`.
 
 ```sh
-go build -C tools/vpn-bridge ./cmd/brandbrowser-vpn-bridge
-tools/vpn-bridge/brandbrowser-vpn-bridge validate -type wireguard -config client.conf
-tools/vpn-bridge/brandbrowser-vpn-bridge generate-wireproxy -config client.conf -output wireproxy.conf
-tools/vpn-bridge/brandbrowser-vpn-bridge serve-control -addr 127.0.0.1:0 -token-file /path/to/token -workdir /path/to/state
+go build -C tools/vpn-bridge -o stratacat-vpn-bridge ./cmd/brandbrowser-vpn-bridge
+tools/vpn-bridge/stratacat-vpn-bridge validate -type wireguard -config client.conf
+tools/vpn-bridge/stratacat-vpn-bridge generate-wireproxy -config client.conf -output wireproxy.conf
+tools/vpn-bridge/stratacat-vpn-bridge serve-control -addr 127.0.0.1:0 -token-file /path/to/token -workdir /path/to/state
 ```
 
-Use `-socket /path/to/control.sock` for HTTP over a 0600 UNIX socket. The sidecar prints the selected address on startup. Every API request needs an `Authorization: Bearer <token>` header. Tunnel requests and responses use JSON.
+Use `-socket /path/to/control.sock` for HTTP over a 0600 UNIX socket. The sidecar prints the selected address on startup. Every API request needs an `Authorization: Bearer <token>` header. Tunnel requests and responses use JSON. The control bearer token may also be supplied with `STRATACAT_VPN_BRIDGE_TOKEN` (`BRANDBROWSER_VPN_BRIDGE_TOKEN` remains accepted).
 
 | Request | Operation |
 | --- | --- |

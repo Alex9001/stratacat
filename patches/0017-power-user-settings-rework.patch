@@ -859,9 +859,9 @@ index c05c5ab..29cf94c 100644
    // Browser layout
 -  { id: "sidebar.verticalTabs", type: "bool" },
 -  { id: "sidebar.revamp", type: "bool" },
-   { id: "brandbrowser.tabsOnBottom", type: "bool" },
+   { id: "stratacat.tabsOnBottom", type: "bool" },
    { id: "browser.tabs.inTitlebar", type: "int" },
-   { id: "brandbrowser.agent.enabled", type: "bool" },
+   { id: "stratacat.agent.enabled", type: "bool" },
 @@ -246,37 +225,6 @@ Preferences.addSetting({
    deps: ["tabHoverPreview"],
    visible: ({ tabHoverPreview }) => !!tabHoverPreview.value,
@@ -980,7 +980,7 @@ index c05c5ab..29cf94c 100644
 -
  Preferences.addSetting({
    id: "browserLayoutTabsOnBottom",
-   pref: "brandbrowser.tabsOnBottom",
+   pref: "stratacat.tabsOnBottom",
 -  deps: ["browserLayoutRadioGroup"],
 -  disabled: ({ browserLayoutRadioGroup }) =>
 -    browserLayoutRadioGroup.value === "true",
@@ -1447,15 +1447,15 @@ index 2774156..73a6904 100644
    .label = Proxy auto-configuration is enabled
    .description = Proxy auto-configuration could let untrusted networks to monitor your activity.
 +
-+## Brand Browser Settings
++## Stratacat Profile Settings
 +
-+brand-settings-brand = Brand profile
-+brand-settings-scope = Website privacy applies to this Brand. Other settings apply browser-wide.
-+brand-settings-no-brand = No Brand selected
-+brand-settings-switch-error = Could not open Settings for that Brand.
++brand-settings-brand = Profile
++brand-settings-scope = Privacy preferences apply to this profile
++brand-settings-no-brand = No active profile
++brand-settings-switch-error = Could not switch to the selected profile.
 +brand-settings-privacy = Website Privacy Preferences
-+brand-settings-applies = Applies to: { $brand }
-+brand-settings-privacy-error = Could not read or save this Brand’s privacy preferences.
++brand-settings-applies = Applies to { $brand }
++brand-settings-privacy-error = Could not save profile privacy settings.
 +brand-settings-rfp = Enable ResistFingerprinting
 +brand-settings-rfp-description = Enables several measures to prevent fingerprinting and tracking. Might cause some websites to function improperly.
 +brand-settings-letterboxing = Enable letterboxing
@@ -1545,7 +1545,7 @@ index 80722b9..32fe237 100644
  }
  
  /* Bug 2002963 - payments and addresses are in a groupbox together, but they probably shouldn't be */
-@@ -1683,3 +1684,158 @@ setting-pane[onsearchpane] {
+@@ -1683,3 +1684,166 @@ setting-pane[onsearchpane] {
      grid-template-columns: 1fr;
    }
  }
@@ -1554,8 +1554,16 @@ index 80722b9..32fe237 100644
 +  margin-block-end: var(--space-medium);
 +}
 +
++setting-pane {
++  --setting-inputs-row-gap: var(--space-small);
++}
++
 +setting-pane moz-fieldset::part(inputs) {
-+  row-gap: var(--space-small);
++  row-gap: var(--setting-inputs-row-gap);
++}
++
++setting-pane setting-control[hidden]:has(> moz-message-bar):not([slot="nested"], :last-child) {
++  margin-block-start: calc(-1 * var(--setting-inputs-row-gap));
 +}
 +
 +/* Brand context stays with the Settings search field as the pane scrolls. */

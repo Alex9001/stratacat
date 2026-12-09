@@ -9,13 +9,16 @@ import (
 	"strings"
 )
 
-const ControlTokenEnv = "BRANDBROWSER_VPN_BRIDGE_TOKEN"
+const (
+	ControlTokenEnv       = "STRATACAT_VPN_BRIDGE_TOKEN"
+	legacyControlTokenEnv = "BRANDBROWSER_VPN_BRIDGE_TOKEN"
+)
 
 func Command(ctx context.Context, binary string, args ...string) *exec.Cmd {
 	cmd := exec.CommandContext(ctx, binary, args...)
 	cmd.Env = slices.DeleteFunc(cmd.Environ(), func(entry string) bool {
 		key, _, _ := strings.Cut(entry, "=")
-		return strings.EqualFold(key, ControlTokenEnv)
+		return strings.EqualFold(key, ControlTokenEnv) || strings.EqualFold(key, legacyControlTokenEnv)
 	})
 	return cmd
 }

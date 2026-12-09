@@ -1,4 +1,4 @@
-// Package cli provides the brandbrowser-agent command line.
+// Package cli provides the stratacat-agent command line.
 package cli
 
 import (
@@ -44,9 +44,10 @@ func Run(ctx context.Context, args []string, in io.Reader, out, stderr io.Writer
 
 func run(ctx context.Context, args []string, in io.Reader, out, stderr io.Writer) error {
 	o := options{session: browser.SessionHandle{
-		ID: os.Getenv("BRANDBROWSER_SESSION"), Token: os.Getenv("BRANDBROWSER_SESSION_TOKEN"),
+		ID:    envOrLegacy("STRATACAT_SESSION", "BRANDBROWSER_SESSION"),
+		Token: envOrLegacy("STRATACAT_SESSION_TOKEN", "BRANDBROWSER_SESSION_TOKEN"),
 	}}
-	global := flag.NewFlagSet("brandbrowser-agent", flag.ContinueOnError)
+	global := flag.NewFlagSet("stratacat-agent", flag.ContinueOnError)
 	global.SetOutput(stderr)
 	global.Usage = func() { usage(stderr) }
 	o.flags(global)
@@ -66,7 +67,7 @@ func run(ctx context.Context, args []string, in io.Reader, out, stderr io.Writer
 	}
 	if name == "session" {
 		if len(args) == 0 {
-			return errors.New("usage: brandbrowser-agent session start|status|stop")
+			return errors.New("usage: stratacat-agent session start|status|stop")
 		}
 		name, args = name+" "+args[0], args[1:]
 	}
@@ -84,7 +85,7 @@ func run(ctx context.Context, args []string, in io.Reader, out, stderr io.Writer
 		if name == "mcp" {
 			return mcp.Serve(ctx, in, out, mcp.Options{Target: o.target, Session: o.session})
 		}
-		if o.target.Socket != "" || o.target.Profile != "" || os.Getenv("BRANDBROWSER_AGENT_SOCK") != "" {
+		if o.target.Socket != "" || o.target.Profile != "" || client.AgentSocketEnv() != "" {
 			found, err := o.target.Resolve()
 			if err != nil {
 				return err
@@ -194,8 +195,15 @@ func printJSON(w io.Writer, value any, compact bool) error {
 	return enc.Encode(value)
 }
 
+func envOrLegacy(primary, legacy string) string {
+	if value := os.Getenv(primary); value != "" {
+		return value
+	}
+	return os.Getenv(legacy)
+}
+
 func usage(w io.Writer) {
-	fmt.Fprint(w, `Usage: brandbrowser-agent [options] command [arguments]
+	fmt.Fprint(w, `Usage: stratacat-agent [options] command [arguments]
 Commands:
   mcp, discover, stage-file
   brands, session start|status|stop, tabs, open, close, release, navigate

@@ -17,7 +17,7 @@ add_task(async function corruptCatalogDoesNotPreventServiceStartupOrPrefLocks() 
 
   for (const name of [
     "places.history.enabled",
-    "brandbrowser.sidebar.disabled",
+    "stratacat.sidebar.disabled",
     "sidebar.revamp",
     "sidebar.verticalTabs",
     "media.videocontrols.picture-in-picture.enabled",

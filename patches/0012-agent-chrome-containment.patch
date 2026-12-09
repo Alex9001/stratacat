@@ -205,9 +205,9 @@ diff --git a/browser/components/preferences/config/tabs-browsing.mjs b/browser/c
 +++ b/browser/components/preferences/config/tabs-browsing.mjs
 @@ -104,6 +104,7 @@
    { id: "sidebar.revamp", type: "bool" },
-   { id: "brandbrowser.tabsOnBottom", type: "bool" },
+   { id: "stratacat.tabsOnBottom", type: "bool" },
    { id: "browser.tabs.inTitlebar", type: "int" },
-+  { id: "brandbrowser.agent.enabled", type: "bool" },
++  { id: "stratacat.agent.enabled", type: "bool" },
  ]);
  
  if (lazy.AppConstants.platform === "win") {
@@ -217,7 +217,7 @@ diff --git a/browser/components/preferences/config/tabs-browsing.mjs b/browser/c
  
 +Preferences.addSetting({
 +  id: "brandBrowserAgentEnabled",
-+  pref: "brandbrowser.agent.enabled",
++  pref: "stratacat.agent.enabled",
 +});
 +
  SettingGroupManager.registerGroups({

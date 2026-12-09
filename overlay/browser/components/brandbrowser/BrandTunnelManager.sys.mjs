@@ -37,6 +37,26 @@ const watchParent = `
   exit "$result"
 `;
 
+function greBinaryFile(leafName) {
+  const binary = Services.dirsvc.get("GreBinD", Ci.nsIFile).clone();
+  binary.append(leafName);
+  return binary;
+}
+
+function resolveBridgeBinary() {
+  const windows = Services.appinfo.OS === "WINNT";
+  const primary = greBinaryFile(
+    windows ? "stratacat-vpn-bridge.exe" : "stratacat-vpn-bridge",
+  );
+  if (primary.exists()) {
+    return primary;
+  }
+  const legacy = greBinaryFile(
+    windows ? "brandbrowser-vpn-bridge.exe" : "brandbrowser-vpn-bridge",
+  );
+  return legacy.exists() ? legacy : primary;
+}
+
 function portOf(endpoint) {
   const match = /^127\.0\.0\.1:(\d+)$/.exec(endpoint);
   const port = Number(match?.[1]);
@@ -70,12 +90,7 @@ async function launchBridge() {
   const token =
     Services.uuid.generateUUID().toString() +
     Services.uuid.generateUUID().toString();
-  const binary = Services.dirsvc.get("GreBinD", Ci.nsIFile);
-  binary.append(
-    Services.appinfo.OS === "WINNT"
-      ? "brandbrowser-vpn-bridge.exe"
-      : "brandbrowser-vpn-bridge",
-  );
+  const binary = resolveBridgeBinary();
   const args = [
     "serve-control",
     "-addr",
@@ -87,10 +102,13 @@ async function launchBridge() {
   const proc = await Subprocess.call({
     command: unix ? "/bin/sh" : binary.path,
     arguments: unix
-      ? ["-c", watchParent, "brandbrowser-vpn-bridge", binary.path, ...args]
+      ? ["-c", watchParent, "stratacat-vpn-bridge", binary.path, ...args]
       : args,
     environmentAppend: true,
-    environment: { BRANDBROWSER_VPN_BRIDGE_TOKEN: token },
+    environment: {
+      STRATACAT_VPN_BRIDGE_TOKEN: token,
+      BRANDBROWSER_VPN_BRIDGE_TOKEN: token,
+    },
   });
   child = proc;
   proc.wait().then(() => {
@@ -386,13 +404,13 @@ export const BrandTunnelManager = {
       return previous;
     }
     if (BrandCatalog.isDeletionPendingCached(id)) {
-      throw new Error("Retired brand");
+      throw new Error("Retired profile");
     }
     if (!this._ready) {
       if (this._catalogUnavailable && BrandCatalog.canUseNativeRouteDuringRecovery(id)) {
         return previous;
       }
-      throw new Error("Brand unavailable");
+      throw new Error("Profile unavailable");
     }
     const brand = BrandCatalog.getCachedBrandByContextId(id);
     const route = brand?.route;

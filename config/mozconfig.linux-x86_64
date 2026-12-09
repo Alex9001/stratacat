@@ -1,7 +1,7 @@
 ac_add_options --enable-application=browser
-ac_add_options --with-branding=browser/branding/brandbrowser
-ac_add_options --with-app-name=brand-browser
-ac_add_options --with-app-basename=BrandBrowser
+ac_add_options --with-branding=browser/branding/stratacat
+ac_add_options --with-app-name=stratacat
+ac_add_options --with-app-basename=Stratacat
 
 ac_add_options --enable-optimize="-O2"
 ac_add_options --disable-debug
@@ -18,6 +18,6 @@ ac_add_options --enable-default-toolkit=cairo-gtk3-wayland
 ac_add_options --disable-elf-hack
 ac_add_options --enable-linker=lld
 
-export MOZ_APP_REMOTINGNAME=brand-browser
+export MOZ_APP_REMOTINGNAME=stratacat
 export CC=clang
 export CXX=clang++

@@ -1,4 +1,4 @@
-// Package client connects to Brand Browser's authenticated local JSON-RPC socket.
+// Package client connects to Stratacat's authenticated local JSON-RPC socket.
 package client
 
 import (
@@ -50,7 +50,7 @@ func Connect(ctx context.Context, target Target, sessionToken string) (*Client, 
 	}
 	conn, err := (&net.Dialer{}).DialContext(ctx, "unix", d.SocketPath)
 	if err != nil {
-		return nil, fmt.Errorf("connect to Brand Browser agent: %w", err)
+		return nil, fmt.Errorf("connect to Stratacat agent: %w", err)
 	}
 	if err := verifyPeer(conn.(*net.UnixConn)); err != nil {
 		conn.Close()

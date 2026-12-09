@@ -6,19 +6,19 @@ diff --git a/browser/base/content/aboutDialog.xhtml b/browser/base/content/about
              <description class="text-blurb" id="warningDesc" data-l10n-id="warningDesc-version"></description>
              <description class="text-blurb" id="communityExperimentalDesc" data-l10n-id="community-exp">
 -              <label is="text-link" href="https://www.mozilla.org/?utm_source=firefox-browser&#38;utm_medium=firefox-desktop&#38;utm_campaign=about-dialog" data-l10n-name="community-exp-mozillaLink"/>
-+              <label is="text-link" href="https://cyberbrand.net/" data-l10n-name="community-exp-mozillaLink"/>
++              <label is="text-link" href="https://cyberfracture.com/" data-l10n-name="community-exp-mozillaLink"/>
                <label is="text-link" useoriginprincipal="true" href="about:credits" data-l10n-name="community-exp-creditsLink"/>
              </description>
            </vbox>
            <description class="text-blurb" id="communityDesc" data-l10n-id="community-2">
 -            <label is="text-link" href="https://www.mozilla.org/?utm_source=firefox-browser&#38;utm_medium=firefox-desktop&#38;utm_campaign=about-dialog" data-l10n-name="community-mozillaLink"/>
-+            <label is="text-link" href="https://cyberbrand.net/" data-l10n-name="community-mozillaLink"/>
++            <label is="text-link" href="https://cyberfracture.com/" data-l10n-name="community-mozillaLink"/>
              <label is="text-link" useoriginprincipal="true" href="about:credits" data-l10n-name="community-creditsLink"/>
            </description>
            <description class="text-blurb" id="contributeDesc" data-l10n-id="helpus">
 -            <label is="text-link" href="https://foundation.mozilla.org/?form=firefox-about" data-l10n-name="helpus-donateLink"/>
 -            <label is="text-link" href="https://www.mozilla.org/contribute/?utm_source=firefox-browser&#38;utm_medium=firefox-desktop&#38;utm_campaign=about-dialog" data-l10n-name="helpus-getInvolvedLink"/>
-+            <label is="text-link" href="https://cyberbrand.net/" data-l10n-name="helpus-donateLink"/>
++            <label is="text-link" href="https://cyberfracture.com/" data-l10n-name="helpus-donateLink"/>
 +            <label is="text-link" useoriginprincipal="true" href="about:policies" data-l10n-name="helpus-getInvolvedLink"/>
            </description>
          </vbox>
@@ -29,7 +29,7 @@ diff --git a/browser/base/content/aboutDialog.xhtml b/browser/base/content/about
          <label is="text-link" class="bottom-link" useoriginprincipal="true" href="about:license" data-l10n-id="bottomLinks-license"/>
 -        <label is="text-link" class="bottom-link" href="https://www.mozilla.org/about/legal/terms/firefox/" data-l10n-id="bottom-links-terms"/>
 -        <label is="text-link" class="bottom-link" href="https://www.mozilla.org/privacy/firefox/?utm_source=firefox-browser&#38;utm_medium=firefox-desktop&#38;utm_campaign=about-dialog" data-l10n-id="bottom-links-privacy"/>
-+        <label is="text-link" class="bottom-link" href="https://cyberbrand.net/" data-l10n-id="bottom-links-terms"/>
++        <label is="text-link" class="bottom-link" href="https://cyberfracture.com/" data-l10n-id="bottom-links-terms"/>
 +        <label is="text-link" class="bottom-link" useoriginprincipal="true" href="about:policies" data-l10n-id="bottom-links-privacy"/>
        </hbox>
        <description id="trademark" data-l10n-id="trademarkInfo"></description>
@@ -42,10 +42,10 @@ diff --git a/browser/locales/en-US/browser/aboutDialog.ftl b/browser/locales/en-
  aboutdialog-submit-feedback = Submit Feedback
  
 -community-exp = <label data-l10n-name="community-exp-mozillaLink">{ -vendor-short-name }</label> is a <label data-l10n-name="community-exp-creditsLink">global community</label> working together to keep the Web open, public and accessible to all.
-+community-exp = This build of { -brand-short-name } is maintained by <label data-l10n-name="community-exp-mozillaLink">{ -vendor-short-name } (cyberbrand.net)</label> and builds on the work of <label data-l10n-name="community-exp-creditsLink">Firefox contributors</label>.
++community-exp = This build of { -brand-short-name } is maintained by <label data-l10n-name="community-exp-mozillaLink">{ -vendor-short-name } (cyberfracture.com)</label> and builds on the work of <label data-l10n-name="community-exp-creditsLink">Firefox contributors</label>.
  
 -community-2 = { -brand-short-name } is designed by <label data-l10n-name="community-mozillaLink">{ -vendor-short-name }</label>, a <label data-l10n-name="community-creditsLink">global community</label> working together to keep the Web open, public and accessible to all.
-+community-2 = { -brand-short-name } is developed by <label data-l10n-name="community-mozillaLink">{ -vendor-short-name } (cyberbrand.net)</label> and builds on the work of <label data-l10n-name="community-creditsLink">Firefox contributors</label>.
++community-2 = { -brand-short-name } is developed by <label data-l10n-name="community-mozillaLink">{ -vendor-short-name } (cyberfracture.com)</label> and builds on the work of <label data-l10n-name="community-creditsLink">Firefox contributors</label>.
  
 -helpus = Want to help? <label data-l10n-name="helpus-donateLink">Make a donation</label> or <label data-l10n-name="helpus-getInvolvedLink">get involved!</label>
 +helpus = Visit the <label data-l10n-name="helpus-donateLink">{ -brand-short-name } project</label> or review its <label data-l10n-name="helpus-getInvolvedLink">privacy and isolation policies</label>.
@@ -75,7 +75,7 @@ diff --git a/browser/components/preferences/preferences.xhtml b/browser/componen
        <html:moz-page-nav-button id="helpButton"
          slot="secondary-nav"
 -        support-page="preferences"
-+        href="https://cyberbrand.net/"
++        href="https://cyberfracture.com/"
          iconsrc="chrome://global/skin/icons/help.svg"
          data-l10n-id="help-button-label2">
        </html:moz-page-nav-button>
@@ -100,7 +100,7 @@ diff --git a/browser/components/preferences/config/about-firefox.mjs b/browser/c
              control: "moz-box-link",
 -            supportPage: "preferences",
 +            controlAttrs: {
-+              href: "https://cyberbrand.net/",
++              href: "https://cyberfracture.com/",
 +            },
            },
            {
@@ -121,13 +121,13 @@ diff --git a/browser/locales/en-US/browser/preferences/preferences.ftl b/browser
      .placeholder = Find in Settings
  
 -managed-notice = Your browser is being managed by your organization.
-+managed-notice = Configured with Brand Browser privacy and isolation policies.
++managed-notice = Configured with Stratacat privacy and isolation policies.
  managed-notice-info-icon =
      .alt = Information
  
  managed-notice-nav =
 -    .label = Your browser is being managed by your organization.
-+    .label = Configured with Brand Browser privacy and isolation policies.
++    .label = Configured with Stratacat privacy and isolation policies.
  
  category-list =
      .aria-label = Categories
@@ -138,7 +138,7 @@ diff --git a/browser/locales/en-US/browser/preferences/preferences.ftl b/browser
 -help-button-label2 = { -brand-short-name } support
 -  .title = { -brand-short-name } support
 +help-button-label2 = { -vendor-short-name } support
-+  .title = Visit { -vendor-short-name } (cyberbrand.net)
++  .title = Visit { -vendor-short-name } (cyberfracture.com)
  addons-button-label2 = Extensions and themes
    .title = Extensions and themes
  
@@ -146,7 +146,7 @@ diff --git a/browser/locales/en-US/browser/preferences/preferences.ftl b/browser
  
  about-firefox-header =
      .heading = About { -brand-short-name }
-+    .description = A project of { -vendor-short-name } (cyberbrand.net).
++    .description = A project of { -vendor-short-name } (cyberfracture.com).
  
  ## Firefox updates
  
@@ -155,7 +155,7 @@ diff --git a/browser/locales/en-US/browser/preferences/preferences.ftl b/browser
  
  update-application-updates-managed-by-os =
 -    .message = Updates are managed by your operating system
-+    .message = Releases and updates are published by CYBER BRAND at cyberbrand.net.
++    .message = Releases and updates are published by CYBER FRACTURE at cyberfracture.com.
  
  # Variables:
  # $version (string) - Firefox version
@@ -166,11 +166,11 @@ diff --git a/browser/locales/en-US/browser/preferences/preferences.ftl b/browser
 -    .label = { -brand-short-name } support
 -    .description = Troubleshoot issues or share ideas with the community.
 +    .label = Support and policies
-+    .description = Get help from { -vendor-short-name } (cyberbrand.net) or review privacy and isolation policies.
++    .description = Get help from { -vendor-short-name } (cyberfracture.com) or review privacy and isolation policies.
  
  support-get-help =
 -    .label = Get help
-+    .label = Visit { -vendor-short-name } (cyberbrand.net)
++    .label = Visit { -vendor-short-name } (cyberfracture.com)
  
  support-share-ideas =
 -    .label = Share ideas and feedback
