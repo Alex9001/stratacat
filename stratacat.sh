@@ -563,5 +563,87 @@ if [[ -n "${XDG_DATA_HOME:-${HOME:-}}" && -f "$desktop_template" ]]; then
     fi
 fi
 
+# Stratacat unpacks each verified release into a content-hashed app-<digest>
+# directory. Without MOZ_LEGACY_PROFILES=1, Firefox hashes that path into
+# installs.ini and creates a fresh empty profile on every update. Before
+# enabling MOZ_LEGACY_PROFILES=1, promote a populated dedicated-install profile
+# if Default=1 still points at Firefox's empty legacy *.default stub.
+stabilize_default_profile() {
+    local arg config_root= dest= candidate=
+    for arg in "$@"; do
+        case "$arg" in
+            --profile|--profile=*|-profile|-profile=*|-p|-P|--profilemanager|--version|-v|--help|-h)
+                return 0
+                ;;
+        esac
+    done
+    if [[ -n "${XDG_CONFIG_HOME:-}" ]]; then
+        config_root="$XDG_CONFIG_HOME/mozilla"
+    elif [[ -n "${HOME:-}" && -d "$HOME" ]]; then
+        config_root="$HOME/.config/mozilla"
+    fi
+    if [[ -n "$config_root" && -d "$config_root/stratacat" && ! -L "$config_root/stratacat" && -f "$config_root/stratacat/profiles.ini" ]]; then
+        dest="$config_root/stratacat"
+    elif [[ -n "${HOME:-}" && -d "$HOME/.mozilla/stratacat" && ! -L "$HOME/.mozilla/stratacat" && -f "$HOME/.mozilla/stratacat/profiles.ini" ]]; then
+        dest="$HOME/.mozilla/stratacat"
+    else
+        return 0
+    fi
+    for arg in flock realpath; do
+        command -v "$arg" >/dev/null 2>&1 || return 0
+    done
+    (
+        local ini="$dest/profiles.ini" installs_ini="$dest/installs.ini"
+        local preferred_profile= section= line tmp_ini use_ofd_locks=0
+        local -a profile_paths=() profile_dirs=() profile_lock_fds=() profile_state=()
+        exec 9< "$dest" || exit 0
+        flock -x 9 || exit 0
+        read_profile_paths "$dest" || exit 0
+        if [[ -n "$preferred_profile" && ( -f "$dest/$preferred_profile/brands.sqlite" || -f "$dest/$preferred_profile/prefs.js" ) ]]; then
+            exit 0
+        fi
+        if [[ -f "$installs_ini" && ! -L "$installs_ini" ]]; then
+            candidate=$(find_install_default "$installs_ini" '') || candidate=
+        fi
+        if [[ -z "$candidate" ]]; then
+            candidate=$(find_install_default "$ini" Install) || candidate=
+        fi
+        if [[ -z "$candidate" || "$candidate" == "$preferred_profile" ]]; then
+            exit 0
+        fi
+        if [[ ! -f "$dest/$candidate/brands.sqlite" && ! -f "$dest/$candidate/prefs.js" ]]; then
+            exit 0
+        fi
+        if [[ "$(flock --help 2>&1)" == *--fcntl* ]]; then
+            use_ofd_locks=1
+        fi
+        check_profile_root_locks "$dest" >/dev/null 2>&1 || exit 0
+        tmp_ini=$(mktemp "$dest/.profiles.ini.stabilizing.XXXXXXXX") || exit 1
+        trap 'rm -f -- "$tmp_ini"' EXIT
+        {
+            while IFS= read -r line || [[ -n "$line" ]]; do
+                line=${line%$'\r'}
+                if [[ "$line" == \[*\] ]]; then
+                    section=${line:1:-1}
+                fi
+                if [[ "$section" == Profile* ]]; then
+                    [[ "$line" == Default=* ]] && continue
+                    if [[ -n "$candidate" && "$line" == "Path=$candidate" ]]; then
+                        printf '%s\nDefault=1\n' "$line" || exit 1
+                        candidate=
+                        continue
+                    fi
+                fi
+                printf '%s\n' "$line" || exit 1
+            done < "$ini"
+        } > "$tmp_ini" || exit 1
+        mv -fT -- "$tmp_ini" "$ini" || exit 1
+    )
+}
+
 migrate_legacy_profiles 0 "$@"
+if [[ -z "${MOZ_LEGACY_PROFILES+x}" ]]; then
+    stabilize_default_profile "$@" || true
+    export MOZ_LEGACY_PROFILES=1
+fi
 exec "$browser_bin" "$@"

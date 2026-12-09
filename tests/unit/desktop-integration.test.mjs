@@ -377,3 +377,50 @@ test('stratacat.sh --migrate-legacy backs up and reimports without launching', (
   assert.equal(readFileSync(join(legacy, 'profiles.ini'), 'utf8'), profiles);
   assert.equal(readFileSync(join(legacy, 'profile/prefs.js'), 'utf8'), 'legacy prefs');
 });
+
+test('stratacat.sh exports MOZ_LEGACY_PROFILES=1 and promotes populated dedicated profiles over empty stubs', (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'stratacat-stable-profile-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const repo = join(root, 'repo');
+  const home = join(root, 'home');
+  const config = join(root, 'xdg-config');
+  const bin = join(root, 'bin');
+  const dest = join(config, 'mozilla/stratacat');
+  const emptyStub = join(dest, 'aaaa.default');
+  const realProfile = join(dest, 'bbbb.default-default');
+  const browserDir = join(repo, 'build/obj-stratacat/dist/bin');
+  for (const dir of [home, bin, emptyStub, realProfile, browserDir]) {
+    mkdirSync(dir, { recursive: true });
+  }
+  writeFileSync(join(realProfile, 'brands.sqlite'), 'real catalog');
+  writeFileSync(join(dest, 'installs.ini'), '[OLDHASH1]\nDefault=bbbb.default-default\nLocked=1\n');
+  writeFileSync(
+    join(dest, 'profiles.ini'),
+    '[InstallOLDHASH1]\nDefault=bbbb.default-default\nLocked=1\n\n[Profile0]\nName=default\nIsRelative=1\nPath=aaaa.default\nDefault=1\n\n[Profile1]\nName=default-default\nIsRelative=1\nPath=bbbb.default-default\n\n[General]\nStartWithLastProfile=1\nVersion=2\n',
+  );
+  copyLauncher(repo);
+  writeFileSync(
+    join(browserDir, 'stratacat'),
+    "#!/bin/bash\nprintf 'MOZ_LEGACY_PROFILES=%s\\n' \"${MOZ_LEGACY_PROFILES:-}\"\n",
+    { mode: 0o755 },
+  );
+  linkCommands(bin, ['bash', 'dirname', 'flock', 'mkdir', 'mktemp', 'mv', 'realpath', 'readlink', 'rm', 'stat', 'uname']);
+
+  const env = { ...launchEnv(root, bin), XDG_CONFIG_HOME: config };
+  const first = spawnSync(join(bin, 'bash'), [join(repo, 'stratacat.sh')], { env, encoding: 'utf8' });
+  assert.equal(first.status, 0, first.stderr);
+  assert.equal(first.stdout.trim(), 'MOZ_LEGACY_PROFILES=1');
+  const updated = readFileSync(join(dest, 'profiles.ini'), 'utf8');
+  assert.match(updated, /\[Profile1\][\s\S]*Path=bbbb\.default-default\nDefault=1/);
+  assert.doesNotMatch(updated, /\[Profile0\][\s\S]*Default=1[\s\S]*\[Profile1\]/);
+
+  // Once Default=1 points at a populated profile, never override it even if installs.ini disagrees.
+  const thirdProfile = join(dest, 'cccc.default-default-1');
+  mkdirSync(thirdProfile, { recursive: true });
+  writeFileSync(join(thirdProfile, 'brands.sqlite'), 'newer empty');
+  writeFileSync(join(dest, 'installs.ini'), '[NEWHASH2]\nDefault=cccc.default-default-1\nLocked=1\n');
+  const second = spawnSync(join(bin, 'bash'), [join(repo, 'stratacat.sh')], { env, encoding: 'utf8' });
+  assert.equal(second.status, 0, second.stderr);
+  assert.equal(second.stdout.trim(), 'MOZ_LEGACY_PROFILES=1');
+  assert.match(readFileSync(join(dest, 'profiles.ini'), 'utf8'), /Path=bbbb\.default-default\nDefault=1/);
+});
