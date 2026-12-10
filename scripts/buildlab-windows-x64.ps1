@@ -198,20 +198,11 @@ $extraPaths = @(
 if ($LlvmBin) {
     $extraPaths += $LlvmBin
 }
-if ($env:VC_PATH) {
-    $vcBin = Join-Path $env:VC_PATH 'bin\Hostx64\x64'
-    if (Test-Path -LiteralPath (Join-Path $vcBin 'link.exe') -PathType Leaf) {
-        $extraPaths += $vcBin
-    }
-}
-$extraPaths += @(
-    (Join-Path $MozillaBuildDir 'bin'),
-    (Join-Path $MozillaBuildDir 'msys2\usr\bin')
-)
 $userCargo = Join-Path $env:USERPROFILE '.cargo\bin'
 if (Test-Path -LiteralPath $userCargo -PathType Container) {
     $extraPaths += $userCargo
 }
+# Keep msys2/usr/bin off PATH during cargo install so GNU link.exe never shadows MSVC link.exe.
 $env:PATH = (($extraPaths -join ';') + ';' + $env:PATH)
 
 # 1f. Install job-scoped cbindgen into $CARGO_HOME (zero writes to host user profile)
@@ -227,6 +218,9 @@ try {
     $env:TEMP = $prevTemp
     $env:TMP = $prevTmp
 }
+
+# Append MozillaBuild bins at the end of PATH so Windows/MSVC tools retain precedence.
+$env:PATH = ($env:PATH + ';' + (Join-Path $MozillaBuildDir 'bin') + ';' + (Join-Path $MozillaBuildDir 'msys2\usr\bin'))
 $CbindgenExe = Join-Path $JobTools 'cargo\bin\cbindgen.exe'
 if (-not (Test-Path -LiteralPath $CbindgenExe -PathType Leaf)) {
     throw "Missing cbindgen.exe at $CbindgenExe"
