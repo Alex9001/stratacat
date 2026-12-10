@@ -244,9 +244,11 @@ if (-not $env:WIN32_REDIST_DIR) {
 
 # If host MSVC omits ATL headers/libs, build a job-scoped VC_PATH overlay inside .t\vc
 # combining the host MSVC toolchain with the official Microsoft ATL VSIX packages (1.5 MB).
+$StagedVcBin = $null
 if ($env:VC_PATH -and -not (Test-Path -LiteralPath (Join-Path $env:VC_PATH 'atlmfc\include\atlbase.h') -PathType Leaf)) {
     Write-Host 'Staging job-scoped MSVC + ATL/MFC overlay in .t\vc (zero host mutation)...'
-    $JobVc = Join-Path $JobTools 'vc'
+    $vcVerName = Split-Path -Leaf $env:VC_PATH
+    $JobVc = Join-Path (Join-Path $JobTools 'vc') $vcVerName
     foreach ($sub in @('bin\Hostx64\x64', 'include', 'lib\x64')) {
         $srcSub = Join-Path $env:VC_PATH $sub
         $dstSub = Join-Path $JobVc $sub
@@ -285,6 +287,7 @@ if ($env:VC_PATH -and -not (Test-Path -LiteralPath (Join-Path $env:VC_PATH 'atlm
         throw "Incomplete staged ATL overlay in $JobVc"
     }
     $env:VC_PATH = $JobVc
+    $StagedVcBin = Join-Path $JobVc 'bin\Hostx64\x64'
 }
 
 $extraPaths = @(
@@ -317,7 +320,11 @@ try {
     $env:TMP = $prevTmp
 }
 
-# Append MozillaBuild bins at the end of PATH so Windows/MSVC tools retain precedence.
+# Prepend staged VC bin ahead of host VC on PATH (so configure finds staged cl.exe + ATL),
+# and append MozillaBuild bins at the end of PATH so Windows/MSVC tools retain precedence.
+if ($StagedVcBin) {
+    $env:PATH = ($StagedVcBin + ';' + $env:PATH)
+}
 $env:PATH = ($env:PATH + ';' + (Join-Path $MozillaBuildDir 'bin') + ';' + (Join-Path $MozillaBuildDir 'msys2\usr\bin'))
 $CbindgenExe = Join-Path $JobTools 'cargo\bin\cbindgen.exe'
 if (-not (Test-Path -LiteralPath $CbindgenExe -PathType Leaf)) {
