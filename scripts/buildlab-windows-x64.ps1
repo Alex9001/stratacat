@@ -68,6 +68,14 @@ $VersionFile = Join-Path $MozillaBuildDir 'VERSION'
 if (-not (Test-Path -LiteralPath $VersionFile -PathType Leaf)) {
     Set-Content -LiteralPath $VersionFile -Value '4.1' -Encoding ASCII
 }
+New-Item -ItemType Directory -Force -Path (Join-Path $MozillaBuildDir 'msys2\tmp') | Out-Null
+$Autorebase = Join-Path $MozillaBuildDir 'msys2\autorebase.bat'
+$DashExe = Join-Path $MozillaBuildDir 'msys2\usr\bin\dash.exe'
+if (Test-Path -LiteralPath $Autorebase -PathType Leaf) {
+    Invoke-Checked 'cmd.exe' @('/c', $Autorebase)
+} elseif (Test-Path -LiteralPath $DashExe -PathType Leaf) {
+    Invoke-Checked $DashExe @('-c', '/usr/bin/rebaseall')
+}
 $BashExe = Join-Path $MozillaBuildDir 'msys2\usr\bin\bash.exe'
 $ShExe = Join-Path $MozillaBuildDir 'msys2\usr\bin\sh.exe'
 if (-not (Test-Path -LiteralPath $BashExe -PathType Leaf)) {
