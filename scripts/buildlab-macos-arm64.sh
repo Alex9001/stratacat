@@ -23,19 +23,24 @@ export XDG_CONFIG_HOME="$JOB_TOOLS/xdg-config"
 export XDG_DATA_HOME="$JOB_TOOLS/xdg-data"
 
 echo "=== [1/6] Staging job-scoped macOS ARM64 toolchain in $JOB_TOOLS ==="
-curl -fsSL --retry 3 https://github.com/astral-sh/uv/releases/latest/download/uv-aarch64-apple-darwin.tar.gz \
+curl -4 -fsSL --retry 5 --retry-all-errors --connect-timeout 15 \
+  https://github.com/astral-sh/uv/releases/latest/download/uv-aarch64-apple-darwin.tar.gz \
   | tar -xz -C "$JOB_TOOLS/uv-stage"
 UV_BIN=$(find "$JOB_TOOLS/uv-stage" -maxdepth 3 -name uv -type f | head -n 1)
 [[ -n "$UV_BIN" ]] || { echo "Failed to locate extracted uv binary" >&2; exit 1; }
 install -m755 "$UV_BIN" "$JOB_TOOLS/bin/uv"
 
-curl -fsSL --retry 3 https://dl.google.com/go/go1.27.5.darwin-arm64.tar.gz \
+curl -4 -fsSL --retry 5 --retry-all-errors --connect-timeout 15 \
+  https://dl.google.com/go/go1.27.5.darwin-arm64.tar.gz \
   | tar -xz -C "$JOB_TOOLS"
 
 export PATH="$JOB_TOOLS/go/bin:$JOB_TOOLS/cargo/bin:$JOB_TOOLS/bin:$PATH"
 
-curl -fsSL --retry 3 https://sh.rustup.rs \
-  | sh -s -- -y --no-modify-path --profile minimal --default-toolchain stable
+curl -4 -fsSL --retry 5 --retry-all-errors --connect-timeout 15 \
+  -o "$JOB_TOOLS/bin/rustup-init" \
+  https://static.rust-lang.org/rustup/dist/aarch64-apple-darwin/rustup-init
+chmod +x "$JOB_TOOLS/bin/rustup-init"
+RUSTUP_USE_CURL=1 "$JOB_TOOLS/bin/rustup-init" -y --no-modify-path --profile minimal --default-toolchain stable
 
 "$JOB_TOOLS/bin/uv" python install 3.12
 STRATACAT_PYTHON=$("$JOB_TOOLS/bin/uv" python find --managed-python 3.12)
