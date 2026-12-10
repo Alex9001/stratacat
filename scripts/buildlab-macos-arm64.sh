@@ -42,17 +42,29 @@ curl -4 -fsSL --retry 5 --retry-all-errors --connect-timeout 15 \
 chmod +x "$JOB_TOOLS/bin/rustup-init"
 RUSTUP_USE_CURL=1 "$JOB_TOOLS/bin/rustup-init" -y --no-modify-path --profile minimal --default-toolchain stable
 
+curl -4 -fsSL --retry 5 --retry-all-errors --connect-timeout 15 \
+  https://nodejs.org/dist/v22.21.1/node-v22.21.1-darwin-arm64.tar.xz \
+  | tar -xJ -C "$JOB_TOOLS"
+NODE_DIR="$JOB_TOOLS/node-v22.21.1-darwin-arm64"
+export PATH="$NODE_DIR/bin:$PATH"
+export NODEJS="$NODE_DIR/bin/node"
+
+cargo install --locked cbindgen
+export CBINDGEN="$CARGO_HOME/bin/cbindgen"
+
 "$JOB_TOOLS/bin/uv" python install 3.12
 STRATACAT_PYTHON=$("$JOB_TOOLS/bin/uv" python find --managed-python 3.12)
 export STRATACAT_PYTHON
 
-echo "Host: $(uname -a)"
-echo "SDK:  $(xcrun --show-sdk-path) ($(xcrun --show-sdk-version))"
-echo "Clang: $(clang --version | head -n 1)"
-echo "Python: $("$STRATACAT_PYTHON" --version)"
-echo "Go:     $(go version)"
-echo "Rust:   $(rustc --version)"
-echo "Cargo:  $(cargo --version)"
+echo "Host:     $(uname -a)"
+echo "SDK:      $(xcrun --show-sdk-path) ($(xcrun --show-sdk-version))"
+echo "Clang:    $(clang --version | head -n 1)"
+echo "Python:   $("$STRATACAT_PYTHON" --version)"
+echo "Go:       $(go version)"
+echo "Rust:     $(rustc --version)"
+echo "Cargo:    $(cargo --version)"
+echo "Node:     $("$NODEJS" --version)"
+echo "cbindgen: $("$CBINDGEN" --version)"
 
 echo "=== [2/6] Running native macOS ARM64 Go test suites (-race) ==="
 go test -C "$REPO_DIR/tools/vpn-bridge" -count=1 -race ./...
@@ -64,12 +76,12 @@ cd "$REPO_DIR"
 ./scripts/apply-patches.sh
 
 echo "=== [4/6] Building and packaging Stratacat for macOS ARM64 ==="
-STRATACAT_ENABLE_BOOTSTRAP=1 STRATACAT_DISABLE_TESTS=1 ./scripts/build.sh
+STRATACAT_DISABLE_TESTS=1 ./scripts/build.sh
 (
   # shellcheck source=common.sh
   source "$REPO_DIR/scripts/common.sh"
   enter_source
-  STRATACAT_ENABLE_BOOTSTRAP=1 STRATACAT_DISABLE_TESTS=1 run_mach package
+  STRATACAT_DISABLE_TESTS=1 run_mach package
 )
 ./scripts/package-macos.sh --arch arm64
 

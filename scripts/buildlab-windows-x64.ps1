@@ -27,7 +27,7 @@ function Remove-LongPathTree {
     New-Item -ItemType Directory -Force -Path $empty | Out-Null
     try {
         # robocopy handles >260-char paths cleanly where PowerShell 5.1 Remove-Item fails.
-        & robocopy.exe $empty $Path /MIR /NFL /NDL /NJH /NJS /NC /NS /NP /R:1 /W:1 | Out-Null
+        & robocopy.exe $empty $Path /MIR /MT:16 /NFL /NDL /NJH /NJS /NC /NS /NP /R:1 /W:1 | Out-Null
         $global:LASTEXITCODE = 0
         Remove-Item -LiteralPath $Path -Recurse -Force -ErrorAction SilentlyContinue
     } finally {
@@ -53,8 +53,11 @@ $env:GOMODCACHE = Join-Path $JobTools 'gomodcache'
 $env:XDG_CACHE_HOME = Join-Path $JobTools 'xdg-cache'
 $env:UV_CACHE_DIR = Join-Path $JobTools 'uv-cache'
 $env:UV_PYTHON_INSTALL_DIR = Join-Path $JobTools 'uv-python'
-$env:STRATACAT_ENABLE_BOOTSTRAP = '1'
 $env:STRATACAT_DISABLE_TESTS = '1'
+if (-not $env:RUSTUP_HOME) {
+    $env:RUSTUP_HOME = Join-Path $env:USERPROFILE '.rustup'
+}
+$env:CARGO_HOME = Join-Path $JobTools 'cargo'
 
 Add-Type -AssemblyName System.IO.Compression, System.IO.Compression.FileSystem
 
@@ -130,25 +133,52 @@ if (-not $Py312) {
 }
 $env:STRATACAT_PYTHON = ($Py312 -replace '\\', '/')
 
-# 1d. Detect host Visual Studio / Windows SDK (if present) so configure skips private vs bootstrap
-if (-not $env:VC_PATH) {
-    $vsRoots = @()
-    $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
-    if (Test-Path -LiteralPath $vswhere -PathType Leaf) {
-        $found = & $vswhere -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
-        if ($LASTEXITCODE -eq 0 -and $found) { $vsRoots += $found }
-    }
-    if (Test-Path -LiteralPath 'C:\SHADOWFRAG-BuildTools2022' -PathType Container) {
-        $vsRoots += 'C:\SHADOWFRAG-BuildTools2022'
-    }
-    foreach ($root in $vsRoots) {
+# 1d. Stage job-scoped Node.js 22.21.1 and NASM 2.16.03
+$NodeZip = Join-Path $JobTools 'node-v22.21.1-win-x64.zip'
+Invoke-Checked 'curl.exe' @('-fsSL', '--retry', '3', '-o', $NodeZip, 'https://nodejs.org/dist/v22.21.1/node-v22.21.1-win-x64.zip')
+[IO.Compression.ZipFile]::ExtractToDirectory($NodeZip, $JobTools)
+$NodeDir = Join-Path $JobTools 'node-v22.21.1-win-x64'
+$NodeExe = Join-Path $NodeDir 'node.exe'
+if (-not (Test-Path -LiteralPath $NodeExe -PathType Leaf)) {
+    throw "Missing extracted node.exe at $NodeExe"
+}
+$env:NODEJS = ($NodeExe -replace '\\', '/')
+
+$NasmZip = Join-Path $JobTools 'nasm-2.16.03-win64.zip'
+Invoke-Checked 'curl.exe' @('-fsSL', '--retry', '3', '-o', $NasmZip, 'https://www.nasm.us/pub/nasm/releasebuilds/2.16.03/win64/nasm-2.16.03-win64.zip')
+[IO.Compression.ZipFile]::ExtractToDirectory($NasmZip, $JobTools)
+$NasmDir = Join-Path $JobTools 'nasm-2.16.03'
+$NasmExe = Join-Path $NasmDir 'nasm.exe'
+if (-not (Test-Path -LiteralPath $NasmExe -PathType Leaf)) {
+    throw "Missing extracted nasm.exe at $NasmExe"
+}
+$env:NASM = ($NasmExe -replace '\\', '/')
+
+# 1e. Detect host Visual Studio / LLVM / Windows SDK
+$LlvmBin = $null
+$vsRoots = @()
+$vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+if (Test-Path -LiteralPath $vswhere -PathType Leaf) {
+    $found = & $vswhere -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+    if ($LASTEXITCODE -eq 0 -and $found) { $vsRoots += $found }
+}
+if (Test-Path -LiteralPath 'C:\SHADOWFRAG-BuildTools2022' -PathType Container) {
+    $vsRoots += 'C:\SHADOWFRAG-BuildTools2022'
+}
+foreach ($root in $vsRoots) {
+    if (-not $env:VC_PATH) {
         $msvcRoot = Join-Path $root 'VC\Tools\MSVC'
         if (Test-Path -LiteralPath $msvcRoot -PathType Container) {
             $latestVc = Get-ChildItem -LiteralPath $msvcRoot -Directory | Sort-Object Name -Descending | Select-Object -First 1
             if ($latestVc) {
                 $env:VC_PATH = $latestVc.FullName
-                break
             }
+        }
+    }
+    if (-not $LlvmBin) {
+        $candidateLlvm = Join-Path $root 'VC\Tools\Llvm\x64\bin'
+        if (Test-Path -LiteralPath (Join-Path $candidateLlvm 'clang-cl.exe') -PathType Leaf) {
+            $LlvmBin = $candidateLlvm
         }
     }
 }
@@ -161,6 +191,14 @@ if (-not $env:WINDOWSSDKDIR) {
 
 $extraPaths = @(
     (Join-Path $JobTools 'go\bin'),
+    (Join-Path $JobTools 'cargo\bin'),
+    $NodeDir,
+    $NasmDir
+)
+if ($LlvmBin) {
+    $extraPaths += $LlvmBin
+}
+$extraPaths += @(
     (Join-Path $MozillaBuildDir 'msys2\usr\bin'),
     (Join-Path $MozillaBuildDir 'bin')
 )
@@ -170,11 +208,23 @@ if (Test-Path -LiteralPath $userCargo -PathType Container) {
 }
 $env:PATH = (($extraPaths -join ';') + ';' + $env:PATH)
 
-Write-Host "Host:   $([System.Environment]::OSVersion.VersionString)"
-Write-Host "Python: $(& $Py312 --version)"
-Write-Host "Go:     $(& $GoExe version)"
-Write-Host "Rust:   $(rustc --version)"
-Write-Host "Cargo:  $(cargo --version)"
+# 1f. Install job-scoped cbindgen into $CARGO_HOME (zero writes to host user profile)
+Invoke-Checked 'cargo' @('install', '--locked', 'cbindgen')
+$CbindgenExe = Join-Path $JobTools 'cargo\bin\cbindgen.exe'
+if (-not (Test-Path -LiteralPath $CbindgenExe -PathType Leaf)) {
+    throw "Missing cbindgen.exe at $CbindgenExe"
+}
+$env:CBINDGEN = ($CbindgenExe -replace '\\', '/')
+
+Write-Host "Host:     $([System.Environment]::OSVersion.VersionString)"
+Write-Host "Python:   $(& $Py312 --version)"
+Write-Host "Go:       $(& $GoExe version)"
+Write-Host "Rust:     $(rustc --version)"
+Write-Host "Cargo:    $(cargo --version)"
+Write-Host "Node:     $(& $NodeExe --version)"
+Write-Host "NASM:     $(& $NasmExe -v)"
+Write-Host "cbindgen: $(& $CbindgenExe --version)"
+Write-Host "clang-cl: $((& clang-cl --version | Select-Object -First 1))"
 Write-Host "VC_PATH=$env:VC_PATH"
 Write-Host "WINDOWSSDKDIR=$env:WINDOWSSDKDIR"
 
@@ -191,11 +241,11 @@ $BuildLines = @(
     "cd '$RepoPosix'"
     './scripts/fetch-upstream.sh'
     './scripts/apply-patches.sh'
-    'STRATACAT_ENABLE_BOOTSTRAP=1 STRATACAT_DISABLE_TESTS=1 ./scripts/build.sh'
+    'STRATACAT_DISABLE_TESTS=1 ./scripts/build.sh'
     '('
     '  source ./scripts/common.sh'
     '  enter_source'
-    '  STRATACAT_ENABLE_BOOTSTRAP=1 STRATACAT_DISABLE_TESTS=1 run_mach package'
+    '  STRATACAT_DISABLE_TESTS=1 run_mach package'
     ')'
 )
 [IO.File]::WriteAllText($RunBuildSh, (($BuildLines -join "`n") + "`n"), [Text.UTF8Encoding]::new($false))
