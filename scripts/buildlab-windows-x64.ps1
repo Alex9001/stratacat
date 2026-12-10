@@ -17,12 +17,35 @@ function Invoke-Checked {
 }
 
 $RepoDir = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
-$JobTools = Join-Path $RepoDir '.job-tools'
+$JobTools = Join-Path $RepoDir '.t'
 $ArtifactsDir = if ($env:BUILDLAB_ARTIFACTS) { $env:BUILDLAB_ARTIFACTS } else { Join-Path $RepoDir 'dist' }
+
+function Remove-LongPathTree {
+    param([Parameter(Mandatory = $true)][string]$Path)
+    if (-not (Test-Path -LiteralPath $Path)) { return }
+    $empty = Join-Path ([IO.Path]::GetTempPath()) ('sc-empty-' + [guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Force -Path $empty | Out-Null
+    try {
+        # robocopy handles >260-char paths cleanly where PowerShell 5.1 Remove-Item fails.
+        & robocopy.exe $empty $Path /MIR /NFL /NDL /NJH /NJS /NC /NS /NP /R:1 /W:1 | Out-Null
+        $global:LASTEXITCODE = 0
+        Remove-Item -LiteralPath $Path -Recurse -Force -ErrorAction SilentlyContinue
+    } finally {
+        Remove-Item -LiteralPath $empty -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
 
 New-Item -ItemType Directory -Force -Path $JobTools, $ArtifactsDir | Out-Null
 
-$env:MOZBUILD_STATE_PATH = Join-Path $JobTools 'mozbuild'
+# Keep source and object directories under Mozilla's 62-char Windows path limit.
+$SrcDir = Join-Path $RepoDir 's'
+$ObjDir = Join-Path $RepoDir 'o'
+$env:STRATACAT_SRC_DIR = ($SrcDir -replace '\\', '/')
+$env:STRATACAT_OBJ_DIR = ($ObjDir -replace '\\', '/')
+
+try {
+
+$env:MOZBUILD_STATE_PATH = Join-Path $JobTools 'mb'
 $env:GOROOT = Join-Path $JobTools 'go'
 $env:GOPATH = Join-Path $JobTools 'gopath'
 $env:GOCACHE = Join-Path $JobTools 'gocache'
@@ -51,7 +74,7 @@ $SevenZr = Join-Path $JobTools '7zr.exe'
 $SevenZInstaller = Join-Path $JobTools '7z2301-x64.exe'
 $SevenZDir = Join-Path $JobTools '7zip'
 $MozillaBuildInstaller = Join-Path $JobTools 'MozillaBuildSetup-Latest.exe'
-$MozillaBuildDir = Join-Path $JobTools 'mozilla-build'
+$MozillaBuildDir = Join-Path $JobTools 'mbld'
 
 Invoke-Checked 'curl.exe' @('-fsSL', '--retry', '3', '-o', $SevenZr, 'https://www.7-zip.org/a/7zr.exe')
 Invoke-Checked 'curl.exe' @('-fsSL', '--retry', '3', '-o', $SevenZInstaller, 'https://www.7-zip.org/a/7z2301-x64.exe')
@@ -209,3 +232,9 @@ Write-Host "=== [6/6] Exporting verified Windows x64 artifacts to $ArtifactsDir 
 Copy-Item -LiteralPath $ZipPath -Destination $ArtifactsDir -Force
 Copy-Item -LiteralPath (Join-Path $RepoDir 'dist\SHA256SUMS') -Destination $ArtifactsDir -Force
 Get-ChildItem -LiteralPath $ArtifactsDir | Format-Table Name, Length
+} finally {
+    # Clean deep build trees (including >260-char paths) so BuildLab host cleanup always succeeds.
+    foreach ($dir in @($ObjDir, $SrcDir, (Join-Path $RepoDir 'build'), $JobTools)) {
+        Remove-LongPathTree $dir
+    }
+}
