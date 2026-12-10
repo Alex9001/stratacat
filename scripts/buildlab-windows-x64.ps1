@@ -176,10 +176,44 @@ foreach ($root in $vsRoots) {
         }
     }
     if (-not $LlvmBin) {
-        $candidateLlvm = Join-Path $root 'VC\Tools\Llvm\x64\bin'
-        if (Test-Path -LiteralPath (Join-Path $candidateLlvm 'clang-cl.exe') -PathType Leaf) {
-            $LlvmBin = $candidateLlvm
+        foreach ($sub in @('VC\Tools\Llvm\x64\bin', 'VC\Tools\Llvm\bin')) {
+            $candidateLlvm = Join-Path $root $sub
+            if ((Test-Path -LiteralPath (Join-Path $candidateLlvm 'clang-cl.exe') -PathType Leaf) -and
+                (Test-Path -LiteralPath (Join-Path $candidateLlvm 'clang.exe') -PathType Leaf) -and
+                (Test-Path -LiteralPath (Join-Path $candidateLlvm 'lld-link.exe') -PathType Leaf) -and
+                (Test-Path -LiteralPath (Join-Path $candidateLlvm 'libclang.dll') -PathType Leaf)) {
+                $LlvmBin = $candidateLlvm
+                break
+            }
         }
+    }
+}
+if (-not $LlvmBin) {
+    $hostLlvmCandidates = @('C:\Program Files\LLVM\bin')
+    $existingClangCl = Get-Command clang-cl -CommandType Application -ErrorAction SilentlyContinue
+    if ($existingClangCl) {
+        $hostLlvmCandidates = @((Split-Path -Parent $existingClangCl.Source)) + $hostLlvmCandidates
+    }
+    foreach ($candidateLlvm in $hostLlvmCandidates) {
+        if ($candidateLlvm -and
+            (Test-Path -LiteralPath (Join-Path $candidateLlvm 'clang-cl.exe') -PathType Leaf) -and
+            (Test-Path -LiteralPath (Join-Path $candidateLlvm 'clang.exe') -PathType Leaf) -and
+            (Test-Path -LiteralPath (Join-Path $candidateLlvm 'lld-link.exe') -PathType Leaf) -and
+            (Test-Path -LiteralPath (Join-Path $candidateLlvm 'libclang.dll') -PathType Leaf)) {
+            $LlvmBin = $candidateLlvm
+            break
+        }
+    }
+}
+if (-not $LlvmBin) {
+    Write-Host 'Staging job-scoped LLVM 19.1.7 (clang-cl, clang, lld-link, libclang.dll)...'
+    $LlvmInstaller = Join-Path $JobTools 'LLVM-19.1.7-win64.exe'
+    $LlvmDir = Join-Path $JobTools 'llvm'
+    Invoke-Checked 'curl.exe' @('-fsSL', '--retry', '3', '-o', $LlvmInstaller, 'https://github.com/llvm/llvm-project/releases/download/llvmorg-19.1.7/LLVM-19.1.7-win64.exe')
+    Invoke-Checked $SevenZ @('x', '-y', "-o$LlvmDir", $LlvmInstaller)
+    $LlvmBin = Join-Path $LlvmDir 'bin'
+    if (-not (Test-Path -LiteralPath (Join-Path $LlvmBin 'clang-cl.exe') -PathType Leaf)) {
+        throw "Missing extracted clang-cl.exe at $LlvmBin"
     }
 }
 if (-not $env:WINDOWSSDKDIR) {
