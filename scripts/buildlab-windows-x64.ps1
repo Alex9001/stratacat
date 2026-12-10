@@ -154,6 +154,53 @@ if (-not (Test-Path -LiteralPath $NasmExe -PathType Leaf)) {
 }
 $env:NASM = ($NasmExe -replace '\\', '/')
 
+# 1d-2. Stage job-scoped Windows App SDK DLLs (pinned in ESR 153 toolchains.yml) and windows-rs 0.62.2 crate
+$WinAppZip = Join-Path $JobTools 'Microsoft.WindowsAppRuntime.Redist.2.2.zip'
+Invoke-Checked 'curl.exe' @('-fsSL', '--retry', '3', '-o', $WinAppZip, 'https://aka.ms/windowsappsdk/2.2/2.2.0/Microsoft.WindowsAppRuntime.Redist.2.2.zip')
+$winAppHash = (Get-FileHash -LiteralPath $WinAppZip -Algorithm SHA256).Hash.ToLowerInvariant()
+if ($winAppHash -ne 'ab078d5b1d730f093ed4e1a33d0e709d1dbca85fa4a10f546cc6824e3b48057f') {
+    throw "SHA-256 mismatch for Microsoft.WindowsAppRuntime.Redist.2.2.zip: $winAppHash"
+}
+$WinAppMsixDir = Join-Path $JobTools 'winappsdk-msix'
+$WinAppSdkDir = Join-Path $JobTools 'winappsdk'
+New-Item -ItemType Directory -Force -Path $WinAppMsixDir, $WinAppSdkDir | Out-Null
+Invoke-Checked $SevenZ @('e', '-y', "-o$WinAppMsixDir", $WinAppZip, 'MSIX/win10-x64/Microsoft.WindowsAppRuntime.2.msix')
+$WinAppMsix = Join-Path $WinAppMsixDir 'Microsoft.WindowsAppRuntime.2.msix'
+if (-not (Test-Path -LiteralPath $WinAppMsix -PathType Leaf)) {
+    throw "Missing extracted Microsoft.WindowsAppRuntime.2.msix at $WinAppMsix"
+}
+$winAppDlls = @(
+    'CoreMessagingXP.dll',
+    'marshal.dll',
+    'Microsoft.InputStateManager.dll',
+    'Microsoft.Internal.FrameworkUdk.dll',
+    'Microsoft.UI.Composition.OSSupport.dll',
+    'Microsoft.UI.Input.dll',
+    'Microsoft.UI.Windowing.Core.dll',
+    'Microsoft.UI.Windowing.dll',
+    'Microsoft.WindowsAppRuntime.dll',
+    'Microsoft.WindowsAppRuntime.Insights.Resource.dll'
+)
+Invoke-Checked $SevenZ (@('e', '-y', "-o$WinAppSdkDir", $WinAppMsix) + $winAppDlls)
+foreach ($dll in $winAppDlls) {
+    if (-not (Test-Path -LiteralPath (Join-Path $WinAppSdkDir $dll) -PathType Leaf)) {
+        throw "Missing Windows App SDK DLL: $dll"
+    }
+}
+Remove-Item -LiteralPath $WinAppZip, $WinAppMsixDir -Recurse -Force
+$env:MOZ_WINDOWS_APP_SDK_DIR = ($WinAppSdkDir -replace '\\', '/')
+
+$WinRsCrate = Join-Path $JobTools 'windows-0.62.2.crate'
+$WinRsBase = Join-Path $JobTools 'windows-rs'
+New-Item -ItemType Directory -Force -Path $WinRsBase | Out-Null
+Invoke-Checked 'curl.exe' @('-fsSL', '--retry', '3', '-o', $WinRsCrate, 'https://static.crates.io/crates/windows/windows-0.62.2.crate')
+Invoke-Checked 'C:\Windows\System32\tar.exe' @('-xzf', $WinRsCrate, '-C', $WinRsBase)
+$WinRsDir = Join-Path $WinRsBase 'windows-0.62.2'
+if (-not (Test-Path -LiteralPath (Join-Path $WinRsDir 'Cargo.toml') -PathType Leaf)) {
+    throw "Missing extracted windows-0.62.2 crate at $WinRsDir"
+}
+$env:MOZ_WINDOWS_RS_DIR = ($WinRsDir -replace '\\', '/')
+
 # 1e. Detect host Visual Studio / LLVM / Windows SDK
 $LlvmBin = $null
 $vsRoots = @()
