@@ -137,6 +137,28 @@ var BrandDialogs = class {
     }
   }
 
+  openPrivacyOnboarding(presetIds, apply) {
+    const dialog = this.createDialog("onboarding-title");
+    if (!dialog) {
+      return false;
+    }
+    const { controller } = this;
+    dialog.append(controller.label(controller.element("p"), "onboarding-intro"));
+    const select = this.select(presetIds.map(id => ["preset-" + id, id]), "airgap");
+    const description = controller.element("p");
+    const describe = () => controller.label(description, "preset-" + select.value + "-description");
+    describe();
+    select.addEventListener("change", describe);
+    dialog.append(this.field("onboarding-preset", select), description);
+    dialog.append(this.actions(
+      controller.button("onboarding-dismiss", () => dialog.close()),
+      controller.button("onboarding-apply", () => dialog.close(select.value)),
+    ));
+    dialog.addEventListener("close", () => apply(dialog.returnValue || "airgap"), { once: true });
+    this.show(dialog);
+    return true;
+  }
+
   openEditor(brand) {
     const { controller } = this;
     let brandUuid = brand?.uuid;

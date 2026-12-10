@@ -1,0 +1,57 @@
+#brandbrowser-profile-hardening {
+  padding: 1rem;
+  margin-block-end: 1rem;
+  border: 1px solid var(--border-color, GrayText);
+  border-radius: 8px;
+}
+#brandbrowser-profile-hardening .brandbrowser-preset-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(13rem, 100%), 1fr));
+  gap: .5rem;
+}
+#brandbrowser-profile-hardening .brandbrowser-preset-grid button {
+  display: grid;
+  align-content: start;
+  gap: .4rem;
+  padding: .8rem;
+  white-space: normal;
+  text-align: start;
+  font: inherit;
+}
+#brandbrowser-profile-hardening .brandbrowser-preset-grid button[aria-pressed="true"] {
+  outline: 2px solid AccentColor;
+  outline-offset: -2px;
+}
+#brandbrowser-profile-hardening .brandbrowser-preset-grid small {
+  font-weight: bold;
+  color: var(--link-color);
+}
+#brandbrowser-profile-hardening details,
+.brandbrowser-referer-editor {
+  margin-block-start: 1rem;
+}
+#brandbrowser-profile-hardening summary {
+  cursor: pointer;
+  font-weight: 600;
+}
+#brandbrowser-profile-hardening form,
+.brandbrowser-referer-editor,
+#brandbrowser-profile-hardening details > label {
+  display: flex;
+  align-items: end;
+  flex-wrap: wrap;
+  gap: .5rem;
+  margin-block: .7rem;
+}
+#brandbrowser-profile-hardening label,
+.brandbrowser-referer-editor label {
+  display: grid;
+  gap: .25rem;
+}
+#brandbrowser-profile-hardening form label {
+  flex: 1 1 12rem;
+}
+#brandbrowser-profile-hardening [hidden],
+.brandbrowser-referer-editor [hidden] {
+  display: none !important;
+}

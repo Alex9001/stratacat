@@ -335,6 +335,442 @@
       "datareporting.policy.dataSubmissionEnabled": {
         "Value": false,
         "Status": "locked"
+      },
+      "privacy.userContext.enabled": {
+        "Value": true,
+        "Status": "locked"
+      },
+      "privacy.userContext.ui.enabled": {
+        "Value": true,
+        "Status": "locked"
+      },
+      "places.history.enabled": {
+        "Value": false,
+        "Status": "locked"
+      },
+      "layout.css.visited_links_enabled": {
+        "Value": false,
+        "Status": "locked"
+      },
+      "browser.zoom.siteSpecific": {
+        "Value": false,
+        "Status": "locked"
+      },
+      "signon.autofillForms": {
+        "Value": false,
+        "Status": "locked"
+      },
+      "network.proxy.failover_direct": {
+        "Value": false,
+        "Status": "locked"
+      },
+      "network.proxy.allow_hijacking_localhost": {
+        "Value": false,
+        "Status": "locked"
+      },
+      "network.proxy.socks_remote_dns": {
+        "Value": true,
+        "Status": "locked"
+      },
+      "network.http.http3.enable": {
+        "Value": false,
+        "Status": "locked"
+      },
+      "network.dns.disablePrefetch": {
+        "Value": true,
+        "Status": "locked"
+      },
+      "network.webtransport.enabled": {
+        "Value": false,
+        "Status": "locked"
+      },
+      "network.http.altsvc.enabled": {
+        "Value": false,
+        "Status": "locked"
+      },
+      "network.http.altsvc.oe": {
+        "Value": false,
+        "Status": "locked"
+      },
+      "network.early-hints.enabled": {
+        "Value": false,
+        "Status": "locked"
+      },
+      "network.early-hints.preconnect.enabled": {
+        "Value": false,
+        "Status": "locked"
+      },
+      "network.dns.disablePrefetchFromHTTPS": {
+        "Value": true,
+        "Status": "locked"
+      },
+      "network.dns.native_https_query": {
+        "Value": false,
+        "Status": "locked"
+      },
+      "network.dns.echconfig.enabled": {
+        "Value": false,
+        "Status": "locked"
+      },
+      "network.http.happy_eyeballs_enabled": {
+        "Value": false,
+        "Status": "locked"
+      },
+      "security.OCSP.enabled": {
+        "Value": 0,
+        "Status": "locked"
+      },
+      "browser.places.speculativeConnect.enabled": {
+        "Value": false,
+        "Status": "locked"
+      },
+      "browser.urlbar.speculativeConnect.enabled": {
+        "Value": false,
+        "Status": "locked"
+      },
+      "network.prefetch-next": {
+        "Value": false,
+        "Status": "locked"
+      },
+      "network.predictor.enabled": {
+        "Value": false,
+        "Status": "locked"
+      },
+      "network.http.speculative-parallel-limit": {
+        "Value": 0,
+        "Status": "locked"
+      },
+      "media.peerconnection.ice.default_address_only": {
+        "Value": true,
+        "Status": "locked"
+      },
+      "media.peerconnection.ice.proxy_only_if_behind_proxy": {
+        "Value": true,
+        "Status": "locked"
+      },
+      "media.peerconnection.ice.no_host": {
+        "Value": true,
+        "Status": "locked"
+      },
+      "browser.ai.control.default": {
+        "Value": "blocked",
+        "Status": "locked"
+      },
+      "browser.ai.control.sidebarChatbot": {
+        "Value": "blocked",
+        "Status": "locked"
+      },
+      "browser.ai.control.smartTabGroups": {
+        "Value": "blocked",
+        "Status": "locked"
+      },
+      "browser.ai.control.linkPreviewKeyPoints": {
+        "Value": "blocked",
+        "Status": "locked"
+      },
+      "browser.ai.control.smartWindow": {
+        "Value": "blocked",
+        "Status": "locked"
+      },
+      "browser.ai.control.pdfjsAltText": {
+        "Value": "blocked",
+        "Status": "locked"
+      },
+      "browser.ai.control.translations": {
+        "Value": "blocked",
+        "Status": "locked"
+      },
+      "browser.translations.enable": {
+        "Value": false,
+        "Status": "locked"
+      },
+      "browser.settings-redesign.promo.dismissed": {
+        "Value": true,
+        "Status": "locked"
+      },
+      "browser.ipProtection.enabled": {
+        "Value": false,
+        "Status": "locked"
+      },
+      "browser.newtabpage.enabled": {
+        "Value": false,
+        "Status": "locked"
+      },
+      "browser.startup.homepage.abouthome_cache.enabled": {
+        "Value": false,
+        "Status": "locked"
+      },
+      "datareporting.policy.dataSubmissionPolicyBypassNotification": {
+        "Value": true,
+        "Status": "locked"
+      },
+      "browser.tabs.crashReporting.sendReport": {
+        "Value": false,
+        "Status": "locked"
+      },
+      "browser.crashReports.unsubmittedCheck.autoSubmit2": {
+        "Value": false,
+        "Status": "locked"
+      },
+      "browser.crashReports.unsubmittedCheck.enabled": {
+        "Value": false,
+        "Status": "locked"
+      },
+      "dom.security.unexpected_system_load_telemetry_enabled": {
+        "Value": false,
+        "Status": "locked"
+      },
+      "browser.search.serpEventTelemetryCategorization.enabled": {
+        "Value": false,
+        "Status": "locked"
+      },
+      "browser.newtabpage.activity-stream.telemetry.ping.endpoint": {
+        "Value": "",
+        "Status": "locked"
+      },
+      "browser.newtabpage.activity-stream.telemetry.structuredIngestion.endpoint": {
+        "Value": "",
+        "Status": "locked"
+      },
+      "browser.newtabpage.activity-stream.telemetry.utag.endpoint": {
+        "Value": "",
+        "Status": "locked"
+      },
+      "browser.newtabpage.activity-stream.discoverystream.endpoints": {
+        "Value": "",
+        "Status": "locked"
+      },
+      "browser.search.geoip.url": {
+        "Value": "",
+        "Status": "locked"
+      },
+      "browser.search.geoSpecificDefaults": {
+        "Value": false,
+        "Status": "locked"
+      },
+      "browser.aboutHomeSnippets.updateUrl": {
+        "Value": "",
+        "Status": "locked"
+      },
+      "browser.preferences.experimental": {
+        "Value": false,
+        "Status": "locked"
+      },
+      "browser.ai.control.speechRecognition": {
+        "Value": "blocked",
+        "Status": "locked"
+      },
+      "browser.ai.control.generatedWidgets": {
+        "Value": "blocked",
+        "Status": "locked"
+      },
+      "browser.ml.modelHubRootUrl": {
+        "Value": "",
+        "Status": "locked"
+      },
+      "browser.ml.modelHubUrlTemplate": {
+        "Value": "",
+        "Status": "locked"
+      },
+      "browser.ml.chat.provider": {
+        "Value": "",
+        "Status": "locked"
+      },
+      "browser.ml.chat.shortcuts.smartwindow": {
+        "Value": false,
+        "Status": "locked"
+      },
+      "browser.ml.linkPreview.labs": {
+        "Value": 0,
+        "Status": "locked"
+      },
+      "browser.smartwindow.isDefaultWindow": {
+        "Value": false,
+        "Status": "locked"
+      },
+      "browser.smartwindow.memories.generateFromConversation": {
+        "Value": false,
+        "Status": "locked"
+      },
+      "browser.smartwindow.memories.generateFromHistory": {
+        "Value": false,
+        "Status": "locked"
+      },
+      "browser.tabs.groups.smart.optin": {
+        "Value": false,
+        "Status": "locked"
+      },
+      "browser.widgets.generated.enabled": {
+        "Value": false,
+        "Status": "locked"
+      },
+      "places.semanticHistory.smartwindow.featureGate": {
+        "Value": false,
+        "Status": "locked"
+      },
+      "pdfjs.enableGuessAltText": {
+        "Value": false,
+        "Status": "locked"
+      },
+      "browser.translations.automaticallyPopup": {
+        "Value": false,
+        "Status": "locked"
+      },
+      "extensions.translations.disabled": {
+        "Value": true,
+        "Status": "locked"
+      },
+      "browser.newtabpage.activity-stream.showSearch": {
+        "Value": false,
+        "Status": "locked"
+      },
+      "browser.newtabpage.activity-stream.feeds.topsites": {
+        "Value": false,
+        "Status": "locked"
+      },
+      "browser.newtabpage.activity-stream.feeds.section.topstories": {
+        "Value": false,
+        "Status": "locked"
+      },
+      "browser.newtabpage.activity-stream.feeds.system.topstories": {
+        "Value": false,
+        "Status": "locked"
+      },
+      "browser.newtabpage.activity-stream.feeds.section.topstories.options": {
+        "Value": "{\"hidden\":true}",
+        "Status": "locked"
+      },
+      "browser.newtabpage.activity-stream.feeds.section.highlights": {
+        "Value": false,
+        "Status": "locked"
+      },
+      "browser.newtabpage.activity-stream.feeds.snippets": {
+        "Value": false,
+        "Status": "locked"
+      },
+      "browser.newtabpage.activity-stream.section.highlights.includeBookmarks": {
+        "Value": false,
+        "Status": "locked"
+      },
+      "browser.newtabpage.activity-stream.section.highlights.includeDownloads": {
+        "Value": false,
+        "Status": "locked"
+      },
+      "browser.newtabpage.activity-stream.section.highlights.includePocket": {
+        "Value": false,
+        "Status": "locked"
+      },
+      "browser.newtabpage.activity-stream.section.highlights.includeVisited": {
+        "Value": false,
+        "Status": "locked"
+      },
+      "browser.newtabpage.activity-stream.showSponsored": {
+        "Value": false,
+        "Status": "locked"
+      },
+      "browser.newtabpage.activity-stream.showSponsoredTopSites": {
+        "Value": false,
+        "Status": "locked"
+      },
+      "browser.newtabpage.activity-stream.system.showSponsored": {
+        "Value": false,
+        "Status": "locked"
+      },
+      "browser.newtabpage.activity-stream.unifiedAds.adsFeed.enabled": {
+        "Value": false,
+        "Status": "locked"
+      },
+      "browser.newtabpage.activity-stream.discoverystream.enabled": {
+        "Value": false,
+        "Status": "locked"
+      },
+      "browser.newtabpage.activity-stream.default.sites": {
+        "Value": "",
+        "Status": "locked"
+      },
+      "browser.newtabpage.activity-stream.improvesearch.topSiteSearchShortcuts": {
+        "Value": false,
+        "Status": "locked"
+      },
+      "browser.newtabpage.activity-stream.showWeather": {
+        "Value": false,
+        "Status": "locked"
+      },
+      "browser.newtabpage.activity-stream.system.showWeather": {
+        "Value": false,
+        "Status": "locked"
+      },
+      "browser.newtabpage.activity-stream.widgets.enabled": {
+        "Value": false,
+        "Status": "locked"
+      },
+      "browser.newtabpage.activity-stream.widgets.system.enabled": {
+        "Value": false,
+        "Status": "locked"
+      },
+      "browser.newtabpage.activity-stream.widgets.weather.enabled": {
+        "Value": false,
+        "Status": "locked"
+      },
+      "browser.newtabpage.activity-stream.widgets.system.weather.enabled": {
+        "Value": false,
+        "Status": "locked"
+      },
+      "browser.newtabpage.activity-stream.widgets.system.weatherForecast.enabled": {
+        "Value": false,
+        "Status": "locked"
+      },
+      "browser.newtabpage.activity-stream.widgets.system.lists.enabled": {
+        "Value": false,
+        "Status": "locked"
+      },
+      "browser.newtabpage.activity-stream.widgets.system.focusTimer.enabled": {
+        "Value": false,
+        "Status": "locked"
+      },
+      "browser.newtabpage.activity-stream.asrouter.providers.cfr": {
+        "Value": "{}",
+        "Status": "locked"
+      },
+      "browser.newtabpage.activity-stream.asrouter.providers.cfr-fxa": {
+        "Value": "{}",
+        "Status": "locked"
+      },
+      "browser.newtabpage.activity-stream.asrouter.providers.message-groups": {
+        "Value": "{}",
+        "Status": "locked"
+      },
+      "browser.newtabpage.activity-stream.asrouter.providers.messaging-experiments": {
+        "Value": "{}",
+        "Status": "locked"
+      },
+      "browser.newtabpage.activity-stream.asrouter.providers.snippets": {
+        "Value": "{}",
+        "Status": "locked"
+      },
+      "browser.newtabpage.activity-stream.asrouter.providers.whats-new-panel": {
+        "Value": "{}",
+        "Status": "locked"
+      },
+      "browser.newtabpage.activity-stream.asrouter.useRemoteL10n": {
+        "Value": false,
+        "Status": "locked"
+      },
+      "browser.newtabpage.activity-stream.asrouter.userprefs.cfr.addons": {
+        "Value": false,
+        "Status": "locked"
+      },
+      "browser.newtabpage.activity-stream.asrouter.userprefs.cfr.features": {
+        "Value": false,
+        "Status": "locked"
+      },
+      "browser.topsites.useRemoteSetting": {
+        "Value": false,
+        "Status": "locked"
+      },
+      "extensions.blocklist.enabled": {
+        "Value": true,
+        "Status": "locked"
       }
     }
   }

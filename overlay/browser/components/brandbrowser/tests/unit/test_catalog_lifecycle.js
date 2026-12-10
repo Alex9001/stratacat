@@ -88,3 +88,23 @@ add_task(async function allocationSkipsNativeIdsAndIgnoresSentinels() {
     identities.getPrivateUserContextIds = getPrivate;
   }
 });
+
+add_task(async function legacyPrivacyAdoptsAutoAndRemembersAnExplicitOptOut() {
+  const catalog = brandModule("BrandCatalog");
+  const brand = await catalog.createBrand({ name: "Legacy letterboxing" });
+  await catalog._db.execute(
+    "UPDATE brand_privacy SET settings_json=:settings WHERE brand_uuid=:uuid",
+    { uuid: brand.uuid, settings: JSON.stringify({ resistFingerprinting: false, letterboxing: false }) },
+  );
+  await catalog.shutdown();
+  await catalog.init();
+  Assert.equal((await catalog.getBrandPrivacy(brand.uuid)).letterboxingMode, "auto");
+  const enabled = await catalog.setBrandPrivacy(brand.uuid, { resistFingerprinting: true });
+  Assert.ok(enabled.letterboxing);
+  await catalog.setBrandPrivacy(brand.uuid, { letterboxing: false });
+  await catalog.shutdown();
+  await catalog.init();
+  const edited = await catalog.updateBrand(brand.uuid, { privacy: { mockBeaconApi: true } });
+  Assert.equal(edited.privacy.letterboxingMode, "off");
+  Assert.ok(!edited.privacy.letterboxing);
+});

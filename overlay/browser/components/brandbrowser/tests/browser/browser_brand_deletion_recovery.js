@@ -99,7 +99,6 @@ add_task(async function glueLocksIsolationAndUrlbarPrefs() {
     ["permissions.isolateBy.userContext", true],
     ["signon.autofillForms", false],
     ["network.proxy.failover_direct", false],
-    ["network.trr.mode", 5],
     ["media.peerconnection.ice.default_address_only", true],
     ["media.peerconnection.ice.proxy_only_if_behind_proxy", true],
     ["places.history.enabled", false],
@@ -169,6 +168,15 @@ add_task(async function glueLocksIsolationAndUrlbarPrefs() {
     }
     is(actual, expected, `${name} has the expected value`);
   }
+  ok(
+    !Services.prefs.prefIsLocked("network.trr.mode"),
+    "DoH mode remains preset-configurable for direct Brands",
+  );
+  is(
+    Services.prefs.getIntPref("network.trr.mode"),
+    5,
+    "DoH defaults off in Airgap",
+  );
   ok(
     !Services.prefs.prefIsLocked("signon.rememberSignons"),
     "Users can choose whether Firefox saves passwords",

@@ -1,6 +1,13 @@
+import { normalizeRefererOrigin } from "./BrandEndpointPolicy.mjs";
+
 export const MIN_USER_CONTEXT_ID = 6;
 export const MAX_USER_CONTEXT_ID = 0x7ffffffe;
 export const RESERVED_USER_CONTEXT_IDS = Object.freeze([0, 1, 2, 3, 4, 5]);
+
+// The array index is the wire value consumed by BrandOverridesReader.
+export const REFERER_MODES = Object.freeze([
+  "inherit", "default", "strict-trim", "same-origin", "strip", "spoof-target-origin", "custom-origin",
+]);
 
 export const DEFAULT_BRAND_PRIVACY = Object.freeze({
   resistFingerprinting: false,
@@ -20,6 +27,9 @@ export const DEFAULT_BRAND_PRIVACY = Object.freeze({
   geoSpoofLatitude: null,
   geoSpoofLongitude: null,
   geoSpoofAccuracy: 100,
+  letterboxingMode: "auto",
+  refererMode: "inherit",
+  refererCustomOrigin: "",
 });
 
 export const BRAND_PRIVACY_DEFAULTS = DEFAULT_BRAND_PRIVACY;
@@ -57,6 +67,21 @@ export function normalizeBrandPrivacy(input) {
   settings.geoSpoofAccuracy = accuracy > 0
     ? Math.min(100000, Math.max(1, accuracy))
     : DEFAULT_BRAND_PRIVACY.geoSpoofAccuracy;
+  settings.letterboxingMode = source.letterboxingMode;
+  if (!["auto", "on", "off"].includes(settings.letterboxingMode)) {
+    settings.letterboxingMode = source.letterboxing === false ? "off" :
+      source.letterboxing === true ? "on" : "auto";
+  }
+  settings.letterboxing = Boolean(settings.resistFingerprinting && settings.letterboxingMode !== "off");
+  settings.refererMode = REFERER_MODES.includes(source.refererMode) ? source.refererMode : "inherit";
+  settings.refererCustomOrigin = "";
+  if (settings.refererMode === "custom-origin" && source.refererCustomOrigin) {
+    try {
+      settings.refererCustomOrigin = normalizeRefererOrigin(source.refererCustomOrigin);
+    } catch {
+      // An invalid stored custom origin suppresses the header in Gecko.
+    }
+  }
   return settings;
 }
 
@@ -198,12 +223,12 @@ export function parseGeoCoordinates(raw) {
 
 // Consent is checked when the catalog commits the route. Never honor a
 // caller-supplied vpnEnforced override independently of that decision.
-export function computeEffectiveBrandPrivacy(privacy, route, _provenance) {
+export function computeEffectiveBrandPrivacy(privacy, route, provenance) {
   const settings = normalizeBrandPrivacy(privacy);
   if (route?.type && route.type !== "direct") {
     return {
       ...settings,
-      vpnEnforced: route.failClosed !== false,
+      vpnEnforced: !(route.failClosed === false && provenance?.unprotectedMode === "kill_switch_disabled"),
       blockWebRtc: true,
       blockPrivateNetwork: true,
       // Spoofed coordinates remain available with the real providers disabled.
@@ -226,7 +251,10 @@ export function serializeBrandPrivacyOverrides(entries) {
     }
     const id = Number(userContextId);
     if (Number.isInteger(id) && id > 0 && id <= 0xffffffff) {
-      normalized.set(id, normalizeBrandPrivacy(settings));
+      const wire = normalizeBrandPrivacy(settings);
+      delete wire.letterboxingMode;
+      wire.refererMode = REFERER_MODES.indexOf(wire.refererMode);
+      normalized.set(id, wire);
     }
   }
   const overrides = {};

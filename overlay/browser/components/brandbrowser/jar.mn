@@ -1,5 +1,6 @@
 #filter substitution
 browser.jar:
+    content/browser/brandbrowser/brand-preferences.css (content/brand-preferences.css)
     content/browser/brandbrowser/brandbrowser.css (content/brandbrowser.css)
     content/browser/brandbrowser/brand-rail.js (content/brand-rail.js)
     content/browser/brandbrowser/brand-dialogs.js (content/brand-dialogs.js)

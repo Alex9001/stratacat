@@ -8,6 +8,9 @@ import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 import vm from "node:vm";
 import { fileURLToPath } from "node:url";
+import { IMMUTABLE_LOCKS as locks } from "../core/BrandInvariantLocks.mjs";
+import { PRESET_IDS, PRIVACY_PRESETS } from "../core/BrandPrivacyPresets.mjs";
+import { ENDPOINT_KEYS, normalizeRefererOrigin } from "../core/BrandEndpointPolicy.mjs";
 import * as BrandSchema from "../core/BrandSchema.mjs";
 
 const CONTENT_DIR = path.dirname(fileURLToPath(import.meta.url));
@@ -302,6 +305,15 @@ class TestElement extends TestEventTarget {
     return false;
   }
 
+  querySelector(selector) {
+    assert.ok(selector.startsWith("."), selector);
+    return findElement(this, node => node.classList.contains(selector.slice(1)));
+  }
+
+  get elements() {
+    return descendants(this).filter(node => ["input", "select", "button"].includes(node.localName));
+  }
+
   closest(selector) {
     const selectors = selector.split(",").map(part => part.trim());
     for (let node = this; node; node = node.parentElement) {
@@ -359,8 +371,9 @@ class TestElement extends TestEventTarget {
     this.open = true;
   }
 
-  close() {
+  close(returnValue = "") {
     if (this.localName === "dialog" && this.open) {
+      this.returnValue = returnValue;
       this.open = false;
       this.dispatchEvent(new TestEvent("close"));
     }
@@ -963,13 +976,15 @@ const controllerSource = readFileSync(CONTROLLER_PATH, "utf8")
 vm.runInThisContext(controllerSource, { filename: CONTROLLER_PATH });
 const { BrandWindowController, hydrateChromeBeforeShow, initialBrands } = globalThis.__brandUiTestModule;
 
-function loadGlue(services, modules = {}) {
+function loadGlue(services, modules = {}, globals = {}) {
   const gluePath = path.resolve(CONTENT_DIR, "../BrandBrowserGlue.sys.mjs");
   const source = readFileSync(gluePath, "utf8")
     .replace(/^import\s+[\s\S]*?from\s+"[^"]+";\n/gm, "")
     .replace(/^export\s+/gm, "");
   return vm.runInNewContext(`${source}\nBrandBrowserGlue;`, {
     Services: services,
+    PRESET_IDS,
+    ...globals,
     ChromeUtils: {
       defineESModuleGetters(target) {
         Object.assign(target, { hydrateChromeBeforeShow, ...modules });
@@ -1981,6 +1996,7 @@ test("theme initialization installs the Stratacat theme and respects later choic
     let ensured = false;
     const services = {
       prefs: {
+        prefIsLocked: () => false,
         prefHasUserValue: name => prefs.has(name),
         getChildList: () => [],
         clearUserPref: name => prefs.delete(name),
@@ -2116,6 +2132,51 @@ test("rail avatars ignore legacy container icons and use crisp monograms", async
   assert.equal(controller.avatar({ name: "Delta Bravo", icon: "sparkle", accent: "#7c5cff" }).textContent, "DB");
   const avatar = "data:image/png;base64,iVBORw0KGgo=";
   assert.equal(controller.avatar({ name: "Delta Bravo", icon: "circle", avatar }).children[0].src, avatar);
+});
+
+test("onboarding is limited to the first interactive window", () => {
+  for (const [scenario, headlessEnv, expected] of [
+    ["human", "", 1], ["human", "0", 1], ["human", "1", 0], ["gfx-headless", "0", 0],
+    ["automation", "", 0], ["opt-out", "", 0], ["completed", "", 0],
+  ]) {
+    const env = { MOZ_HEADLESS: headlessEnv, STRATACAT_NO_ONBOARDING: scenario === "opt-out" ? "1" : "" };
+    const Ci = { nsIGfxInfo: Symbol("nsIGfxInfo") };
+    const glue = loadGlue({
+      env: { get: name => env[name] },
+      prefs: { prefIsLocked: () => false, getBoolPref: () => scenario === "completed" },
+    }, {}, {
+      Cu: { isInAutomation: scenario === "automation" }, Ci,
+      Cc: { "@mozilla.org/gfx/info;1": { getService(iface) {
+        assert.equal(iface, Ci.nsIGfxInfo);
+        return { isHeadless: scenario === "gfx-headless" };
+      } } },
+    });
+    let count = 0;
+    const dialogs = { openPrivacyOnboarding() { count++; return true; } };
+    glue._showOnboarding({ dialogs });
+    glue._showOnboarding({ dialogs });
+    assert.equal(count, expected, `${scenario} with MOZ_HEADLESS=${headlessEnv}`);
+  }
+});
+
+test("first-run preset selection applies on close and dismissal keeps Airgap", async t => {
+  const { controller } = await setupController();
+  t.after(() => controller.destroy());
+  for (const choice of [null, ...PRESET_IDS]) {
+    const applied = [];
+    assert.ok(controller.dialogs.openPrivacyOnboarding(PRESET_IDS, id => applied.push(id)));
+    const dialog = controller.dialogs.dialog;
+    const select = findElement(dialog, el => el.localName === "select");
+    assert.equal(select.value, "airgap");
+    select.value = choice ?? "open";
+    select.dispatchEvent("change");
+    if (choice) {
+      findElement(dialog, el => el.getAttribute("data-l10n-id") === "brandbrowser-onboarding-apply").click();
+    } else {
+      dialog.close();
+    }
+    assert.deepEqual(applied, [choice ?? "airgap"]);
+  }
 });
 
 test("the editor, rail, and address bar share profile symbol normalization", async t => {
@@ -2611,13 +2672,8 @@ test("local address bar suggestions are configurable and Places history stays lo
   const brandbrowserBranding = path.join(CONTENT_DIR, "../../../branding/brandbrowser/pref/firefox-branding.js");
   const brandingPath = existsSync(stratacatBranding) ? stratacatBranding : brandbrowserBranding;
   const branding = readFileSync(brandingPath, "utf8");
-  const glue = readFileSync(path.join(CONTENT_DIR, "../BrandBrowserGlue.sys.mjs"), "utf8");
   const defaults = new Map();
   vm.runInNewContext(branding, { pref: (name, value) => defaults.set(name, value) });
-  const lockSource = glue.match(/const locks = (\{[^}]+\});/)?.[1];
-  assert.ok(lockSource);
-  const locks = vm.runInNewContext(`(${lockSource})`);
-
   assert.equal(defaults.get("stratacat.tabsOnBottom"), true);
   const enabled = [
     "browser.search.suggest.enabled",
@@ -4024,6 +4080,58 @@ test("neterror parent scopes actions and connected notifications to the failed p
 
 const TOKYO_COORDINATES = "35.6762, 139.6503";
 
+function loadPrivacyCards(globals) {
+  const file = path.join(CONTENT_DIR, "../BrandPreferences.sys.mjs");
+  const source = readFileSync(file, "utf8")
+    .replace(/^import\s+[\s\S]*?from\s+"[^"]+";\n/gm, "")
+    .replace("export const", "const");
+  return vm.runInNewContext(source + "\n({ privacyCard, profileHardeningCard })", {
+    ChromeUtils: { defineESModuleGetters() {} },
+    REFERER_MODES: BrandSchema.REFERER_MODES, normalizeRefererOrigin,
+    ENDPOINT_KEYS, PRESET_IDS, PRIVACY_PRESETS, ...globals,
+  }, { filename: file });
+}
+
+test("profile hardening respects preset locks and recovers from an invalid Referer origin", () => {
+  const doc = new TestDocument();
+  const modePref = "stratacat.referer.defaultMode";
+  const originPref = "stratacat.referer.defaultCustomOrigin";
+  const canonical = "https://example.invalid/";
+  const values = new Map([[modePref, 0], [originPref, canonical]]);
+  const get = (key, fallback) => values.get(key) ?? fallback;
+  const prefs = {
+    getIntPref: get, getBoolPref: get, getStringPref: get,
+    setIntPref: (key, value) => values.set(key, value),
+    setStringPref: (key, value) => values.set(key, value),
+    prefIsLocked: key => key === "stratacat.privacy.preset",
+  };
+  const { profileHardeningCard } = loadPrivacyCards({
+    Services: { prefs, obs: { notifyObservers() {} } },
+    ChromeUtils: { defineESModuleGetters(target) {
+      target.BrandBrowserGlue = { getProfileHardeningState: () => ({ presetId: "vault", endpoints: {} }) };
+    } },
+  });
+  const refresh = profileHardeningCard(doc.body);
+  const buttons = descendants(doc.body).filter(node => node.dataset.preset);
+  assert.deepEqual(buttons.map(button => button.dataset.preset), PRESET_IDS);
+  assert.ok(buttons.every(button => button.disabled));
+  const form = doc.body.querySelector(".brandbrowser-referer-editor");
+  const mode = findElement(form, node => node.name === "refererMode");
+  const origin = findElement(form, node => node.name === "refererCustomOrigin");
+  const status = findElement(form, node => node.getAttribute("role") === "status");
+  assert.equal(mode.value, "default");
+  values.set(modePref, 6);
+  refresh();
+  origin.value = "https://-";
+  form.dispatchEvent("submit");
+  assert.equal(status.hidden, false);
+  assert.equal(values.get(originPref), canonical);
+  origin.value = "HTTPS://Example.invalid:443";
+  form.dispatchEvent("submit");
+  assert.equal(status.hidden, true);
+  assert.equal(origin.value, canonical);
+});
+
 async function mountPrivacyCard(initialPrivacy = {}) {
   const doc = new TestDocument();
   const brand = { name: "Alpha", uuid: "a", userContextId: 10, route: { type: "direct" } };
@@ -4043,18 +4151,14 @@ async function mountPrivacyCard(initialPrivacy = {}) {
       return privacy;
     },
   };
-  const file = path.join(CONTENT_DIR, "../BrandPreferences.sys.mjs");
-  const source = readFileSync(file, "utf8")
-    .replace(/^import\s+[\s\S]*?from\s+"[^"]+";\n/gm, "")
-    .replace("export const", "const");
-  const mount = vm.runInNewContext(source + "\nprivacyCard", {
-    BrandCatalog: catalog, ChromeUtils: { defineESModuleGetters() {} },
+  const { privacyCard: mount } = loadPrivacyCards({
+    BrandCatalog: catalog,
     // Inject the schema helpers, with fixture values for the standalone UI snapshot.
     parseGeoCoordinates: BrandSchema.parseGeoCoordinates ?? (raw =>
       raw === TOKYO_COORDINATES ? { latitude: 35.6762, longitude: 139.6503 } : null),
     hasValidGeoSpoof: BrandSchema.hasValidGeoSpoof ?? (privacy =>
       privacy.geoSpoofLatitude != null && privacy.geoSpoofLongitude != null),
-  }, { filename: file });
+  });
   const embedderElement = doc.createXULElement("browser");
   embedderElement.setAttribute("usercontextid", "10");
   const refresh = mount(doc.body, { browsingContext: { embedderElement } });

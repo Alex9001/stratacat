@@ -23,7 +23,10 @@ EXTRA_JS_MODULES.brandbrowser += [
 
 EXTRA_JS_MODULES.brandbrowser.core += [
     "core/BrandAgentProtocol.mjs",
+    "core/BrandEndpointPolicy.mjs",
     "core/BrandFileGuardLogic.mjs",
+    "core/BrandInvariantLocks.mjs",
+    "core/BrandPrivacyPresets.mjs",
     "core/BrandRoutePolicy.mjs",
     "core/BrandSchema.mjs",
     "core/BrandUnloaderLogic.mjs",

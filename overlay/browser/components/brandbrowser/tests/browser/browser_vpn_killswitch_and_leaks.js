@@ -5,6 +5,11 @@
 
 const { HttpServer } = ChromeUtils.importESModule("resource://testing-common/httpd.sys.mjs");
 
+let presetGlue;
+add_setup(function preserveProfilePreset() {
+  presetGlue = useTestPrivacyPresets();
+});
+
 add_task(function test_locked_network_preferences() {
   for (const [pref, value] of [
     ["network.webtransport.enabled", false],
@@ -18,11 +23,6 @@ add_task(function test_locked_network_preferences() {
     ["network.http.happy_eyeballs_enabled", false],
     ["security.OCSP.enabled", 0],
     ["security.pki.crlite_mode", 2],
-    ["dom.push.enabled", false],
-    ["dom.push.connection.enabled", false],
-    ["network.captive-portal-service.enabled", false],
-    ["network.connectivity-service.enabled", false],
-    ["browser.safebrowsing.downloads.remote.enabled", false],
     ["browser.places.speculativeConnect.enabled", false],
     ["browser.urlbar.speculativeConnect.enabled", false],
   ]) {
@@ -31,6 +31,18 @@ add_task(function test_locked_network_preferences() {
       value, pref + " has its anti-leak value");
   }
   ok(!Services.prefs.prefIsLocked("browser.search.suggest.enabled"), "Search suggestions remain configurable");
+});
+
+add_task(function test_services_follow_the_active_preset() {
+  for (const id of ["airgap", "open"]) {
+    presetGlue.applyPrivacyPreset(id);
+    for (const key of ["dom.push.enabled", "dom.push.connection.enabled",
+      "network.captive-portal-service.enabled", "network.connectivity-service.enabled",
+      "browser.safebrowsing.downloads.remote.enabled"]) {
+      ok(!Services.prefs.prefIsLocked(key), key + " follows the preset");
+      is(Services.prefs.getDefaultBranch("").getBoolPref(key), id === "open", key + " in " + id);
+    }
+  }
 });
 
 async function checkPeerConnections(browser, expected) {
@@ -80,6 +92,7 @@ function checkDnsStatus(userContextId) {
 }
 
 add_task(async function test_per_profile_leakage_and_error_page() {
+  presetGlue.applyPrivacyPreset("open");
   is(Services.prefs.getBoolPref("network.proxy.allow_hijacking_localhost"), false,
     "The browser disables proxy hijacking of localhost");
   const server = new HttpServer();

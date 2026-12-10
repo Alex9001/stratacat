@@ -1,0 +1,586 @@
+diff --git a/caps/BrandPrivacyPolicy.cpp b/caps/BrandPrivacyPolicy.cpp
+--- a/caps/BrandPrivacyPolicy.cpp
++++ b/caps/BrandPrivacyPolicy.cpp
+@@ -22,6 +22,9 @@
+ #include "mozilla/StaticPrefs_media.h"
+ #include "mozilla/StaticPrefs_privacy.h"
+ #include "nsDebug.h"
++#include "nsIURI.h"
++#include "nsNetUtil.h"
++#include "nsString.h"
+ #include "nsTHashMap.h"
+ #include "nsThreadUtils.h"
+ #include "prnetdb.h"
+@@ -33,7 +36,22 @@
+ constexpr uint32_t kMinBrandContextId = 6;
+ constexpr char kOverrides[] = "stratacat.privacy.overrides";
+ constexpr char kParts[] = "stratacat.privacy.overrideParts";
+-static StaticDataMutex<Maybe<PrivacyMap>> sBrandSettings("BrandPrivacyPolicy");
++constexpr char kDefaultMode[] = "stratacat.referer.defaultMode";
++constexpr char kDefaultOrigin[] = "stratacat.referer.defaultCustomOrigin";
++constexpr size_t kMaxOriginLength = 256;
++
++struct BrandOverrides {
++  PrivacyMap flags;
++  nsTHashMap<uint32_t, nsCString> origins;
++};
++
++struct BrandSettings {
++  BrandOverrides overrides;
++  BrandRefererMode defaultMode = BrandRefererMode::Default;
++  nsCString defaultOrigin;
++};
++
++static StaticDataMutex<Maybe<BrandSettings>> sBrandSettings("BrandPrivacyPolicy");
+ static Atomic<bool, Relaxed> sBrandInitQueued(false);
+ static Atomic<bool, Relaxed> sNativeGeoDisabled(false);
+ static Atomic<bool, Relaxed> sNativeScreenLockDisabled(false);
+@@ -43,6 +61,33 @@
+ static void (*sBrandChangeListener)() = nullptr;
+ static void (*sWebRtcChangeListener)() = nullptr;
+ static void (*sGeoSpoofChangeListener)() = nullptr;
++
++// Require the exact serialized ASCII origin. Comparing the authority from
++// Gecko's URL parser also rejects normalization, credentials and extra paths.
++bool IsCanonicalOrigin(const nsACString& aOrigin) {
++  const std::string_view input(aOrigin.BeginReading(), aOrigin.Length());
++  if (input.size() > kMaxOriginLength ||
++      !(input.starts_with("http://") || input.starts_with("https://")) ||
++      input.back() != '/') {
++    return false;
++  }
++  const auto start = input.find("://") + 3;
++  if (start >= input.size() - 1 ||
++      input.substr(start, input.size() - start - 1).find_first_not_of(
++          "abcdefghijklmnopqrstuvwxyz0123456789.-_:[]") !=
++          std::string_view::npos) {
++    return false;
++  }
++
++  nsCOMPtr<nsIURI> uri;
++  nsAutoCString hostPort;
++  if (NS_FAILED(NS_NewURI(getter_AddRefs(uri), aOrigin)) ||
++      NS_FAILED(uri->GetAsciiHostPort(hostPort)) || hostPort.IsEmpty()) {
++    return false;
++  }
++  return input.substr(start, input.size() - start - 1) ==
++         std::string_view(hostPort.get(), hostPort.Length());
++}
+ 
+ // Accept only the catalog's object-of-objects schema with unescaped ASCII keys
+ // and typed values. A malformed write never partially replaces the live map.
+@@ -51,7 +96,7 @@
+   explicit BrandOverridesReader(const nsCString& aValue)
+       : mInput(aValue.get(), aValue.Length()) {}
+ 
+-  bool Read(PrivacyMap& aMap) {
++  bool Read(BrandOverrides& aOverrides) {
+     if (!Take("{")) {
+       return false;
+     }
+@@ -65,11 +110,15 @@
+         const auto* end = key.data() + key.size();
+         auto result = std::from_chars(key.data(), end, id);
+         BrandPrivacyFlags flags;
+-        if (result.ec != std::errc{} || result.ptr != end || !ReadFlags(flags) ||
+-            aMap.Contains(id)) {
+-          return false;
+-        }
+-        aMap.InsertOrUpdate(id, flags);
++        nsCString origin;
++        if (result.ec != std::errc{} || result.ptr != end ||
++            aOverrides.flags.Contains(id) || !ReadFlags(flags, origin)) {
++          return false;
++        }
++        aOverrides.flags.InsertOrUpdate(id, flags);
++        if (!origin.IsEmpty()) {
++          aOverrides.origins.InsertOrUpdate(id, std::move(origin));
++        }
+       } while (Take(","));
+       if (!Take("}")) {
+         return false;
+@@ -176,7 +225,24 @@
+     return true;
+   }
+ 
+-  bool ReadFlags(BrandPrivacyFlags& aFlags) {
++  bool ReadCustomOrigin(nsCString& aOrigin) {
++    aOrigin.Truncate();
++    if (Take("null")) {
++      return true;
++    }
++    if (!Take("\"")) {
++      return false;
++    }
++    const auto end = mInput.find('"');
++    if (end > kMaxOriginLength) {
++      return false;
++    }
++    aOrigin.Assign(mInput.data(), static_cast<uint32_t>(end));
++    mInput.remove_prefix(end + 1);
++    return aOrigin.IsEmpty() || IsCanonicalOrigin(aOrigin);
++  }
++
++  bool ReadFlags(BrandPrivacyFlags& aFlags, nsCString& aOrigin) {
+     // Older catalogs omit vpnEnforced, including in empty entries.
+     aFlags.vpnEnforced = true;
+     if (!Take("{")) {
+@@ -210,6 +276,21 @@
+       if (!Key(key)) {
+         return false;
+       }
++      if (key == "refererMode") {
++        SkipWhitespace();
++        if (mInput.empty() || mInput.front() < '0' || mInput.front() > '6') {
++          return false;
++        }
++        aFlags.refererMode = mInput.front() - '0';
++        mInput.remove_prefix(1);
++        continue;
++      }
++      if (key == "refererCustomOrigin") {
++        if (!ReadCustomOrigin(aOrigin)) {
++          return false;
++        }
++        continue;
++      }
+       if (key == "geoSpoofLatitude") {
+         if (!ReadGeoNumber(-90.0, 90.0, 0.0, aFlags.geoSpoofLatitude, &hasLat)) {
+           return false;
+@@ -252,6 +333,25 @@
+       Preferences::GetInt("stratacat.privacy.disabledGate.geoEnabled", 0) != 0;
+   sNativeScreenLockDisabled =
+       Preferences::GetInt("stratacat.privacy.disabledGate.screenWakeLock", 0) != 0;
++}
++
++void ReadRefererDefaults(const char*, void*) {
++  MOZ_ASSERT(NS_IsMainThread());
++  int32_t mode = Preferences::GetInt(kDefaultMode, 1);
++  nsAutoCString origin;
++  if (NS_FAILED(Preferences::GetCString(kDefaultOrigin, origin)) ||
++      !IsCanonicalOrigin(origin)) {
++    origin.Truncate();
++  }
++
++  auto settings = sBrandSettings.Lock();
++  if (settings->isNothing()) {
++    settings->emplace();
++  }
++  settings->ref().defaultMode = mode >= 1 && mode <= 6
++                                    ? static_cast<BrandRefererMode>(mode)
++                                    : BrandRefererMode::Default;
++  settings->ref().defaultOrigin = origin;
+ }
+ 
+ void ReadBrandOverrides(const char*, void*) {
+@@ -281,14 +381,14 @@
+     json.AssignLiteral("{}");
+   }
+ 
+-  PrivacyMap parsed;
++  BrandOverrides parsed;
+   if (!BrandOverridesReader(json).Read(parsed)) {
+     return;
+   }
+   {
+     auto settings = sBrandSettings.Lock();
+-    settings->reset();
+-    settings->emplace(std::move(parsed));
++    MOZ_ASSERT(settings->isSome());
++    settings->ref().overrides = std::move(parsed);
+   }
+   if (sBrandChangeListener) {
+     sBrandChangeListener();
+@@ -311,6 +411,8 @@
+         ReadNativeGates, "stratacat.privacy.disabledGate.geoEnabled");
+     Preferences::RegisterCallbackAndCall(
+         ReadNativeGates, "stratacat.privacy.disabledGate.screenWakeLock");
++    Preferences::RegisterCallback(ReadRefererDefaults, kDefaultOrigin);
++    Preferences::RegisterCallbackAndCall(ReadRefererDefaults, kDefaultMode);
+     Preferences::RegisterCallback(ReadBrandOverrides, kParts);
+     Preferences::RegisterCallbackAndCall(ReadBrandOverrides, kOverrides);
+   }
+@@ -341,7 +443,7 @@
+   {
+     auto settings = sBrandSettings.Lock();
+     if (settings->isSome()) {
+-      return settings->ref().MaybeGet(aUserContextId);
++      return settings->ref().overrides.flags.MaybeGet(aUserContextId);
+     }
+   }
+   // Auxiliary processes can query origin attributes before DOM startup.
+@@ -353,6 +455,33 @@
+     }
+   }
+   return Nothing();
++}
++
++BrandRefererMode BrandPrivacyPolicy::GetRefererPolicy(
++    uint32_t aUserContextId, nsACString& aOutCustomOrigin) {
++  MOZ_ASSERT(NS_IsMainThread());
++  Init();
++  aOutCustomOrigin.Truncate();
++  auto settings = sBrandSettings.Lock();
++  if (settings->isNothing()) {
++    return BrandRefererMode::Default;
++  }
++  const auto& state = settings->ref();
++  if (auto flags = state.overrides.flags.Lookup(aUserContextId)) {
++    auto mode = static_cast<BrandRefererMode>(flags.Data().refererMode);
++    if (mode == BrandRefererMode::CustomOrigin) {
++      if (auto origin = state.overrides.origins.Lookup(aUserContextId)) {
++        aOutCustomOrigin = origin.Data();
++      }
++    }
++    if (mode != BrandRefererMode::Inherit) {
++      return mode;
++    }
++  }
++  if (state.defaultMode == BrandRefererMode::CustomOrigin) {
++    aOutCustomOrigin = state.defaultOrigin;
++  }
++  return state.defaultMode;
+ }
+ 
+ static bool IsPrivateOrLocalIPv4(uint32_t aNetworkOrderIP) {
+diff --git a/caps/BrandPrivacyPolicy.h b/caps/BrandPrivacyPolicy.h
+--- a/caps/BrandPrivacyPolicy.h
++++ b/caps/BrandPrivacyPolicy.h
+@@ -8,6 +8,7 @@
+ #include <stdint.h>
+ 
+ #include "mozilla/Maybe.h"
++#include "nsStringFwd.h"
+ 
+ union PRNetAddr;
+ 
+@@ -19,7 +20,18 @@
+   double accuracy = 100.0;
+ };
+ 
++enum class BrandRefererMode : uint8_t {
++  Inherit = 0,
++  Default = 1,
++  StrictTrim = 2,
++  SameOrigin = 3,
++  Strip = 4,
++  SpoofTargetOrigin = 5,
++  CustomOrigin = 6
++};
++
+ struct BrandPrivacyFlags {
++  uint8_t refererMode = 0;
+   bool resistFingerprinting = false;
+   bool letterboxing = false;
+   bool spoofTimezoneUtc = true;
+@@ -53,6 +65,9 @@
+   static bool ShouldBlockWebRtc(uint32_t aUserContextId);
+   static bool ShouldBlockPrivateNetwork(uint32_t aUserContextId);
+   static Maybe<BrandPrivacyFlags> GetFlags(uint32_t aUserContextId);
++  // Called on the main thread while computing an HTTP referrer.
++  static BrandRefererMode GetRefererPolicy(uint32_t aUserContextId,
++                                           nsACString& aOutCustomOrigin);
+   static bool IsFirstPartyIsolated(uint32_t aUserContextId);
+   static bool ShouldMockBeacon(uint32_t aUserContextId);
+   static bool IsGeoEnabled(uint32_t aUserContextId);
+diff --git a/dom/security/ReferrerInfo.cpp b/dom/security/ReferrerInfo.cpp
+--- a/dom/security/ReferrerInfo.cpp
++++ b/dom/security/ReferrerInfo.cpp
+@@ -6,6 +6,7 @@
+ 
+ #include "ipc/IPCMessageUtilsSpecializations.h"
+ #include "mozilla/BasePrincipal.h"
++#include "mozilla/BrandPrivacyPolicy.h"
+ #include "mozilla/ContentBlockingAllowList.h"
+ #include "mozilla/RefPtr.h"
+ #include "mozilla/StaticPrefs_network.h"
+@@ -1335,7 +1336,8 @@
+   nsresult rv = NS_OK;
+   mOverridePolicyByDefault = false;
+ 
+-  if (mComputedReferrer.isSome()) {
++  const bool recomputing = mComputedReferrer.isSome();
++  if (recomputing) {
+     if (mComputedReferrer.value().IsEmpty()) {
+       return NS_OK;
+     }
+@@ -1490,6 +1492,94 @@
+     return rv;
+   }
+ 
++  // A Brand may only change a header Gecko would actually send. Even the
++  // length limit above can suppress the header entirely.
++  if (trimmedReferrer.IsEmpty()) {
++    return NS_OK;
++  }
++  nsAutoCString customOrigin;
++  auto mode = BrandPrivacyPolicy::GetRefererPolicy(
++      loadInfo->GetOriginAttributes().mUserContextId, customOrigin);
++  nsCOMPtr<nsIURI> originToSend;
++  switch (mode) {
++    case BrandRefererMode::Inherit:
++    case BrandRefererMode::Default:
++      break;
++    case BrandRefererMode::Strip:
++      return NS_OK;
++    case BrandRefererMode::SameOrigin:
++    case BrandRefererMode::StrictTrim:
++      if (IsReferrerCrossOrigin(aChannel, mOriginalReferrer) ||
++          IsReferrerCrossOrigin(aChannel, referrer)) {
++        if (mode == BrandRefererMode::SameOrigin) {
++          return NS_OK;
++        }
++        originToSend = referrer;
++      }
++      break;
++    case BrandRefererMode::SpoofTargetOrigin:
++    case BrandRefererMode::CustomOrigin: {
++      // Use the actual initiator and original source even if spoofSource or
++      // an earlier redirect has already replaced the computed referrer.
++      const bool originalCrossOrigin =
++          IsReferrerCrossOrigin(aChannel, mOriginalReferrer);
++      if (recomputing && !nsScriptSecurityManager::SecurityCompareURIs(
++                             referrer, mOriginalReferrer)) {
++        // Gecko reuses the previous computed header on a redirect. A
++        // synthetic origin must not grant permission the real source lacks.
++        bool allowed = false;
++        if ((mPolicy == ReferrerPolicy::Same_origin && originalCrossOrigin) ||
++            NS_FAILED(HandleUserXOriginSendingPolicy(uri, mOriginalReferrer,
++                                                     allowed)) ||
++            !allowed) {
++          return NS_OK;
++        }
++        if (auto limit = StaticPrefs::network_http_referer_referrerLengthLimit()) {
++          nsAutoCString originalOrigin;
++          if (NS_FAILED(TrimReferrerWithPolicy(mOriginalReferrer,
++                                               TrimmingPolicy::ePolicySchemeHostPort,
++                                               originalOrigin)) ||
++              originalOrigin.Length() > limit) {
++            return NS_OK;
++          }
++        }
++      }
++      if (originalCrossOrigin || IsCrossOriginRequest(aChannel) ||
++          IsReferrerCrossOrigin(aChannel, referrer)) {
++        nsAutoCString method;
++        if (NS_FAILED(aChannel->GetRequestMethod(method)) ||
++            !(method.EqualsLiteral("GET") || method.EqualsLiteral("HEAD") ||
++              method.EqualsLiteral("OPTIONS"))) {
++          return NS_OK;
++        }
++      }
++      if (mode == BrandRefererMode::SpoofTargetOrigin) {
++        originToSend = uri;
++        if (!IsReferrerSchemeAllowed(originToSend)) {
++          return NS_OK;
++        }
++      } else {
++        bool allowed = false;
++        if (customOrigin.IsEmpty() ||
++            NS_FAILED(NS_NewURI(getter_AddRefs(originToSend), customOrigin)) ||
++            !IsReferrerSchemeAllowed(originToSend) ||
++            NS_FAILED(HandleSecureToInsecureReferral(originToSend, uri, mPolicy,
++                                                     allowed)) ||
++            !allowed) {
++          return NS_OK;
++        }
++      }
++      break;
++    }
++  }
++  if (originToSend) {
++    constexpr auto originOnly = TrimmingPolicy::ePolicySchemeHostPort;
++    rv = TrimReferrerWithPolicy(originToSend, originOnly, trimmedReferrer);
++    NS_ENSURE_SUCCESS(rv, rv);
++    rv = LimitReferrerLength(aChannel, originToSend, originOnly, trimmedReferrer);
++    NS_ENSURE_SUCCESS(rv, rv);
++  }
++
+   // finally, remember the referrer spec.
+   mComputedReferrer.reset();
+   mComputedReferrer.emplace(trimmedReferrer);
+diff --git a/toolkit/components/resistfingerprinting/RFPHelper.sys.mjs b/toolkit/components/resistfingerprinting/RFPHelper.sys.mjs
+--- a/toolkit/components/resistfingerprinting/RFPHelper.sys.mjs
++++ b/toolkit/components/resistfingerprinting/RFPHelper.sys.mjs
+@@ -10,6 +10,8 @@
+ const kTopicHttpOnModifyRequest = "http-on-modify-request";
+ 
+ const kBrandOverrides = "stratacat.privacy.overrides";
++const kBrandParts = "stratacat.privacy.overrideParts";
++const kAcceptLanguages = "intl.accept_languages";
+ const kBrandPrivacyChanged = "brandbrowser-privacy-changed";
+ const kPrefLetterboxing = "privacy.resistFingerprinting.letterboxing";
+ const kPrefLetterboxingDimensions =
+@@ -35,6 +37,8 @@
+ 
+ class _RFPHelper {
+   _resizeObservers = new WeakMap();
++  _observingAcceptLanguages = false;
++  _brandOverrides = {};
+ 
+   // Track the observer status. It looks like pref changes can be notified
+   // also if the pref is actually unchanged. This might be a tests-only issue
+@@ -58,6 +62,8 @@
+     Services.prefs.addObserver(kPrefResistFingerprinting, this);
+     Services.prefs.addObserver(kPrefLetterboxing, this);
+     Services.prefs.addObserver(kBrandOverrides, this);
++    Services.prefs.addObserver(kBrandParts, this);
++    Services.prefs.addObserver(kPrefSpoofEnglish, this);
+     Services.obs.addObserver(this, kBrandPrivacyChanged);
+     XPCOMUtils.defineLazyPreferenceGetter(
+       this,
+@@ -77,6 +83,7 @@
+     // Add RFP and Letterboxing observers if prefs are enabled
+     this._handleResistFingerprintingChanged();
+     this._handleLetterboxingPrefChanged();
++    this._handleSpoofEnglishChanged();
+   }
+ 
+   uninit() {
+@@ -89,6 +96,8 @@
+     Services.prefs.removeObserver(kPrefResistFingerprinting, this);
+     Services.prefs.removeObserver(kPrefLetterboxing, this);
+     Services.prefs.removeObserver(kBrandOverrides, this);
++    Services.prefs.removeObserver(kBrandParts, this);
++    Services.prefs.removeObserver(kPrefSpoofEnglish, this);
+     Services.obs.removeObserver(this, kBrandPrivacyChanged);
+     if (this._letterboxingPrefObserversAdded) {
+       Services.ww.unregisterNotification(this);
+@@ -97,6 +106,10 @@
+     }
+     // Remove the RFP observers, swallowing exceptions if they weren't present
+     this._removeLanguagePrefObservers();
++    if (this._observingAcceptLanguages) {
++      Services.prefs.removeObserver(kAcceptLanguages, this);
++      this._observingAcceptLanguages = false;
++    }
+   }
+ 
+   observe(subject, topic, data) {
+@@ -144,9 +157,11 @@
+         this._handleResistFingerprintingChanged();
+         break;
+       case kPrefSpoofEnglish:
++      case kAcceptLanguages:
+         this._handleSpoofEnglishChanged();
+         break;
+       case kBrandOverrides:
++      case kBrandParts:
+       case kPrefLetterboxing:
+         this._handleLetterboxingPrefChanged();
+         break;
+@@ -159,18 +174,12 @@
+   // Language Prompt
+   // ============================================================================
+   _addLanguagePrefObservers() {
+-    Services.prefs.addObserver(kPrefSpoofEnglish, this);
+     if (this._shouldPromptForLanguagePref()) {
+       Services.obs.addObserver(this, kTopicHttpOnModifyRequest);
+     }
+   }
+ 
+   _removeLanguagePrefObservers() {
+-    try {
+-      Services.prefs.removeObserver(kPrefSpoofEnglish, this);
+-    } catch (e) {
+-      // do nothing
+-    }
+     try {
+       Services.obs.removeObserver(this, kTopicHttpOnModifyRequest);
+     } catch (e) {
+@@ -188,21 +197,22 @@
+   }
+ 
+   _handleSpoofEnglishChanged() {
+-    switch (Services.prefs.getIntPref(kPrefSpoofEnglish)) {
+-      case 0: // will prompt
+-      // This should only happen when turning privacy.resistFingerprinting off.
+-      // Works like disabling accept-language spoofing.
+-      // fall through
+-      case 1: // don't spoof
+-        // We don't reset intl.accept_languages. Instead, setting
+-        // privacy.spoof_english to 1 allows user to change preferred language
+-        // settings through Preferences UI.
+-        break;
+-      case 2: // spoof
+-        Services.prefs.setCharPref("intl.accept_languages", "en-US, en");
+-        break;
+-      default:
+-        break;
++    const spoof = Services.prefs.getIntPref(kPrefSpoofEnglish, 0) === 2;
++    if (spoof !== this._observingAcceptLanguages) {
++      if (spoof) {
++        Services.prefs.addObserver(kAcceptLanguages, this);
++      } else {
++        Services.prefs.removeObserver(kAcceptLanguages, this);
++      }
++      this._observingAcceptLanguages = spoof;
++    }
++    // Pref restoration can set the two values in either order (bb42084).
++    if (spoof && Services.prefs.getCharPref(kAcceptLanguages, "") !== "en-US, en") {
++      try {
++        Services.prefs.setCharPref(kAcceptLanguages, "en-US, en");
++      } catch {
++        // Enterprise policy can lock the language preference.
++      }
+     }
+   }
+ 
+@@ -306,18 +316,34 @@
+     this._roundOrResetContentSize(aBrowser);
+   }
+ 
++  _loadBrandOverrides() {
++    try {
++      const count = Math.abs(Services.prefs.getIntPref(kBrandParts, 0));
++      if (count > 4096) {
++        return;
++      }
++      let json;
++      if (count) {
++        // The signed count commits the numbered parts as one snapshot.
++        const chunks = [];
++        for (let i = 0; i < count; ++i) {
++          chunks.push(Services.prefs.getStringPref(`${kBrandParts}.${i}`));
++        }
++        json = chunks.join("");
++      } else {
++        json = Services.prefs.getStringPref(kBrandOverrides, "{}");
++      }
++      const overrides = JSON.parse(json);
++      if (overrides && typeof overrides === "object" && !Array.isArray(overrides)) {
++        this._brandOverrides = overrides;
++      }
++    } catch {
++      // Preserve the last complete catalog if a chunk is missing or malformed.
++    }
++  }
++
+   _handleLetterboxingPrefChanged() {
+-    try {
+-      const overrides = JSON.parse(
+-        Services.prefs.getStringPref(kBrandOverrides, "{}")
+-      );
+-      if (!overrides || typeof overrides !== "object" || Array.isArray(overrides)) {
+-        return;
+-      }
+-      this._brandOverrides = overrides;
+-    } catch {
+-      return;
+-    }
++    this._loadBrandOverrides();
+     this._globalLetterboxing = Services.prefs.getBoolPref(kPrefLetterboxing, false);
+     if (this._globalLetterboxing || Object.values(this._brandOverrides).some(
+       flags => flags?.resistFingerprinting && flags.letterboxing
+@@ -382,9 +408,9 @@
+ 
+   _noLetterBoxingFor(browser) {
+     const { contentPrincipal, currentURI } = browser;
+-    const id = browser.getAttribute("usercontextid") ||
++    const id = Number(browser.getAttribute("usercontextid")) ||
+       contentPrincipal?.originAttributes?.userContextId;
+-    const flags = this._brandOverrides?.[id];
++    const flags = id ? this._brandOverrides[id] : undefined;
+     if (!(flags ? flags.resistFingerprinting && flags.letterboxing
+                 : this._globalLetterboxing) || !contentPrincipal) {
+       return true;

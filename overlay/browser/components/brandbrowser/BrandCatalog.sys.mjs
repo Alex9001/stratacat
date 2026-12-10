@@ -414,6 +414,21 @@ function routeBlobName(route) {
     : null;
 }
 
+function mergeBrandPrivacy(current, patch) {
+  const merged = { ...current };
+  for (const [key, value] of Object.entries(patch ?? {})) {
+    if (value !== undefined) {
+      merged[key] = value;
+    }
+  }
+  // Legacy API callers can still explicitly toggle the boolean. A cached
+  // effective boolean must never turn an unrelated edit into an opt-out.
+  if (typeof patch?.letterboxing === "boolean" && patch.letterboxingMode === undefined) {
+    merged.letterboxingMode = patch.letterboxing ? "on" : "off";
+  }
+  return Object.freeze(normalizeBrandPrivacy(merged));
+}
+
 export const BrandCatalog = {
   _db: null,
   _initPromise: null,
@@ -572,9 +587,13 @@ export const BrandCatalog = {
       const uuid = row.getResultByName("brand_uuid");
       let settings = DEFAULT_BRAND_PRIVACY;
       try {
-        settings = normalizeBrandPrivacy(
-          JSON.parse(row.getResultByName("settings_json")),
-        );
+        const stored = JSON.parse(row.getResultByName("settings_json"));
+        // 1.0 wrote false for the disabled checkbox even on untouched Brands.
+        if (stored?.letterboxingMode === undefined && stored?.resistFingerprinting === false &&
+            stored.letterboxing === false) {
+          stored.letterboxingMode = "auto";
+        }
+        settings = normalizeBrandPrivacy(stored);
       } catch (error) {
         console.error(
           `BrandCatalog: ignoring malformed privacy settings for ${uuid}`,
@@ -739,15 +758,7 @@ export const BrandCatalog = {
   setBrandPrivacy(uuid, partialSettings) {
     return this._run(async () => {
       const brand = await this.assertBrandWritable(uuid);
-      const merged = { ...this.getCachedBrandPrivacy(brand.uuid) };
-      for (const [key, value] of Object.entries(
-        partialSettings && typeof partialSettings === "object" ? partialSettings : {},
-      )) {
-        if (value !== undefined) {
-          merged[key] = value;
-        }
-      }
-      const settings = Object.freeze(normalizeBrandPrivacy(merged));
+      const settings = mergeBrandPrivacy(this.getCachedBrandPrivacy(brand.uuid), partialSettings);
       const entries = this._privacyOverrideEntries(brand.uuid, settings);
       const json = serializeBrandPrivacyOverrides(entries);
       privacyOverridePartCount(json);
@@ -972,13 +983,7 @@ export const BrandCatalog = {
       typeof draft.privacy === "object" && !Array.isArray(draft.privacy);
     let savedPrivacy = previousPrivacy;
     if (hasPrivacyDraft) {
-      const mergedPrivacy = { ...previousPrivacy };
-      for (const [key, value] of Object.entries(draft.privacy)) {
-        if (value !== undefined) {
-          mergedPrivacy[key] = value;
-        }
-      }
-      savedPrivacy = Object.freeze(normalizeBrandPrivacy(mergedPrivacy));
+      savedPrivacy = mergeBrandPrivacy(previousPrivacy, draft.privacy);
     }
     const privacyChanged = Object.keys(savedPrivacy).some(key => savedPrivacy[key] !== previousPrivacy[key]);
     const entries = this._privacyOverrideEntries().filter(entry => entry.userContextId !== brand.userContextId);

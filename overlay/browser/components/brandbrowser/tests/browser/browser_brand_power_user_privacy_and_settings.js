@@ -260,9 +260,20 @@ add_task(async function test_brand_scoped_settings_power_user_ui_and_privacy_con
       const afterEnabled = {
         rfpChecked: rfp.checked,
         letterboxDisabled: letterbox.disabled,
+        letterboxChecked: letterbox.checked,
         tzDisabled: tz.disabled,
         dynThemeDisabled: dynTheme.disabled,
       };
+
+      letterbox.click();
+      await ContentTaskUtils.waitForCondition(
+        () => !card.querySelector("fieldset").disabled && !letterbox.checked,
+        "Explicit letterboxing opt-out saved",
+      );
+      const profile = doc.getElementById("brandbrowser-profile-hardening");
+      ok(profile.nextElementSibling === card, "Profile settings precede the Selected Brand");
+      is(profile.querySelectorAll("[data-preset]").length, 4, "Four preset cards");
+      ok(card.querySelector("select[name=refererMode]"), "Selected Brand Referer control");
 
       // Check inline power-user privacy groups and hidden bloat categories.
       const inlineGroups = [
@@ -325,6 +336,7 @@ add_task(async function test_brand_scoped_settings_power_user_ui_and_privacy_con
     );
     ok(
       privacySnapshot.afterEnabled.rfpChecked &&
+        privacySnapshot.afterEnabled.letterboxChecked &&
         !privacySnapshot.afterEnabled.letterboxDisabled &&
         !privacySnapshot.afterEnabled.tzDisabled &&
         !privacySnapshot.afterEnabled.dynThemeDisabled,
@@ -341,6 +353,7 @@ add_task(async function test_brand_scoped_settings_power_user_ui_and_privacy_con
 
     const savedA = await catalog.getBrandPrivacy(a.uuid);
     const savedB = await catalog.getBrandPrivacy(b.uuid);
+    is(savedB.letterboxingMode, "off", "Unchecking letterboxing persists the opt-out");
     is(savedB.resistFingerprinting, true, "UI toggle persisted RFP=true to Brand B");
     is(savedA.resistFingerprinting, false, "Brand B privacy toggle did not affect Brand A");
 

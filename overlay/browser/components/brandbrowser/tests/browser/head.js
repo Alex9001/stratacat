@@ -64,3 +64,32 @@ async function removeOtherTabs(...keepTabs) {
     }
   }
 }
+
+function snapshotUserPrefs(...names) {
+  const { Preferences } = ChromeUtils.importESModule("resource://gre/modules/Preferences.sys.mjs");
+  const saved = names.map(name => [name, Preferences.isSet(name) ? Preferences.get(name) : undefined]);
+  return () => {
+    for (const [name, value] of saved) {
+      if (value === undefined) {
+        Preferences.reset(name);
+      } else {
+        Preferences.set(name, value);
+      }
+    }
+  };
+}
+
+function useTestPrivacyPresets() {
+  const glue = brandService("BrandBrowserGlue");
+  const original = glue.getProfileHardeningState();
+  const { PRESET_MANAGED_KEYS } = ChromeUtils.importESModule(
+    "resource:///modules/brandbrowser/core/BrandPrivacyPresets.mjs"
+  );
+  const restore = snapshotUserPrefs("stratacat.privacy.preset", "stratacat.privacy.onboardingCompleted",
+    ...PRESET_MANAGED_KEYS.filter(key => !Services.prefs.prefIsLocked(key)));
+  registerCleanupFunction(() => {
+    glue.applyPrivacyPreset(original.presetId);
+    restore();
+  });
+  return glue;
+}

@@ -1,3 +1,6 @@
+import { ENDPOINT_KEYS, ENDPOINT_PREF_KEYS, normalizeEndpoint } from "./core/BrandEndpointPolicy.mjs";
+import { IMMUTABLE_LOCKS } from "./core/BrandInvariantLocks.mjs";
+import { PRESET_IDS, PRESET_MANAGED_KEYS, materializePresetPrefs } from "./core/BrandPrivacyPresets.mjs";
 import { AsyncShutdown } from "resource://gre/modules/AsyncShutdown.sys.mjs";
 import {
   BrandBackendAdapter,
@@ -50,101 +53,19 @@ const MIGRATED_PREF_BRANCHES = [
   "privacy.overrides.part.",
   "privacy.disabledGate.",
 ];
-const locks = {
-  "stratacat.guard_containers": true,
-  "privacy.userContext.enabled": true,
-  "privacy.userContext.ui.enabled": true,
-  "permissions.isolateBy.userContext": true,
-  "places.history.enabled": false,
-  "layout.css.visited_links_enabled": false,
-  "browser.zoom.siteSpecific": false,
-  "signon.autofillForms": false,
-  "network.proxy.failover_direct": false,
-  "network.proxy.allow_hijacking_localhost": false,
-  "network.proxy.socks_remote_dns": true,
-  "network.trr.mode": 5,
-  "network.http.http3.enable": false,
-  "network.dns.disablePrefetch": true,
-  "network.webtransport.enabled": false,
-  "network.http.altsvc.enabled": false,
-  "network.http.altsvc.oe": false,
-  "network.early-hints.enabled": false,
-  "network.early-hints.preconnect.enabled": false,
-  "network.dns.disablePrefetchFromHTTPS": true,
-  "network.dns.native_https_query": false,
-  "network.dns.echconfig.enabled": false,
-  "network.http.happy_eyeballs_enabled": false,
-  "security.OCSP.enabled": 0,
-  "security.pki.crlite_mode": 2,
-  "dom.push.enabled": false,
-  "dom.push.connection.enabled": false,
-  "network.captive-portal-service.enabled": false,
-  "network.connectivity-service.enabled": false,
-  "browser.safebrowsing.downloads.remote.enabled": false,
-  "browser.places.speculativeConnect.enabled": false,
-  "browser.urlbar.speculativeConnect.enabled": false,
-  "network.prefetch-next": false,
-  "network.predictor.enabled": false,
-  "network.http.speculative-parallel-limit": 0,
-  "media.peerconnection.ice.default_address_only": true,
-  "media.peerconnection.ice.proxy_only_if_behind_proxy": true,
-  "media.peerconnection.ice.no_host": true,
-  "media.videocontrols.picture-in-picture.enabled": false,
-  "media.videocontrols.picture-in-picture.video-toggle.enabled": false,
-  "media.videocontrols.picture-in-picture.enable-when-switching-tabs.enabled": false,
+const PRESET_PREF = "stratacat.privacy.preset";
+const ONBOARDED_PREF = "stratacat.privacy.onboardingCompleted";
+const ENDPOINT_PREFIX = "stratacat.endpoints.";
 
-  "browser.ml.enable": false,
-  "browser.ml.chat.enabled": false,
-  "browser.ml.chat.sidebar": false,
-  "browser.ml.chat.page": false,
-  "browser.ml.chat.menu": false,
-  "browser.ml.chat.shortcuts": false,
-  "browser.ml.linkPreview.enabled": false,
-  "browser.smartwindow.enabled": false,
-  "browser.tabs.groups.smart.enabled": false,
-  "browser.tabs.groups.smart.userEnabled": false,
-  "browser.preferences.aiControls": false,
-  "browser.ai.control.default": "blocked",
-  "browser.ai.control.sidebarChatbot": "blocked",
-  "browser.ai.control.smartTabGroups": "blocked",
-  "browser.ai.control.linkPreviewKeyPoints": "blocked",
-  "browser.ai.control.smartWindow": "blocked",
-  "browser.ai.control.pdfjsAltText": "blocked",
-  "browser.ai.control.translations": "blocked",
-  "extensions.ml.enabled": false,
-  "pdfjs.enableAltText": false,
-  "pdfjs.enableAltTextModelDownload": false,
-  "browser.translations.enable": false,
-
-  "browser.preferences.experimental.hidden": true,
-  "browser.preferences.moreFromMozilla": false,
-  "browser.settings-redesign.promo.dismissed": true,
-  "nimbus.rollouts.enabled": false,
-  "app.normandy.enabled": false,
-  "app.shield.optoutstudies.enabled": false,
-  "toolkit.telemetry.unified": false,
-  "toolkit.telemetry.enabled": false,
-  "toolkit.telemetry.archive.enabled": false,
-  "datareporting.healthreport.uploadEnabled": false,
-  "datareporting.policy.dataSubmissionEnabled": false,
-  "datareporting.usage.uploadEnabled": false,
-  "browser.ping-centre.telemetry": false,
-  "browser.discovery.enabled": false,
-  "extensions.pocket.enabled": false,
-  "extensions.getAddons.showPane": false,
-  "extensions.htmlaboutaddons.recommendations.enabled": false,
-  "extensions.htmlaboutaddons.local_model_management": false,
-  "browser.shopping.experience2023.enabled": false,
-  "browser.vpn_promo.enabled": false,
-  "browser.ipProtection.enabled": false,
-  "browser.newtabpage.enabled": false,
-  "browser.startup.homepage.abouthome_cache.enabled": false,
-  "stratacat.sidebar.disabled": true,
-  "sidebar.revamp": false,
-  "sidebar.verticalTabs": false,
-  "sidebar.visibility": "hide-sidebar",
-  "sidebar.main.tools": "",
-};
+function setPref(branch, key, value) {
+  if (typeof value === "boolean") {
+    branch.setBoolPref(key, value);
+  } else if (typeof value === "number") {
+    branch.setIntPref(key, value);
+  } else {
+    branch.setStringPref(key, value);
+  }
+}
 
 export const BrandBrowserGlue = {
   _ready: null,
@@ -159,20 +80,21 @@ export const BrandBrowserGlue = {
   async _init() {
     this._migrateLegacyPrefs();
     const branch = Services.prefs.getDefaultBranch("");
-    branch.setBoolPref("stratacat.agent.enabled", false);
-    for (const [name, value] of Object.entries(locks)) {
+    if (!Services.prefs.prefIsLocked("stratacat.agent.enabled")) {
+      branch.setBoolPref("stratacat.agent.enabled", false);
+    }
+    for (const [name, value] of Object.entries(IMMUTABLE_LOCKS)) {
+      if (name === "xpinstall.signatures.required" && Cu.isInAutomation) {
+        continue;
+      }
       if (Services.prefs.prefIsLocked(name)) {
         Services.prefs.unlockPref(name);
       }
-      if (typeof value === "boolean") {
-        branch.setBoolPref(name, value);
-      } else if (typeof value === "string") {
-        branch.setStringPref(name, value);
-      } else {
-        branch.setIntPref(name, value);
-      }
+      setPref(branch, name, value);
       Services.prefs.lockPref(name);
     }
+    this._sanitizeSavedEndpoints();
+    this._materializeActivePreset();
     BrandTunnelManager.registerFilter();
     try {
       ChromeUtils.registerWindowActor("BrandNetError", {
@@ -224,12 +146,128 @@ export const BrandBrowserGlue = {
       await this._ensureDefaultThemeOnce();
     }
   },
+  getProfileHardeningState() {
+    const prefs = Services.prefs;
+    const onboardingCompleted = prefs.getBoolPref(ONBOARDED_PREF, false);
+    const saved = prefs.getStringPref(PRESET_PREF, "airgap");
+    const managedPreset = prefs.prefIsLocked(PRESET_PREF) && !prefs.prefIsLocked(ONBOARDED_PREF);
+    const presetId = (onboardingCompleted || managedPreset) && PRESET_IDS.includes(saved) ? saved : "airgap";
+    const endpoints = Object.fromEntries(ENDPOINT_KEYS.map(key =>
+      [key, prefs.getStringPref(ENDPOINT_PREFIX + key, "")]
+    ));
+    return { presetId, onboardingCompleted, endpoints };
+  },
+
+  _sanitizeSavedEndpoints() {
+    const prefs = Services.prefs;
+    for (const key of ENDPOINT_KEYS) {
+      const pref = ENDPOINT_PREFIX + key;
+      if (!prefs.prefHasUserValue(pref) || prefs.prefIsLocked(pref)) {
+        continue;
+      }
+      try {
+        const saved = prefs.getStringPref(pref);
+        const normalized = normalizeEndpoint(key, saved);
+        if (normalized !== saved) {
+          prefs.setStringPref(pref, normalized);
+        }
+      } catch {
+        prefs.clearUserPref(pref);
+      }
+    }
+  },
+
+  _materializeActivePreset(clearUserKeys = []) {
+    const state = this.getProfileHardeningState();
+    const prefs = Services.prefs;
+    const branch = prefs.getDefaultBranch("");
+    const target = materializePresetPrefs(state.presetId, state.endpoints);
+    const disabled = [];
+    const remaining = [];
+    // Close gates before a URL observer can see the downgrade.
+    for (const key of PRESET_MANAGED_KEYS) {
+      if (target[key] === false || (key === "network.trr.mode" && target[key] === 5)) {
+        disabled.push(key);
+      } else {
+        remaining.push(key);
+      }
+    }
+    for (const key of [...disabled, ...remaining]) {
+      if (prefs.prefIsLocked(key)) {
+        continue;
+      }
+      setPref(branch, key, target[key]);
+      if (clearUserKeys.includes(key) && prefs.prefHasUserValue(key)) {
+        prefs.clearUserPref(key);
+      }
+    }
+    return state;
+  },
+
+  applyPrivacyPreset(presetId) {
+    if (!PRESET_IDS.includes(presetId)) {
+      throw new TypeError("Unknown privacy preset");
+    }
+    const prefs = Services.prefs;
+    if ((prefs.prefIsLocked(PRESET_PREF) && prefs.getStringPref(PRESET_PREF) !== presetId) ||
+        (prefs.prefIsLocked(ONBOARDED_PREF) && !prefs.getBoolPref(ONBOARDED_PREF))) {
+      throw new Error("Privacy preset is managed");
+    }
+    if (!prefs.prefIsLocked(PRESET_PREF)) {
+      prefs.setStringPref(PRESET_PREF, presetId);
+    }
+    if (!prefs.prefIsLocked(ONBOARDED_PREF)) {
+      prefs.setBoolPref(ONBOARDED_PREF, true);
+    }
+    const state = this._materializeActivePreset(PRESET_MANAGED_KEYS);
+    Services.obs.notifyObservers(null, "stratacat-profile-hardening-changed");
+    return state;
+  },
+
+  saveEndpointOverrides(map) {
+    const prefs = Services.prefs;
+    const updates = Object.entries(map).map(([key, value]) => {
+      if (prefs.prefIsLocked(ENDPOINT_PREFIX + key)) {
+        throw new Error("Endpoint is managed");
+      }
+      return [key, normalizeEndpoint(key, value)];
+    });
+    for (const [key, value] of updates) {
+      const pref = ENDPOINT_PREFIX + key;
+      if (value) {
+        prefs.setStringPref(pref, value);
+      } else {
+        prefs.clearUserPref(pref);
+      }
+    }
+    const state = this._materializeActivePreset(updates.flatMap(([key]) => ENDPOINT_PREF_KEYS[key]));
+    Services.obs.notifyObservers(null, "stratacat-profile-hardening-changed");
+    return state;
+  },
+
+  _showOnboarding(controller) {
+    const headlessEnv = Services.env.get("MOZ_HEADLESS");
+    const isHeadless = Boolean(Cc?.["@mozilla.org/gfx/info;1"]?.getService(Ci.nsIGfxInfo)?.isHeadless ||
+      (headlessEnv && headlessEnv !== "0"));
+    if (this._onboardingShown || Cu.isInAutomation || isHeadless ||
+        Services.env.get("STRATACAT_NO_ONBOARDING") === "1" ||
+        Services.prefs.prefIsLocked(ONBOARDED_PREF) || Services.prefs.prefIsLocked(PRESET_PREF) ||
+        Services.prefs.getBoolPref(ONBOARDED_PREF, false)) {
+      return;
+    }
+    this._onboardingShown = controller.dialogs.openPrivacyOnboarding(PRESET_IDS, id => {
+      if (!Services.prefs.getBoolPref(ONBOARDED_PREF, false)) {
+        this.applyPrivacyPreset(id);
+      }
+    });
+  },
+
   _copyLegacyPref(legacyName, modernName) {
     const prefs = Services.prefs;
     if (!prefs.prefHasUserValue(legacyName)) {
       return;
     }
-    if (prefs.prefIsLocked(modernName)) {
+    if (prefs.prefIsLocked(modernName) || prefs.prefIsLocked(legacyName)) {
       return;
     }
     try {
@@ -280,7 +318,7 @@ export const BrandBrowserGlue = {
     }
     for (const key of OBSOLETE_LEGACY_PREF_KEYS) {
       const legacyName = LEGACY_PREF_PREFIX + key;
-      if (Services.prefs.prefHasUserValue(legacyName)) {
+      if (Services.prefs.prefHasUserValue(legacyName) && !Services.prefs.prefIsLocked(legacyName)) {
         Services.prefs.clearUserPref(legacyName);
       }
     }
@@ -320,7 +358,7 @@ export const BrandBrowserGlue = {
         theme = (await lazy.AddonManager.getAddonByID(stratacatThemeId)) ??
           (await lazy.AddonManager.getAddonByID(defaultThemeId));
       }
-      if (theme) {
+      if (theme && !prefs.prefIsLocked("extensions.activeThemeID")) {
         if (!theme.isActive) {
           await theme.enable();
         }
@@ -329,14 +367,16 @@ export const BrandBrowserGlue = {
         if (prefs.getStringPref("extensions.activeThemeID", "") !== resolvedId) {
           prefs.setStringPref("extensions.activeThemeID", resolvedId);
         }
-        prefs.setBoolPref(initializedPref, true);
+        if (!prefs.prefIsLocked(initializedPref)) {
+          prefs.setBoolPref(initializedPref, true);
+        }
       }
-    } else if (!initialized) {
+    } else if (!initialized && !prefs.prefIsLocked(initializedPref)) {
       prefs.setBoolPref(initializedPref, true);
     }
     const removedTheme = await lazy.AddonManager.getAddonByID(removedThemeId);
     if (
-      removedTheme &&
+      removedTheme && !(activeThemeId === removedThemeId && prefs.prefIsLocked("extensions.activeThemeID")) &&
       (removedTheme.permissions & lazy.AddonManager.PERM_CAN_UNINSTALL)
     ) {
       try {
@@ -388,6 +428,7 @@ export const BrandBrowserGlue = {
               win.queueMicrotask(refreshBookmarks)
             );
             refreshBookmarks();
+            this._showOnboarding(controller);
           }
           return controller;
         }),

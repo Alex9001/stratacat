@@ -91,6 +91,7 @@ test("Brand privacy defaults and normalized keys match the engine contract", () 
     geoEnabled: false, geoUseNetwork: false, screenWakeLock: false, videoWakeLock: true,
     vpnEnforced: false, blockWebRtc: false, blockPrivateNetwork: false,
     geoSpoofEnabled: false, geoSpoofLatitude: null, geoSpoofLongitude: null, geoSpoofAccuracy: 100,
+    letterboxingMode: "auto", refererMode: "inherit", refererCustomOrigin: "",
   });
   assert.deepEqual(Object.keys(DEFAULT_BRAND_PRIVACY), [
     "resistFingerprinting", "letterboxing", "spoofTimezoneUtc",
@@ -98,6 +99,7 @@ test("Brand privacy defaults and normalized keys match the engine contract", () 
     "geoEnabled", "geoUseNetwork", "screenWakeLock", "videoWakeLock",
     "vpnEnforced", "blockWebRtc", "blockPrivateNetwork",
     "geoSpoofEnabled", "geoSpoofLatitude", "geoSpoofLongitude", "geoSpoofAccuracy",
+    "letterboxingMode", "refererMode", "refererCustomOrigin",
   ]);
   assert.equal(Object.isFrozen(DEFAULT_BRAND_PRIVACY), true);
   for (const input of [undefined, null, false, {}, { unknown: true }]) {
@@ -105,7 +107,7 @@ test("Brand privacy defaults and normalized keys match the engine contract", () 
   }
   for (const [key, fallback] of Object.entries(DEFAULT_BRAND_PRIVACY)) {
     assert.deepEqual(normalizeBrandPrivacy({ [key]: undefined }), DEFAULT_BRAND_PRIVACY);
-    if (typeof fallback !== "boolean") {
+    if (typeof fallback !== "boolean" || key === "letterboxing") {
       continue;
     }
     for (const [value, expected] of [
@@ -113,7 +115,7 @@ test("Brand privacy defaults and normalized keys match the engine contract", () 
       ["yes", true], [false, false],
     ]) {
       assert.deepEqual(normalizeBrandPrivacy({ [key]: value, unknown: 1 }),
-        { ...DEFAULT_BRAND_PRIVACY, [key]: expected });
+        { ...DEFAULT_BRAND_PRIVACY, [key]: expected, letterboxing: key === "resistFingerprinting" && expected });
     }
   }
   assert.deepEqual(
@@ -196,7 +198,7 @@ test("effective privacy follows the committed route without overwriting operator
     for (const failClosed of [undefined, true, false]) {
       const effective = computeEffectiveBrandPrivacy(privacy, { type, failClosed }, {});
       assert.deepEqual(effective, {
-        ...privacy, vpnEnforced: failClosed !== false, blockWebRtc: true,
+        ...privacy, vpnEnforced: true, blockWebRtc: true,
         blockPrivateNetwork: true, geoEnabled: false, geoUseNetwork: false,
       });
       assert.equal(hasValidGeoSpoof(effective), true);
@@ -204,19 +206,26 @@ test("effective privacy follows the committed route without overwriting operator
   }
 });
 
+function defaultWirePrivacy() {
+  const wire = { ...DEFAULT_BRAND_PRIVACY, refererMode: 0 };
+  delete wire.letterboxingMode;
+  return wire;
+}
+
 test("Brand overrides serialize only valid context IDs in stable compact order", () => {
   const a = { userContextId: 31, settings: { screenWakeLock: 1 } };
   const b = { userContextId: "6", settings: { videoWakeLock: false } };
   const invalid = [0, -1, 2.2, undefined, true, "abc", 2 ** 32].map(userContextId => ({ userContextId }));
+  const wire = defaultWirePrivacy();
   const expected = JSON.stringify({
-    6: { ...DEFAULT_BRAND_PRIVACY, videoWakeLock: false },
-    31: { ...DEFAULT_BRAND_PRIVACY, screenWakeLock: true },
+    6: { ...wire, videoWakeLock: false },
+    31: { ...wire, screenWakeLock: true },
   });
   assert.equal(serializeBrandPrivacyOverrides([a, ...invalid, b]), expected);
   assert.equal(serializeBrandPrivacyOverrides([b, a]), expected);
   assert.equal(serializeBrandPrivacyOverrides([]), "{}");
   assert.equal(serializeBrandPrivacyOverrides([a, { userContextId: 31, settings: { geoEnabled: true } }]),
-    JSON.stringify({ 31: { ...DEFAULT_BRAND_PRIVACY, geoEnabled: true, screenWakeLock: false } }));
+    JSON.stringify({ 31: { ...wire, geoEnabled: true, screenWakeLock: false } }));
   assert.equal(
     serializeBrandPrivacyOverrides([
       { userContextId: 0xffffffff, settings: {} },
@@ -249,11 +258,11 @@ test("Brand override serialization preserves spoof numbers and cleared coordinat
   ]);
   assert.equal(json, JSON.stringify({
     6: {
-      ...DEFAULT_BRAND_PRIVACY, geoSpoofEnabled: true, geoSpoofLatitude: 40.7128,
+      ...defaultWirePrivacy(), geoSpoofEnabled: true, geoSpoofLatitude: 40.7128,
       geoSpoofLongitude: -74.006, geoSpoofAccuracy: 250.5,
     },
     7: {
-      ...DEFAULT_BRAND_PRIVACY, geoSpoofEnabled: true, geoSpoofLatitude: null,
+      ...defaultWirePrivacy(), geoSpoofEnabled: true, geoSpoofLatitude: null,
       geoSpoofLongitude: 0, geoSpoofAccuracy: 100,
     },
   }));

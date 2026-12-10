@@ -5,9 +5,13 @@
 import { BrandCatalog } from "resource:///modules/brandbrowser/BrandCatalog.sys.mjs";
 import { BrandRouter } from "resource:///modules/brandbrowser/BrandRouter.sys.mjs";
 import {
+  REFERER_MODES,
   hasValidGeoSpoof,
   parseGeoCoordinates,
 } from "resource:///modules/brandbrowser/core/BrandSchema.mjs";
+
+import { ENDPOINT_KEYS, normalizeRefererOrigin } from "./core/BrandEndpointPolicy.mjs";
+import { PRESET_IDS, PRIVACY_PRESETS } from "./core/BrandPrivacyPresets.mjs";
 
 const lazy = {};
 ChromeUtils.defineESModuleGetters(lazy, {
@@ -280,11 +284,211 @@ function geoSpoofForm(fields, savePrivacy) {
   };
 }
 
+function labelledControl(parent, tag, labelId) {
+  const label = append(parent, "label");
+  append(label, "span", labelId);
+  return append(label, tag);
+}
+
+function refererEditor(parent, profile, save) {
+  const form = append(parent, "form");
+  form.className = "brandbrowser-referer-editor";
+  const mode = labelledControl(form, "select", profile ? "profile-referer" : "brand-referer");
+  mode.name = "refererMode";
+  for (const id of profile ? REFERER_MODES.slice(1) : REFERER_MODES) {
+    append(mode, "option", "referer-" + id).value = id;
+  }
+  const origin = labelledControl(form, "input", "referer-origin");
+  origin.name = "refererCustomOrigin";
+  const apply = append(form, "button", "save-origin");
+  apply.type = "submit";
+  const status = append(form, "small");
+  status.setAttribute("role", "status");
+  let previous;
+  function showCustom() {
+    apply.hidden = origin.parentElement.hidden = mode.value !== "custom-origin";
+    status.hidden = true;
+  }
+  async function commit() {
+    let value = "";
+    if (mode.value === "custom-origin") {
+      try {
+        value = normalizeRefererOrigin(origin.value);
+      } catch {
+        localize(status, "invalid-origin");
+        status.hidden = false;
+        origin.focus();
+        return;
+      }
+    }
+    status.hidden = true;
+    origin.value = value;
+    await save({ refererMode: mode.value, refererCustomOrigin: value });
+  }
+  form.addEventListener("submit", event => {
+    event.preventDefault();
+    commit().catch(console.error);
+  });
+  mode.addEventListener("change", () => {
+    showCustom();
+    if (mode.value === "custom-origin") {
+      origin.focus();
+    } else {
+      commit().catch(console.error);
+    }
+  });
+  return (savedMode, savedOrigin, reset = false) => {
+    if (reset || previous?.mode !== savedMode || previous?.origin !== savedOrigin) {
+      previous = { mode: savedMode, origin: savedOrigin };
+      mode.value = savedMode;
+      origin.value = savedOrigin;
+      showCustom();
+    }
+  };
+}
+
+function profileHardeningCard(host) {
+  const glue = lazy.BrandBrowserGlue;
+  const prefs = Services.prefs;
+  const card = append(host, "section");
+  card.id = "brandbrowser-profile-hardening";
+  append(card, "h2", "profile-hardening");
+  const grid = append(card, "div");
+  grid.className = "brandbrowser-preset-grid";
+  const presetStatus = append(card, "small", "preset-error");
+  presetStatus.setAttribute("role", "status");
+  presetStatus.hidden = true;
+  const presets = PRESET_IDS.map(id => {
+    const button = append(grid, "button");
+    button.type = "button";
+    button.dataset.preset = id;
+    const name = append(button, "strong");
+    const description = append(button, "span");
+    const { nameId, descriptionId } = PRIVACY_PRESETS[id];
+    host.ownerDocument.l10n.setAttributes(name, nameId);
+    host.ownerDocument.l10n.setAttributes(description, descriptionId);
+    const badge = append(button, "small", "active-preset");
+    button.addEventListener("click", () => {
+      try {
+        glue.applyPrivacyPreset(id);
+        presetStatus.hidden = true;
+      } catch (error) {
+        console.error(error);
+        presetStatus.hidden = false;
+      }
+    });
+    return { id, button, badge };
+  });
+
+  const modePref = "stratacat.referer.defaultMode";
+  const originPref = "stratacat.referer.defaultCustomOrigin";
+  const refreshReferer = refererEditor(card, true, patch => {
+    const index = REFERER_MODES.indexOf(patch.refererMode);
+    if (index < 1 || prefs.prefIsLocked(modePref) || prefs.prefIsLocked(originPref)) {
+      return;
+    }
+    prefs.setStringPref(originPref, patch.refererCustomOrigin);
+    prefs.setIntPref(modePref, index);
+    Services.obs.notifyObservers(null, "stratacat-profile-hardening-changed");
+  });
+  const advanced = append(card, "details");
+  append(advanced, "summary", "gecko-referer");
+  const refControls = [];
+  for (const [key, labels] of [
+    ["XOriginPolicy", ["cross-any", "cross-domain", "cross-host"]],
+    ["XOriginTrimmingPolicy", ["trim-full", "trim-path", "trim-origin"]],
+    ["spoofSource", ["source-original", "source-target"]],
+  ]) {
+    const pref = "network.http.referer." + key;
+    const select = labelledControl(advanced, "select", "gecko-" + key);
+    select.name = pref;
+    labels.forEach((label, i) => { append(select, "option", label).value = String(i); });
+    select.addEventListener("change", () => {
+      if (!prefs.prefIsLocked(pref)) {
+        if (key === "spoofSource") {
+          prefs.setBoolPref(pref, select.value === "1");
+        } else {
+          prefs.setIntPref(pref, Number(select.value));
+        }
+        Services.obs.notifyObservers(null, "stratacat-profile-hardening-changed");
+      }
+    });
+    refControls.push(() => {
+      select.value = String(key === "spoofSource"
+        ? Number(prefs.getBoolPref(pref, false)) : prefs.getIntPref(pref, 0));
+      select.disabled = prefs.prefIsLocked(pref);
+    });
+  }
+  const details = append(card, "details");
+  append(details, "summary", "endpoints");
+  const muted = append(details, "p", "airgap-muted");
+  const endpoints = ENDPOINT_KEYS.map(key => {
+    const form = append(details, "form");
+    const input = labelledControl(form, "input", "endpoint-" + key);
+    input.name = key;
+    input.spellcheck = false;
+    const save = append(form, "button", "save-endpoint");
+    save.type = "submit";
+    const reset = append(form, "button", "reset-endpoint");
+    reset.type = "button";
+    const status = append(form, "small");
+    status.setAttribute("role", "status");
+    let previous;
+    function store(value) {
+      try {
+        const state = glue.saveEndpointOverrides({ [key]: value });
+        input.value = state.endpoints[key];
+        localize(status, "endpoint-saved");
+      } catch {
+        localize(status, "invalid-endpoint");
+        input.focus();
+      }
+    }
+    form.addEventListener("submit", event => {
+      event.preventDefault();
+      store(input.value);
+    });
+    reset.addEventListener("click", () => store(""));
+    return state => {
+      const value = state.endpoints[key];
+      if (value !== previous) {
+        previous = input.value = value;
+      }
+      reset.disabled = save.disabled = input.disabled = prefs.prefIsLocked("stratacat.endpoints." + key);
+    };
+  });
+  function refresh() {
+    const state = glue.getProfileHardeningState();
+    for (const { id, button, badge } of presets) {
+      const active = id === state.presetId;
+      button.setAttribute("aria-pressed", String(active));
+      badge.hidden = !active;
+      button.disabled = prefs.prefIsLocked("stratacat.privacy.preset") ||
+        (prefs.prefIsLocked("stratacat.privacy.onboardingCompleted") && !state.onboardingCompleted);
+    }
+    const index = prefs.getIntPref(modePref, 1);
+    refreshReferer(index >= 1 && index < REFERER_MODES.length ? REFERER_MODES[index] : "default",
+      prefs.getStringPref(originPref, ""));
+    for (const control of card.querySelector(".brandbrowser-referer-editor").elements) {
+      control.disabled = prefs.prefIsLocked(modePref) || prefs.prefIsLocked(originPref);
+    }
+    for (const update of refControls) {
+      update();
+    }
+    muted.hidden = state.presetId !== "airgap";
+    for (const update of endpoints) {
+      update(state);
+    }
+  }
+  refresh();
+  return refresh;
+}
+
 function privacyCard(host, win) {
   const card = append(host, "section");
   card.id = "brandbrowser-privacy-card";
   const header = append(card, "header");
-  append(header, "h2", "privacy");
+  append(header, "h2", "selected-brand");
   const badge = append(header, "span");
   badge.className = "brandbrowser-brand-pill";
   const fields = append(card, "fieldset");
@@ -325,6 +529,8 @@ function privacyCard(host, win) {
     }
   }
 
+  const refreshReferer = refererEditor(fields, false, savePrivacy);
+
   async function refresh() {
     const generation = ++revision;
     const brand = activeBrand(win);
@@ -353,6 +559,7 @@ function privacyCard(host, win) {
         }
         input.disabled = !!parent && parent !== "wakeLock" && !privacy?.[parent];
       }
+      refreshReferer(privacy?.refererMode ?? "inherit", privacy?.refererCustomOrigin ?? "", uuid !== renderedUuid);
       geoSpoof.refresh(privacy, uuid !== renderedUuid);
       renderedUuid = uuid;
       fields.disabled = saving || !privacy;
@@ -512,6 +719,10 @@ export const BrandPreferences = {
       return;
     }
     document.l10n.addResourceIds(["browser/brandbrowser.ftl"]);
+    const sheet = document.createElementNS("http://www.w3.org/1999/xhtml", "link");
+    sheet.rel = "stylesheet";
+    sheet.href = "chrome://browser/content/brandbrowser/brand-preferences.css";
+    (document.head ?? document.documentElement).append(sheet);
     const refreshBar = contextBar(window, document);
     const refresh = () => {
       refreshBar(activeBrand(window));
@@ -521,7 +732,14 @@ export const BrandPreferences = {
     // The redesigned pane manager creates these controls with their groups.
     // Keeping their content in light DOM also exposes every row to Find in Settings.
     for (const [tag, category, mount] of [
-      ["brand-website-privacy", "panePrivacy", host => privacyCard(host, window)],
+      ["brand-website-privacy", "panePrivacy", host => {
+        const profile = profileHardeningCard(host);
+        const brand = privacyCard(host, window);
+        return () => {
+          profile();
+          return brand();
+        };
+      }],
       ["brand-image-search", "paneSearch", imageSearchCard],
     ]) {
       window.customElements.define(tag, class extends window.HTMLElement {
@@ -555,6 +773,7 @@ export const BrandPreferences = {
         })
       : () => {};
     Services.obs.addObserver(refresh, "brandbrowser-privacy-changed");
+    Services.obs.addObserver(refresh, "stratacat-profile-hardening-changed");
     document.addEventListener("visibilitychange", () => {
       if (!document.hidden) {
         refresh();
@@ -563,6 +782,7 @@ export const BrandPreferences = {
     window.addEventListener("unload", () => {
       unsubscribe();
       Services.obs.removeObserver(refresh, "brandbrowser-privacy-changed");
+      Services.obs.removeObserver(refresh, "stratacat-profile-hardening-changed");
     }, { once: true });
     refresh();
     BrandCatalog.init().then(() => {

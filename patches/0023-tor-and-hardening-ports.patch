@@ -1,0 +1,1656 @@
+diff --git a/browser/app/permissions b/browser/app/permissions
+--- a/browser/app/permissions
++++ b/browser/app/permissions
+@@ -8,18 +8,5 @@
+ # See PermissionManager.cpp for more...
+ 
+ # UITour
+-origin	uitour	1	https://www.mozilla.org
+-origin	uitour	1	https://support.mozilla.org
+ origin	uitour	1	about:home
+ origin	uitour	1	about:newtab
+-# Bug 1942328: firefox.com needs the same privileges as mozilla.org
+-origin	uitour	1	https://www.firefox.com
+-
+-# XPInstall
+-origin	install	1	https://addons.mozilla.org
+-
+-# Remote troubleshooting
+-origin	remote-troubleshooting	1	https://support.mozilla.org
+-
+-# autoplay video/audio
+-origin	autoplay-media	1	about:welcome
+diff --git a/caps/nsScriptSecurityManager.cpp b/caps/nsScriptSecurityManager.cpp
+--- a/caps/nsScriptSecurityManager.cpp
++++ b/caps/nsScriptSecurityManager.cpp
+@@ -1031,6 +1031,24 @@
+         }
+       }
+ 
++      // Channel-specific branding can identify the browser to remote pages.
++      // Reader view renders remote markup; blank and srcdoc may inherit a
++      // web principal. None of these need content-accessible branding.
++      if (!sourceIsUIResource && targetScheme.EqualsLiteral("chrome")) {
++        nsAutoCString host;
++        rv = aTargetBaseURI->GetHost(host);
++        NS_ENSURE_SUCCESS(rv, rv);
++        if (host.EqualsLiteral("branding")) {
++          nsAutoCString module;
++          if (!aSourceBaseURI->SchemeIs("about") ||
++              NS_FAILED(NS_GetAboutModuleName(aSourceBaseURI, module)) ||
++              module.EqualsLiteral("blank") || module.EqualsLiteral("srcdoc") ||
++              module.EqualsLiteral("reader")) {
++            return NS_ERROR_DOM_BAD_URI;
++          }
++        }
++      }
++
+       if (targetScheme.EqualsLiteral("resource")) {
+         if (StaticPrefs::security_all_resource_uri_content_accessible()) {
+           return NS_OK;
+diff --git a/dom/canvas/ClientWebGLContext.cpp b/dom/canvas/ClientWebGLContext.cpp
+--- a/dom/canvas/ClientWebGLContext.cpp
++++ b/dom/canvas/ClientWebGLContext.cpp
+@@ -5337,6 +5337,15 @@
+     return false;
+   }
+ 
++  // Security check passed, but don't let content readPixel calls through for
++  // now, if Resist Fingerprinting Mode is enabled.
++  if (aCallerType != dom::CallerType::System &&
++      ShouldResistFingerprinting(RFPTarget::CanvasImageExtractionPrompt)) {
++    JsWarning("readPixels: Not allowed in Resist Fingerprinting Mode");
++    out_error.Throw(NS_ERROR_DOM_NOT_SUPPORTED_ERR);
++    return false;
++  }
++
+   return true;
+ }
+ 
+diff --git a/dom/worklet/WorkletFetchHandler.cpp b/dom/worklet/WorkletFetchHandler.cpp
+--- a/dom/worklet/WorkletFetchHandler.cpp
++++ b/dom/worklet/WorkletFetchHandler.cpp
+@@ -11,6 +11,7 @@
+ #include "mozilla/TaskQueue.h"
+ #include "mozilla/dom/Document.h"
+ #include "mozilla/dom/Fetch.h"
++#include "mozilla/dom/MimeType.h"
+ #include "mozilla/dom/Request.h"
+ #include "mozilla/dom/RequestBinding.h"
+ #include "mozilla/dom/Response.h"
+@@ -23,8 +24,10 @@
+ #include "mozilla/dom/WorkletImpl.h"
+ #include "mozilla/dom/WorkletThread.h"
+ #include "mozilla/dom/worklet/WorkletModuleLoader.h"
++#include "nsContentUtils.h"
+ #include "nsIContentPolicy.h"
+ #include "nsIInputStreamPump.h"
++#include "nsIScriptError.h"
+ #include "nsIThreadRetargetableRequest.h"
+ #include "xpcpublic.h"
+ 
+@@ -130,11 +133,12 @@
+ 
+ StartFetchRunnable::StartFetchRunnable(
+     const nsMainThreadPtrHandle<WorkletFetchHandler>& aHandlerRef, nsIURI* aURI,
+-    nsIURI* aReferrer)
++    nsIURI* aReferrer, JS::ModuleType aModuleType)
+     : Runnable("Worklet::StartFetchRunnable"),
+       mHandlerRef(aHandlerRef),
+       mURI(aURI),
+-      mReferrer(aReferrer) {
++      mReferrer(aReferrer),
++      mModuleType(aModuleType) {
+   MOZ_ASSERT(!NS_IsMainThread());
+ }
+ 
+@@ -152,9 +156,9 @@
+   }
+ 
+   JSContext* cx = jsapi.cx();
+-  nsresult rv = mHandlerRef->StartFetch(cx, mURI, mReferrer);
++  nsresult rv = mHandlerRef->StartFetch(cx, mURI, mReferrer, mModuleType);
+   if (NS_FAILED(rv)) {
+-    mHandlerRef->HandleFetchFailed(mURI);
++    mHandlerRef->HandleFetchFailed(mURI, mModuleType);
+     return NS_ERROR_FAILURE;
+   }
+ 
+@@ -165,7 +169,7 @@
+ class FetchCompleteRunnable final : public Runnable {
+  public:
+   FetchCompleteRunnable(WorkletImpl* aWorkletImpl, nsIURI* aURI,
+-                        nsresult aResult,
++                        JS::ModuleType aModuleType, nsresult aResult,
+ #ifdef NIGHTLY_BUILD
+                         bool aHasWasmMimeTypeEssence,
+ #endif
+@@ -174,6 +178,7 @@
+       : Runnable("Worklet::FetchCompleteRunnable"),
+         mWorkletImpl(aWorkletImpl),
+         mURI(aURI),
++        mModuleType(aModuleType),
+         mResult(aResult),
+ #ifdef NIGHTLY_BUILD
+         mHasWasmMimeTypeEssence(aHasWasmMimeTypeEssence),
+@@ -192,6 +197,7 @@
+ 
+   RefPtr<WorkletImpl> mWorkletImpl;
+   nsCOMPtr<nsIURI> mURI;
++  JS::ModuleType mModuleType;
+   nsresult mResult;
+ #ifdef NIGHTLY_BUILD
+   bool mHasWasmMimeTypeEssence;
+@@ -216,7 +222,7 @@
+       static_cast<WorkletModuleLoader*>(globalScope->GetModuleLoader());
+   MOZ_ASSERT(moduleLoader);
+   MOZ_ASSERT(mURI);
+-  ModuleLoadRequest* request = moduleLoader->GetRequest(mURI);
++  ModuleLoadRequest* request = moduleLoader->GetRequest(mURI, mModuleType);
+   MOZ_ASSERT(request);
+ 
+ #ifdef NIGHTLY_BUILD
+@@ -228,7 +234,7 @@
+     request->SetWasmBytes();
+     request->SetBaseURL(mURI);
+     request->OnFetchComplete(mResult);
+-    moduleLoader->RemoveRequest(mURI);
++    moduleLoader->RemoveRequest(mURI, mModuleType);
+     return NS_OK;
+   }
+ #endif
+@@ -247,7 +253,7 @@
+ 
+   request->SetBaseURL(mURI);
+   request->OnFetchComplete(mResult);
+-  moduleLoader->RemoveRequest(mURI);
++  moduleLoader->RemoveRequest(mURI, mModuleType);
+   return NS_OK;
+ }
+ 
+@@ -467,7 +473,8 @@
+ }
+ 
+ nsresult WorkletFetchHandler::StartFetch(JSContext* aCx, nsIURI* aURI,
+-                                         nsIURI* aReferrer) {
++                                         nsIURI* aReferrer,
++                                         JS::ModuleType aModuleType) {
+   RequestOrUTF8String requestInput;
+   nsresult res = aURI->GetSpec(requestInput.SetAsUTF8String());
+   if (NS_WARN_IF(NS_FAILED(res))) {
+@@ -518,18 +525,19 @@
+   }
+ 
+   RefPtr<WorkletScriptHandler> scriptHandler =
+-      new WorkletScriptHandler(mWorklet, aURI);
++      new WorkletScriptHandler(mWorklet, aURI, aModuleType);
+   fetchPromise->AppendNativeHandler(scriptHandler);
+   return NS_OK;
+ }
+ 
+-void WorkletFetchHandler::HandleFetchFailed(nsIURI* aURI) {
+-  nsCOMPtr<nsIRunnable> runnable =
+-      new FetchCompleteRunnable(mWorklet->mImpl, aURI, NS_ERROR_FAILURE,
+-#ifdef NIGHTLY_BUILD
+-                                false,
+-#endif
+-                                nullptr, 0);
++void WorkletFetchHandler::HandleFetchFailed(nsIURI* aURI,
++                                            JS::ModuleType aModuleType) {
++  nsCOMPtr<nsIRunnable> runnable = new FetchCompleteRunnable(
++      mWorklet->mImpl, aURI, aModuleType, NS_ERROR_FAILURE,
++#ifdef NIGHTLY_BUILD
++      false,
++#endif
++      nullptr, 0);
+ 
+   if (NS_WARN_IF(
+           NS_FAILED(mWorklet->mImpl->SendControlMessage(runnable.forget())))) {
+@@ -542,8 +550,43 @@
+ //////////////////////////////////////////////////////////////
+ NS_IMPL_ISUPPORTS(WorkletScriptHandler, nsIStreamLoaderObserver)
+ 
+-WorkletScriptHandler::WorkletScriptHandler(Worklet* aWorklet, nsIURI* aURI)
+-    : mWorklet(aWorklet), mURI(aURI) {}
++WorkletScriptHandler::WorkletScriptHandler(Worklet* aWorklet, nsIURI* aURI,
++                                           JS::ModuleType aModuleType)
++    : mWorklet(aWorklet), mURI(aURI), mModuleType(aModuleType) {}
++
++// https://html.spec.whatwg.org/multipage/webappapis.html#fetch-a-single-module-script
++// Steps 13.6 and 13.7: any other combination of MIME type and module type
++// results in a null module script.
++static bool IsMimeTypeAllowedForModuleType(const nsAString& aEssence,
++                                           JS::ModuleType aModuleType) {
++  switch (aModuleType) {
++    case JS::ModuleType::JavaScriptOrWasm:
++      // Step 13.7.3: any JavaScript MIME type.
++      if (nsContentUtils::IsJavascriptMIMEType(aEssence)) {
++        return true;
++      }
++#ifdef NIGHTLY_BUILD
++      // Step 13.6: application/wasm.
++      if (StaticPrefs::javascript_options_experimental_wasm_esm_integration()) {
++        return nsContentUtils::HasWasmMimeTypeEssence(aEssence);
++      }
++#endif
++      return false;
++    case JS::ModuleType::JSON:
++      // Step 13.7.5: any JSON MIME type.
++      return nsContentUtils::IsJsonMimeType(aEssence);
++    case JS::ModuleType::Text:
++      // Step 13.7.2: text modules are created whatever the MIME type.
++      return true;
++    case JS::ModuleType::Unknown:
++    case JS::ModuleType::CSS:
++    case JS::ModuleType::Bytes:
++      // Step 3: WorkletModuleLoader::IsModuleTypeAllowed() rejected these
++      // before the fetch started, so no response can arrive for them.
++      MOZ_CRASH("Unexpected module type");
++  }
++  MOZ_CRASH("Unhandled module type");
++}
+ 
+ void WorkletScriptHandler::ResolvedCallback(JSContext* aCx,
+                                             JS::Handle<JS::Value> aValue,
+@@ -570,16 +613,26 @@
+     return;
+   }
+ 
+-#ifdef NIGHTLY_BUILD
+-  nsAutoCString contentType;
+-  ErrorResult result;
+-  if (response->GetInternalHeaders()) {
+-    response->GetInternalHeaders()->Get("Content-Type"_ns, contentType, result);
+-    if (!result.Failed()) {
+-      mHasWasmMimeTypeEssence = nsContentUtils::HasWasmMimeTypeEssence(
+-          NS_ConvertUTF8toUTF16(contentType));
+-    }
+-  }
++  nsAutoCString mimeType, mixedCaseMimeType, essence, charset;
++  response->GetMimeType(mimeType, mixedCaseMimeType);
++  (void)CMimeType::Parse(mimeType, essence, charset);
++  NS_ConvertUTF8toUTF16 essence16(essence);
++  if (!IsMimeTypeAllowedForModuleType(essence16, mModuleType)) {
++    AutoTArray<nsString, 2> params = {
++        NS_ConvertUTF8toUTF16(mURI->GetSpecOrDefault()),
++        NS_ConvertUTF8toUTF16(mixedCaseMimeType)};
++    nsContentUtils::ReportToConsole(nsIScriptError::errorFlag,
++                                    "MIMEMISMATCH"_ns,
++                                    mWorklet->GetParentObject()->GetExtantDoc(),
++                                    PropertiesFile::SECURITY_PROPERTIES,
++                                    "BlockModuleWithWrongMimeType", params);
++    HandleFailure(NS_ERROR_DOM_ABORT_ERR);
++    return;
++  }
++
++#ifdef NIGHTLY_BUILD
++  mHasWasmMimeTypeEssence = mModuleType == JS::ModuleType::JavaScriptOrWasm &&
++                            nsContentUtils::HasWasmMimeTypeEssence(essence16);
+ #endif
+ 
+   nsCOMPtr<nsIInputStream> inputStream;
+@@ -640,7 +693,7 @@
+   memcpy(scriptTextBuf.get(), aString, aStringLen);
+ 
+   nsCOMPtr<nsIRunnable> runnable =
+-      new FetchCompleteRunnable(mWorklet->mImpl, mURI, NS_OK,
++      new FetchCompleteRunnable(mWorklet->mImpl, mURI, mModuleType, NS_OK,
+ #ifdef NIGHTLY_BUILD
+                                 mHasWasmMimeTypeEssence,
+ #endif
+@@ -670,7 +723,7 @@
+ 
+ void WorkletScriptHandler::DispatchFetchCompleteToWorklet(nsresult aRv) {
+   nsCOMPtr<nsIRunnable> runnable =
+-      new FetchCompleteRunnable(mWorklet->mImpl, mURI, aRv,
++      new FetchCompleteRunnable(mWorklet->mImpl, mURI, mModuleType, aRv,
+ #ifdef NIGHTLY_BUILD
+                                 mHasWasmMimeTypeEssence,
+ #endif
+diff --git a/dom/worklet/WorkletFetchHandler.h b/dom/worklet/WorkletFetchHandler.h
+--- a/dom/worklet/WorkletFetchHandler.h
++++ b/dom/worklet/WorkletFetchHandler.h
+@@ -5,6 +5,7 @@
+ #ifndef mozilla_dom_WorkletFetchHandler_h
+ #define mozilla_dom_WorkletFetchHandler_h
+ 
++#include "js/Modules.h"  // JS::ModuleType
+ #include "mozilla/dom/PromiseNativeHandler.h"
+ #include "mozilla/dom/RequestBinding.h"  // RequestCredentials
+ #include "nsIStreamLoader.h"
+@@ -31,14 +32,15 @@
+                                              ErrorResult& aRv);
+ 
+   // Load a module script on main thread.
+-  nsresult StartFetch(JSContext* aCx, nsIURI* aURI, nsIURI* aReferrer);
++  nsresult StartFetch(JSContext* aCx, nsIURI* aURI, nsIURI* aReferrer,
++                      JS::ModuleType aModuleType);
+ 
+   void ExecutionFailed();
+   void ExecutionFailed(JS::Handle<JS::Value> aError);
+ 
+   void ExecutionSucceeded();
+ 
+-  void HandleFetchFailed(nsIURI* aURI);
++  void HandleFetchFailed(nsIURI* aURI, JS::ModuleType aModuleType);
+ 
+  private:
+   WorkletFetchHandler(Worklet* aWorklet, Promise* aPromise,
+@@ -71,7 +73,7 @@
+  public:
+   StartFetchRunnable(
+       const nsMainThreadPtrHandle<WorkletFetchHandler>& aHandlerRef,
+-      nsIURI* aURI, nsIURI* aReferrer);
++      nsIURI* aURI, nsIURI* aReferrer, JS::ModuleType aModuleType);
+   ~StartFetchRunnable() = default;
+ 
+   NS_IMETHOD
+@@ -81,6 +83,7 @@
+   nsMainThreadPtrHandle<WorkletFetchHandler> mHandlerRef;
+   nsCOMPtr<nsIURI> mURI;
+   nsCOMPtr<nsIURI> mReferrer;
++  JS::ModuleType mModuleType;
+ };
+ 
+ // WorkletScriptHandler is used to handle the result of fetching the module
+@@ -90,7 +93,8 @@
+  public:
+   NS_DECL_THREADSAFE_ISUPPORTS
+ 
+-  WorkletScriptHandler(Worklet* aWorklet, nsIURI* aURI);
++  WorkletScriptHandler(Worklet* aWorklet, nsIURI* aURI,
++                       JS::ModuleType aModuleType);
+ 
+   void ResolvedCallback(JSContext* aCx, JS::Handle<JS::Value> aValue,
+                         ErrorResult& aRv) override;
+@@ -112,6 +116,7 @@
+ 
+   RefPtr<Worklet> mWorklet;
+   nsCOMPtr<nsIURI> mURI;
++  JS::ModuleType mModuleType;
+ #ifdef NIGHTLY_BUILD
+   bool mHasWasmMimeTypeEssence = false;
+ #endif
+diff --git a/dom/worklet/loader/WorkletModuleLoader.cpp b/dom/worklet/loader/WorkletModuleLoader.cpp
+--- a/dom/worklet/loader/WorkletModuleLoader.cpp
++++ b/dom/worklet/loader/WorkletModuleLoader.cpp
+@@ -17,6 +17,7 @@
+ #include "nsStringBundle.h"
+ 
+ using JS::loader::ModuleLoadRequest;
++using JS::loader::ModuleMapKey;
+ using JS::loader::ResolveError;
+ 
+ namespace mozilla::dom::loader {
+@@ -93,11 +94,11 @@
+ }
+ 
+ nsresult WorkletModuleLoader::StartFetch(ModuleLoadRequest* aRequest) {
+-  InsertRequest(aRequest->URI(), aRequest);
+-
+-  RefPtr<StartFetchRunnable> runnable =
+-      new StartFetchRunnable(aRequest->GetWorkletLoadContext()->GetHandlerRef(),
+-                             aRequest->URI(), aRequest->mReferrer);
++  InsertRequest(aRequest);
++
++  RefPtr<StartFetchRunnable> runnable = new StartFetchRunnable(
++      aRequest->GetWorkletLoadContext()->GetHandlerRef(), aRequest->URI(),
++      aRequest->mReferrer, aRequest->mModuleType);
+   NS_DispatchToMainThread(runnable.forget());
+   return NS_OK;
+ }
+@@ -400,18 +401,22 @@
+   return NS_OK;
+ }
+ 
+-void WorkletModuleLoader::InsertRequest(nsIURI* aURI,
+-                                        ModuleLoadRequest* aRequest) {
+-  mFetchingRequests.InsertOrUpdate(aURI, aRequest);
+-}
+-
+-void WorkletModuleLoader::RemoveRequest(nsIURI* aURI) {
+-  MOZ_ASSERT(mFetchingRequests.Remove(aURI));
+-}
+-
+-ModuleLoadRequest* WorkletModuleLoader::GetRequest(nsIURI* aURI) const {
++void WorkletModuleLoader::InsertRequest(ModuleLoadRequest* aRequest) {
++  ModuleMapKey key(aRequest->URI(), aRequest->mModuleType);
++  MOZ_ASSERT(!mFetchingRequests.Contains(key));
++  mFetchingRequests.InsertOrUpdate(key, aRequest);
++}
++
++void WorkletModuleLoader::RemoveRequest(nsIURI* aURI,
++                                        JS::ModuleType aModuleType) {
++  MOZ_ALWAYS_TRUE(mFetchingRequests.Remove(ModuleMapKey(aURI, aModuleType)));
++}
++
++ModuleLoadRequest* WorkletModuleLoader::GetRequest(
++    nsIURI* aURI, JS::ModuleType aModuleType) const {
+   RefPtr<ModuleLoadRequest> req;
+-  MOZ_ALWAYS_TRUE(mFetchingRequests.Get(aURI, getter_AddRefs(req)));
++  MOZ_ALWAYS_TRUE(mFetchingRequests.Get(ModuleMapKey(aURI, aModuleType),
++                                        getter_AddRefs(req)));
+   return req;
+ }
+ 
+diff --git a/dom/worklet/loader/WorkletModuleLoader.h b/dom/worklet/loader/WorkletModuleLoader.h
+--- a/dom/worklet/loader/WorkletModuleLoader.h
++++ b/dom/worklet/loader/WorkletModuleLoader.h
+@@ -43,9 +43,10 @@
+   WorkletModuleLoader(WorkletScriptLoader* aScriptLoader,
+                       nsIGlobalObject* aGlobalObject);
+ 
+-  void InsertRequest(nsIURI* aURI, JS::loader::ModuleLoadRequest* aRequest);
+-  void RemoveRequest(nsIURI* aURI);
+-  JS::loader::ModuleLoadRequest* GetRequest(nsIURI* aURI) const;
++  void InsertRequest(JS::loader::ModuleLoadRequest* aRequest);
++  void RemoveRequest(nsIURI* aURI, JS::ModuleType aModuleType);
++  JS::loader::ModuleLoadRequest* GetRequest(nsIURI* aURI,
++                                            JS::ModuleType aModuleType) const;
+ 
+   bool HasSetLocalizedStrings() const { return !mLocalizedStrs.IsEmpty(); }
+   void SetLocalizedStrings(nsTArray<nsString>&& aStrings) {
+@@ -102,9 +103,9 @@
+            aModuleType == JS::ModuleType::Text;
+   }
+ 
+-  // A hashtable to map a nsIURI(from main thread) to a ModuleLoadRequest(in
+-  // worklet thread).
+-  nsRefPtrHashtable<nsURIHashKey, JS::loader::ModuleLoadRequest>
++  // A hashtable to map a nsIURI(from main thread) and module type to a
++  // ModuleLoadRequest(in worklet thread).
++  nsRefPtrHashtable<JS::loader::ModuleMapKey, JS::loader::ModuleLoadRequest>
+       mFetchingRequests;
+ 
+   // We get the localized strings on the main thread, and pass it to
+diff --git a/intl/locale/LocaleService.cpp b/intl/locale/LocaleService.cpp
+--- a/intl/locale/LocaleService.cpp
++++ b/intl/locale/LocaleService.cpp
+@@ -490,6 +490,13 @@
+ 
+ NS_IMETHODIMP
+ LocaleService::GetRegionalPrefsLocales(nsTArray<nsCString>& aRetVal) {
++  // This service has no document context. Regional settings should not
++  // reveal the OS locale when date and time fingerprinting is resisted.
++  if (nsContentUtils::ShouldResistFingerprinting("Regional preferences",
++                                                 RFPTarget::JSDateTimeUTC)) {
++    return GetAppLocalesAsBCP47(aRetVal);
++  }
++
+   bool useOSLocales =
+       Preferences::GetBool("intl.regional_prefs.use_os_locales", false);
+ 
+diff --git a/js/src/vm/StructuredClone.cpp b/js/src/vm/StructuredClone.cpp
+--- a/js/src/vm/StructuredClone.cpp
++++ b/js/src/vm/StructuredClone.cpp
+@@ -3234,7 +3234,9 @@
+     }
+ 
+     case SCTAG_REGEXP_OBJECT: {
+-      if ((data & RegExpFlag::AllFlags) != data) {
++      // Reject invalid flags. /u and /v are mutually exclusive.
++      if ((data & RegExpFlag::AllFlags) != data ||
++          ((data & RegExpFlag::Unicode) && (data & RegExpFlag::UnicodeSets))) {
+         JS_ReportErrorNumberASCII(context(), GetErrorMessage, nullptr,
+                                   JSMSG_SC_BAD_SERIALIZED_DATA, "regexp");
+         return false;
+diff --git a/layout/generic/nsSplittableFrame.cpp b/layout/generic/nsSplittableFrame.cpp
+--- a/layout/generic/nsSplittableFrame.cpp
++++ b/layout/generic/nsSplittableFrame.cpp
+@@ -9,6 +9,7 @@
+ 
+ #include "nsSplittableFrame.h"
+ 
++#include "mozilla/DebugOnly.h"
+ #include "mozilla/ReflowInput.h"
+ #include "nsContainerFrame.h"
+ #include "nsFieldSetFrame.h"
+@@ -215,7 +216,7 @@
+     if (oldCachedFirstContinuation != newFirstContinuation) {
+       // Update the first-continuation cache for us and our next-continuations.
+       for (nsSplittableFrame* f = this; f;
+-           f = reinterpret_cast<nsSplittableFrame*>(f->GetNextContinuation())) {
++           f = static_cast<nsSplittableFrame*>(f->GetNextContinuation())) {
+         f->mFirstContinuation = newFirstContinuation;
+       }
+     }
+@@ -228,7 +229,7 @@
+       // behavior when a frame list is destroyed from the front. To avoid that
+       // pathological behavior, we simply purge the cached values.
+       for (nsSplittableFrame* f = this; f;
+-           f = reinterpret_cast<nsSplittableFrame*>(f->GetNextContinuation())) {
++           f = static_cast<nsSplittableFrame*>(f->GetNextContinuation())) {
+         f->mFirstContinuation = nullptr;
+       }
+     }
+@@ -240,22 +241,41 @@
+     if (oldCachedFirstInFlow != newFirstInFlow) {
+       // Update the first-in-flow cache for us and our next-in-flows.
+       for (nsSplittableFrame* f = this; f;
+-           f = reinterpret_cast<nsSplittableFrame*>(f->GetNextInFlow())) {
++           f = static_cast<nsSplittableFrame*>(f->GetNextInFlow())) {
+         f->mFirstInFlow = newFirstInFlow;
+       }
+     }
+   } else {
+-    // We become the new first-in-flow due to our prev-in-flow being removed.
+-    if (oldCachedFirstInFlow) {
+-      // It's tempting to update the first-in-flow cache for our
+-      // next-in-flows here, but that would result in overall O(n^2)
+-      // behavior when a frame list is destroyed from the front. To avoid that
+-      // pathological behavior, we simply purge the cached values.
++    if (GetPrevContinuation()) {
++      // We become the new first-in-flow after changing from fluid to non-fluid.
++      // Update the stale first-in-flow cache for us and all next-in-flows.
++      //
++      // Note that this has no counterpart in the above mFirstContinuation cache
++      // since GetPrevContinuation() does not depend on the
++      // NS_FRAME_IS_FLUID_CONTINUATION bit.
+       for (nsSplittableFrame* f = this; f;
+-           f = reinterpret_cast<nsSplittableFrame*>(f->GetNextInFlow())) {
+-        f->mFirstInFlow = nullptr;
+-      }
+-    }
++           f = static_cast<nsSplittableFrame*>(f->GetNextInFlow())) {
++        f->mFirstInFlow = this;
++      }
++    } else {
++      // We become the new first-in-flow due to our prev-in-flow being removed.
++      if (oldCachedFirstInFlow) {
++        // It's tempting to update the first-in-flow cache for our
++        // next-in-flows here, but that would result in overall O(n^2)
++        // behavior when a frame list is destroyed from the front. To avoid that
++        // pathological behavior, we simply purge the cached values.
++        for (nsSplittableFrame* f = this; f;
++             f = static_cast<nsSplittableFrame*>(f->GetNextInFlow())) {
++          f->mFirstInFlow = nullptr;
++        }
++      }
++    }
++
++    DebugOnly<nsSplittableFrame*> nextInFlow =
++        static_cast<nsSplittableFrame*>(GetNextInFlow());
++    MOZ_ASSERT(!nextInFlow || !nextInFlow->mFirstInFlow ||
++                   nextInFlow->mFirstInFlow == this,
++               "Our next-in-flow caches a stale first-in-flow!");
+   }
+ }
+ 
+diff --git a/layout/style/Loader.cpp b/layout/style/Loader.cpp
+--- a/layout/style/Loader.cpp
++++ b/layout/style/Loader.cpp
+@@ -1548,14 +1548,13 @@
+ 
+ void Loader::AddPerformanceEntryForCachedSheet(SheetLoadData& aLoadData) {
+   MOZ_ASSERT(aLoadData.mURI);
+-
+-  if (!aLoadData.mNetworkMetadata) {
++  if (!mDocument || !aLoadData.mNetworkMetadata) {
+     return;
+   }
+-  if (!mDocument) {
++  if (aLoadData.mParentData &&
++      !aLoadData.mParentData->mSheet->IsOriginClean()) {
+     return;
+   }
+-
+   nsAutoCString name;
+   aLoadData.mURI->GetSpec(name);
+   NS_ConvertUTF8toUTF16 entryName(name);
+diff --git a/mfbt/Attributes.h b/mfbt/Attributes.h
+--- a/mfbt/Attributes.h
++++ b/mfbt/Attributes.h
+@@ -484,6 +484,24 @@
+ #  endif
+ #else
+ #  define MOZ_LIFETIME_CAPTURE_BY(x) /* nothing */
++#endif
++
++/**
++ * MOZ_LIFETIME_CAPTURE_BY_THIS is the equivalent of
++ * MOZ_LIFETIME_CAPTURE_BY(this). It needs to be spelled differently because
++ * clang 23 deprecated passing `this` to lifetime_capture_by in favor of the
++ * dedicated lifetime_capture_by_this attribute.
++ */
++#if defined(__clang__) && defined(__has_cpp_attribute)
++#  if __has_cpp_attribute(clang::lifetime_capture_by_this)
++#    define MOZ_LIFETIME_CAPTURE_BY_THIS [[clang::lifetime_capture_by_this]]
++#  elif __has_cpp_attribute(clang::lifetime_capture_by)
++#    define MOZ_LIFETIME_CAPTURE_BY_THIS [[clang::lifetime_capture_by(this)]]
++#  else
++#    define MOZ_LIFETIME_CAPTURE_BY_THIS /* nothing */
++#  endif
++#else
++#  define MOZ_LIFETIME_CAPTURE_BY_THIS /* nothing */
+ #endif
+ 
+ /**
+diff --git a/mfbt/api.yml b/mfbt/api.yml
+--- a/mfbt/api.yml
++++ b/mfbt/api.yml
+@@ -100,6 +100,7 @@
+     - MOZ_GSL_POINTER
+     - MOZ_LIFETIME_BOUND
+     - MOZ_LIFETIME_CAPTURE_BY
++    - MOZ_LIFETIME_CAPTURE_BY_THIS
+     - MOZ_STANDALONE_DEBUG
+     - MOZ_NULL_AFTER_MOVE
+     - MOZ_PUSH_DISABLE_NONTRIVIAL_UNION_WARNINGS
+diff --git a/modules/libpref/init/StaticPrefList.yaml b/modules/libpref/init/StaticPrefList.yaml
+--- a/modules/libpref/init/StaticPrefList.yaml
++++ b/modules/libpref/init/StaticPrefList.yaml
+@@ -4196,7 +4196,7 @@
+ # Should we speculatively prefetch dns for anchor elements on http documents
+ - name: dom.prefetch_dns_for_anchor_http_document
+   type: bool
+-  value: true
++  value: false
+   mirror: always
+ 
+ # Should we speculatively prefetch dns for anchor elements on https documents
+@@ -15061,7 +15061,7 @@
+ # handling.
+ - name: network.preconnect
+   type: RelaxedAtomicBool
+-  value: true
++  value: false
+   mirror: always
+ 
+ # How many seconds to force-validate a prefetched cache entry that has no
+@@ -15093,7 +15093,7 @@
+ # Enable `Link: rel=preconnect` in 103 Early Hint response.
+ - name: network.early-hints.preconnect.enabled
+   type: RelaxedAtomicBool
+-  value: true
++  value: false
+   mirror: always
+ 
+ # The max number of speculative connections we allow for `Link: rel=preconnect`.
+@@ -15101,7 +15101,7 @@
+ # be limited by "network.http.speculative-parallel-limit".
+ - name: network.early-hints.preconnect.max_connections
+   type: uint32_t
+-  value: 10
++  value: 0
+   mirror: always
+ 
+ # How long we should wait for EarlyHintPreloader to be used.
+@@ -15184,7 +15184,7 @@
+ 
+ - name: network.dns.disablePrefetchFromHTTPS
+   type: bool
+-  value: false
++  value: true
+   mirror: always
+ 
+ # For testing purpose only: allow dns prefetch through proxies
+@@ -15331,7 +15331,7 @@
+ # This preference can be used to turn off DNS prefetch.
+ - name: network.dns.disablePrefetch
+   type: RelaxedAtomicBool
+-  value: false
++  value: true
+   mirror: always
+ 
+ # This preference controls whether .onion hostnames are
+@@ -15989,7 +15989,7 @@
+ # fired on desktop.
+ - name: network.trr.preconnect_on_foreground
+   type: RelaxedAtomicBool
+-  value: true
++  value: false
+   mirror: always
+ 
+ # Allow the network changed event to get sent when a network topology or setup
+diff --git a/netwerk/base/EventTokenBucket.cpp b/netwerk/base/EventTokenBucket.cpp
+--- a/netwerk/base/EventTokenBucket.cpp
++++ b/netwerk/base/EventTokenBucket.cpp
+@@ -10,6 +10,7 @@
+ #include "nsNetUtil.h"
+ #include "nsServiceManagerUtils.h"
+ #include "nsSocketTransportService2.h"
++#include "nsWeakReference.h"
+ 
+ #include "mozilla/Components.h"
+ 
+@@ -29,7 +30,8 @@
+ // EventTokenBucketCancelable
+ ////////////////////////////////////////////
+ 
+-class TokenBucketCancelable : public nsICancelable {
++class TokenBucketCancelable : public nsICancelable,
++                              public nsSupportsWeakReference {
+  public:
+   NS_DECL_THREADSAFE_ISUPPORTS
+   NS_DECL_NSICANCELABLE
+@@ -41,10 +43,13 @@
+   virtual ~TokenBucketCancelable() = default;
+ 
+   friend class EventTokenBucket;
+-  ATokenBucketEvent* mEvent;
++  // Strong, so a queued event cannot be destroyed before it is fired or
++  // canceled.
++  RefPtr<ATokenBucketEvent> mEvent;
+ };
+ 
+-NS_IMPL_ISUPPORTS(TokenBucketCancelable, nsICancelable)
++NS_IMPL_ISUPPORTS(TokenBucketCancelable, nsICancelable,
++                  nsISupportsWeakReference)
+ 
+ TokenBucketCancelable::TokenBucketCancelable(ATokenBucketEvent* event)
+     : mEvent(event) {}
+@@ -59,8 +64,7 @@
+ void TokenBucketCancelable::Fire() {
+   if (!mEvent) return;
+ 
+-  ATokenBucketEvent* event = mEvent;
+-  mEvent = nullptr;
++  RefPtr<ATokenBucketEvent> event = std::move(mEvent);
+   event->OnTokenBucketAdmitted();
+ }
+ 
+diff --git a/netwerk/base/EventTokenBucket.h b/netwerk/base/EventTokenBucket.h
+--- a/netwerk/base/EventTokenBucket.h
++++ b/netwerk/base/EventTokenBucket.h
+@@ -64,6 +64,7 @@
+ 
+ class ATokenBucketEvent {
+  public:
++  NS_INLINE_DECL_PURE_VIRTUAL_REFCOUNTING
+   virtual void OnTokenBucketAdmitted() = 0;
+ };
+ 
+diff --git a/netwerk/base/nsIURI.idl b/netwerk/base/nsIURI.idl
+--- a/netwerk/base/nsIURI.idl
++++ b/netwerk/base/nsIURI.idl
+@@ -172,6 +172,9 @@
+      * URI equivalence test (not a strict string comparison).
+      *
+      * eg. http://foo.com:80/ == http://foo.com/
++     *
++     * This never touches the file system: file:, jar: and other URIs that
++     * point to the same file through different specs are not equal.
+      */
+     boolean equals(in nsIURI other);
+ 
+@@ -234,6 +237,8 @@
+      *
+      * eg. http://foo.com/# == http://foo.com/
+      *     http://foo.com/#aaa == http://foo.com/#bbb
++     *
++     * Like equals(), this never touches the file system.
+      */
+     boolean equalsExceptRef(in nsIURI other);
+ 
+diff --git a/netwerk/base/nsStandardURL.cpp b/netwerk/base/nsStandardURL.cpp
+--- a/netwerk/base/nsStandardURL.cpp
++++ b/netwerk/base/nsStandardURL.cpp
+@@ -2144,13 +2144,6 @@
+     return NS_OK;
+   }
+ 
+-  // First, check whether one URIs is an nsIFileURL while the other
+-  // is not.  If that's the case, they're different.
+-  if (mSupportsFileURL != other->mSupportsFileURL) {
+-    *result = false;
+-    return NS_OK;
+-  }
+-
+   // Next check parts of a URI that, if different, automatically make the
+   // URIs different
+   if (!SegmentIs(mScheme, other->mSpec.get(), other->mScheme) ||
+@@ -2173,56 +2166,12 @@
+     return NS_OK;
+   }
+ 
+-  // Then check for exact identity of URIs.  If we have it, they're equal
+-  if (SegmentIs(mDirectory, other->mSpec.get(), other->mDirectory) &&
+-      SegmentIs(mBasename, other->mSpec.get(), other->mBasename) &&
+-      SegmentIs(mExtension, other->mSpec.get(), other->mExtension)) {
+-    *result = true;
+-    return NS_OK;
+-  }
+-
+-  // At this point, the URIs are not identical, but they only differ in the
+-  // directory/filename/extension.  If these are file URLs, then get the
+-  // corresponding file objects and compare those, since two filenames that
+-  // differ, eg, only in case could still be equal.
+-  if (mSupportsFileURL) {
+-    // Assume not equal for failure cases... but failures in GetFile are
+-    // really failures, more or less, so propagate them to caller.
+-    *result = false;
+-
+-    nsCOMPtr<nsIFile> file, otherFile;
+-    rv = ResolveFile(getter_AddRefs(file));
+-    nsresult rv2 = other->ResolveFile(getter_AddRefs(otherFile));
+-
+-    // Special case for resource:// urls that don't resolve to files,
+-    // and for moz-extension://UUID/_generated_background_page.html
+-    // because it doesn't resolve to a file (instead it resolves to a data: URI,
+-    // see ExtensionProtocolHandler::ResolveSpecialCases, see Bug 1926106).
+-    if (rv == NS_ERROR_NO_INTERFACE || rv2 == NS_ERROR_NO_INTERFACE) {
+-      return NS_OK;
+-    }
+-
+-    if (NS_FAILED(rv)) {
+-      LOG(("nsStandardURL::Equals [this=%p spec=%s] failed to ensure file",
+-           this, mSpec.get()));
+-      return rv;
+-    }
+-
+-    rv = rv2;
+-    if (NS_FAILED(rv)) {
+-      LOG(
+-          ("nsStandardURL::Equals [other=%p spec=%s] other failed to ensure "
+-           "file",
+-           other.get(), other->mSpec.get()));
+-      return rv;
+-    }
+-    return file->Equals(otherFile, result);
+-  }
+-
+-  // The URLs are not identical, and they do not correspond to the
+-  // same file, so they are different.
+-  *result = false;
+-
++  // Check for exact identity of URIs. file:/// URIs (and friends) are compared
++  // textually in a case-sensitive manner, even on case-insensitive OSes, and no
++  // path resolutions / expansion / symlink-following is done.
++  *result = SegmentIs(mDirectory, other->mSpec.get(), other->mDirectory) &&
++            SegmentIs(mBasename, other->mSpec.get(), other->mBasename) &&
++            SegmentIs(mExtension, other->mSpec.get(), other->mExtension);
+   return NS_OK;
+ }
+ 
+diff --git a/netwerk/protocol/http/HttpBaseChannel.cpp b/netwerk/protocol/http/HttpBaseChannel.cpp
+--- a/netwerk/protocol/http/HttpBaseChannel.cpp
++++ b/netwerk/protocol/http/HttpBaseChannel.cpp
+@@ -3340,6 +3340,14 @@
+   if (aLoadInfo->GetExternalContentPolicyType() !=
+       ExtContentPolicy::TYPE_SCRIPT) {
+     // If this is not a script load, then there is nothing to do.
++    return;
++  }
++
++  // Worklets check the MIME type against the module type themselves, and
++  // report any mismatch as an error.
++  nsContentPolicyType internalType = aLoadInfo->InternalContentPolicyType();
++  if (internalType == nsIContentPolicy::TYPE_INTERNAL_AUDIOWORKLET ||
++      internalType == nsIContentPolicy::TYPE_INTERNAL_PAINTWORKLET) {
+     return;
+   }
+ 
+diff --git a/netwerk/protocol/http/HttpBaseChannel.h b/netwerk/protocol/http/HttpBaseChannel.h
+--- a/netwerk/protocol/http/HttpBaseChannel.h
++++ b/netwerk/protocol/http/HttpBaseChannel.h
+@@ -719,6 +719,9 @@
+       const OpaqueResponseBlockedTelemetryReason aTelemetryReason);
+   void AllowOpaqueResponseAfterSniff();
+   void SetChannelBlockedByOpaqueResponse();
++  // Called when ORB allows a response after its asynchronous validation.
++  // Subclasses that retained state pending the validation can release it here.
++  virtual void OnOpaqueResponseAllowed() {}
+   bool Http3Allowed() const;
+ 
+   virtual void ExplicitSetUploadStreamLength(uint64_t aContentLength,
+diff --git a/netwerk/protocol/http/OpaqueResponseUtils.cpp b/netwerk/protocol/http/OpaqueResponseUtils.cpp
+--- a/netwerk/protocol/http/OpaqueResponseUtils.cpp
++++ b/netwerk/protocol/http/OpaqueResponseUtils.cpp
+@@ -560,6 +560,7 @@
+             // case.
+             allowed = true;
+             self->AllowResponse();
++            channel->OnOpaqueResponseAllowed();
+             break;
+           case OpaqueResponse::Block:
+             self->BlockResponse(channel, NS_ERROR_FAILURE);
+diff --git a/netwerk/protocol/http/nsHttpChannel.cpp b/netwerk/protocol/http/nsHttpChannel.cpp
+--- a/netwerk/protocol/http/nsHttpChannel.cpp
++++ b/netwerk/protocol/http/nsHttpChannel.cpp
+@@ -6034,7 +6034,13 @@
+   // partial cache entry is complete.
+ 
+   bool doom = false;
+-  if (LoadInitedCacheEntry()) {
++  if (mChannelBlockedByOpaqueResponse && mCachedOpaqueResponseBlockingPref) {
++    // A response blocked by ORB is fully written to the cache before the block
++    // decision is made, so it must be doomed here; otherwise it lingers as a
++    // complete entry that a same-partition request (e.g. a navigation reusing a
++    // prefetch) could consume.
++    doom = true;
++  } else if (LoadInitedCacheEntry()) {
+     MOZ_ASSERT(mResponseHead, "oops");
+     if (NS_FAILED(mStatus) && doomOnFailure && LoadCacheEntryIsWriteOnly() &&
+         (!mResponseHead || !mResponseHead->IsResumable())) {
+@@ -6080,6 +6086,13 @@
+         }
+       }
+     }
++
++    // ORB's JavaScript validation finishes asynchronously, after this point,
++    // so the response may yet be blocked. Keep a reference to the committed
++    // entry so CancelInternal() can doom it if that happens.
++    if (mORB && mORB->IsSniffing()) {
++      mORBValidationCacheEntry = mCacheEntry;
++    }
+   }
+ 
+   mCachedResponseHead = nullptr;
+@@ -6092,6 +6105,15 @@
+   mCacheEntry = nullptr;
+   StoreCacheEntryIsWriteOnly(false);
+   StoreInitedCacheEntry(false);
++}
++
++void nsHttpChannel::OnOpaqueResponseAllowed() {
++  // mORBValidationCacheEntry is only ever touched on the main thread; this
++  // relies on ORB delivering its validation verdict there.
++  MOZ_ASSERT(NS_IsMainThread());
++  // ORB allowed the response, so the entry we kept in case it had to be doomed
++  // (see CloseCacheEntry) can stay in the cache; drop our reference to it.
++  mORBValidationCacheEntry = nullptr;
+ }
+ 
+ // Initialize the cache entry for writing.
+@@ -7320,6 +7342,12 @@
+     mCanceled = true;
+   }
+   mStatus = NS_FAILED(status) ? status : NS_ERROR_ABORT;
++
++  // ORB can finish after CloseCacheEntry committed the response.
++  if (mChannelBlockedByOpaqueResponse && mORBValidationCacheEntry) {
++    mORBValidationCacheEntry->AsyncDoom(nullptr);
++    mORBValidationCacheEntry = nullptr;
++  }
+ 
+   // If we're waiting for LNA permission result and the channel is being
+   // cancelled, we need to call OnPermissionPromptResult with permission denied
+diff --git a/netwerk/protocol/http/nsHttpChannel.h b/netwerk/protocol/http/nsHttpChannel.h
+--- a/netwerk/protocol/http/nsHttpChannel.h
++++ b/netwerk/protocol/http/nsHttpChannel.h
+@@ -220,6 +220,8 @@
+ 
+   enum class SnifferType { Media, Image };
+   void DisableIsOpaqueResponseAllowedAfterSniffCheck(SnifferType aType);
++
++  void OnOpaqueResponseAllowed() override;
+ 
+  public: /* internal necko use only */
+   uint32_t GetRequestTime() const { return mRequestTime; }
+@@ -630,6 +632,11 @@
+   // Needed because calling openAlternativeOutputStream needs a reference
+   // to the cache entry.
+   nsCOMPtr<nsICacheEntry> mAltDataCacheEntry;
++  // Holds the cache entry whose ORB validation is still pending when
++  // CloseCacheEntry() runs. ORB's JavaScript validation completes
++  // asynchronously, after the entry has already been committed, so we keep a
++  // reference here in order to doom the entry if the response ends up blocked.
++  nsCOMPtr<nsICacheEntry> mORBValidationCacheEntry;
+ 
+   nsCOMPtr<nsIURI> mCacheEntryURI;
+   nsCString mCacheIdExtension;
+diff --git a/netwerk/protocol/http/nsHttpConnectionMgr.cpp b/netwerk/protocol/http/nsHttpConnectionMgr.cpp
+--- a/netwerk/protocol/http/nsHttpConnectionMgr.cpp
++++ b/netwerk/protocol/http/nsHttpConnectionMgr.cpp
+@@ -2430,7 +2430,13 @@
+     if (trans->ConnectionInfo()) {
+       ent = mCT.GetWeak(trans->ConnectionInfo()->HashKey());
+     }
+-    if (ent && ent->RemoveTransFromPendingQ(trans)) {
++    // The transaction's connection info can change after it was queued (e.g.
++    // DisableSpdy() re-keys it in ProcessNewTransaction), so also look in the
++    // entry it was actually inserted into.
++    nsAutoCString queuedHashKey;
++    trans->GetHashKeyOfConnectionEntry(queuedHashKey);
++    if (RemoveTransFromConnEntry(trans, queuedHashKey) ||
++        (ent && ent->RemoveTransFromPendingQ(trans))) {
+       LOG(
+           ("nsHttpConnectionMgr::OnMsgCancelTransaction [trans=%p]"
+            " removed from pending queue\n",
+diff --git a/netwerk/protocol/http/nsHttpTransaction.cpp b/netwerk/protocol/http/nsHttpTransaction.cpp
+--- a/netwerk/protocol/http/nsHttpTransaction.cpp
++++ b/netwerk/protocol/http/nsHttpTransaction.cpp
+@@ -54,6 +54,7 @@
+ #include "nsITLSSocketControl.h"
+ #include "nsIThrottledInputChannel.h"
+ #include "nsITransport.h"
++#include "nsIWeakReferenceUtils.h"
+ #include "nsMultiplexInputStream.h"
+ #include "nsNetCID.h"
+ #include "nsNetUtil.h"
+@@ -160,16 +161,11 @@
+ nsHttpTransaction::~nsHttpTransaction() {
+   LOG(("Destroying nsHttpTransaction @%p\n", this));
+ 
+-  if (mTokenBucketCancel) {
+-    if (OnSocketThread()) {
+-      mTokenBucketCancel->Cancel(NS_ERROR_ABORT);
+-    } else {
+-      MOZ_DIAGNOSTIC_ASSERT(false,
+-                            "Token bucket not canceled before off-thread "
+-                            "destruction");
+-    }
+-    mTokenBucketCancel = nullptr;
+-  }
++  // A queued token bucket event keeps a strong reference to this transaction
++  // (TokenBucketCancelable::mEvent), so the transaction cannot be destroyed
++  // while still queued. By the time we get here the event has been admitted or
++  // canceled on the socket thread, which cleared mTokenBucketCancel.
++  MOZ_DIAGNOSTIC_ASSERT(!mTokenBucketCancel);
+ 
+   // Force the callbacks and connection to be released right now
+   {
+@@ -1482,10 +1478,11 @@
+ 
+   MOZ_ASSERT(OnSocketThread(), "not on socket thread");
+ 
+-  if (mTokenBucketCancel) {
+-    mTokenBucketCancel->Cancel(reason);
+-    mTokenBucketCancel = nullptr;
+-  }
++  if (nsCOMPtr<nsICancelable> tokenBucketCancel =
++          do_QueryReferent(mTokenBucketCancel)) {
++    tokenBucketCancel->Cancel(reason);
++  }
++  mTokenBucketCancel = nullptr;
+ 
+   if (reason == NS_BINDING_RETARGETED) {
+     LOG(("  close %p skipped due to ERETARGETED\n", this));
+@@ -3245,8 +3242,16 @@
+ 
+   mSubmittedRatePacing = true;
+   mSynchronousRatePaceRequest = true;
+-  (void)gHttpHandler->SubmitPacedRequest(this,
+-                                         getter_AddRefs(mTokenBucketCancel));
++  nsCOMPtr<nsICancelable> cancelable;
++  (void)gHttpHandler->SubmitPacedRequest(this, getter_AddRefs(cancelable));
++  // If the event was dispatched synchronously, OnTokenBucketAdmitted already
++  // ran and cleared mTokenBucketCancel; there is nothing left to cancel. Only
++  // when the event is queued do we keep a weak reference so we can cancel it
++  // later. It is weak because the token bucket keeps the cancelable (and,
++  // through it, this transaction) alive while the event is queued.
++  if (!mPassedRatePacing) {
++    mTokenBucketCancel = do_GetWeakReference(cancelable);
++  }
+   mSynchronousRatePaceRequest = false;
+   return mPassedRatePacing;
+ }
+@@ -3266,10 +3271,11 @@
+ }
+ 
+ void nsHttpTransaction::CancelPacing(nsresult reason) {
+-  if (mTokenBucketCancel) {
+-    mTokenBucketCancel->Cancel(reason);
+-    mTokenBucketCancel = nullptr;
+-  }
++  if (nsCOMPtr<nsICancelable> tokenBucketCancel =
++          do_QueryReferent(mTokenBucketCancel)) {
++    tokenBucketCancel->Cancel(reason);
++  }
++  mTokenBucketCancel = nullptr;
+ }
+ 
+ //-----------------------------------------------------------------------------
+diff --git a/netwerk/protocol/http/nsHttpTransaction.h b/netwerk/protocol/http/nsHttpTransaction.h
+--- a/netwerk/protocol/http/nsHttpTransaction.h
++++ b/netwerk/protocol/http/nsHttpTransaction.h
+@@ -23,6 +23,7 @@
+ #include "nsIInterfaceRequestor.h"
+ #include "nsITLSSocketControl.h"
+ #include "nsITimer.h"
++#include "nsIWeakReferenceUtils.h"
+ #include "nsIWebTransport.h"
+ #include "nsTHashMap.h"
+ #include "nsThreadUtils.h"
+@@ -603,7 +604,10 @@
+   bool mSubmittedRatePacing{false};
+   bool mPassedRatePacing{false};
+   bool mSynchronousRatePaceRequest{false};
+-  nsCOMPtr<nsICancelable> mTokenBucketCancel;
++  // Weak reference to the token bucket's cancelable for this transaction. The
++  // cancelable keeps a strong reference back to the transaction while queued
++  // (see TokenBucketCancelable::mEvent), so this must be weak to avoid a cycle.
++  nsWeakPtr mTokenBucketCancel;
+ 
+   void CollectTelemetryForUploads();
+ 
+diff --git a/netwerk/system/linux/nsNetworkLinkService.cpp b/netwerk/system/linux/nsNetworkLinkService.cpp
+--- a/netwerk/system/linux/nsNetworkLinkService.cpp
++++ b/netwerk/system/linux/nsNetworkLinkService.cpp
+@@ -48,11 +48,7 @@
+ 
+ NS_IMETHODIMP
+ nsNetworkLinkService::GetNetworkID(nsACString& aNetworkID) {
+-  if (!mNetlinkSvc) {
+-    return NS_ERROR_NOT_AVAILABLE;
+-  }
+-
+-  mNetlinkSvc->GetNetworkID(aNetworkID);
++  aNetworkID.Truncate();
+   return NS_OK;
+ }
+ 
+diff --git a/netwerk/system/mac/nsNetworkLinkService.mm b/netwerk/system/mac/nsNetworkLinkService.mm
+--- a/netwerk/system/mac/nsNetworkLinkService.mm
++++ b/netwerk/system/mac/nsNetworkLinkService.mm
+@@ -127,8 +127,7 @@
+ 
+ NS_IMETHODIMP
+ nsNetworkLinkService::GetNetworkID(nsACString& aNetworkID) {
+-  MutexAutoLock lock(mMutex);
+-  aNetworkID = mNetworkId;
++  aNetworkID.Truncate();
+   return NS_OK;
+ }
+ 
+diff --git a/netwerk/system/netlink/NetlinkService.cpp b/netwerk/system/netlink/NetlinkService.cpp
+--- a/netwerk/system/netlink/NetlinkService.cpp
++++ b/netwerk/system/netlink/NetlinkService.cpp
+@@ -1884,8 +1884,7 @@
+ }
+ 
+ void NetlinkService::GetNetworkID(nsACString& aNetworkID) {
+-  MutexAutoLock lock(mMutex);
+-  aNetworkID = mNetworkId;
++  aNetworkID.Truncate();
+ }
+ 
+ nsresult NetlinkService::GetDnsSuffixList(nsTArray<nsCString>& aDnsSuffixList) {
+diff --git a/netwerk/system/win32/nsNotifyAddrListener.cpp b/netwerk/system/win32/nsNotifyAddrListener.cpp
+--- a/netwerk/system/win32/nsNotifyAddrListener.cpp
++++ b/netwerk/system/win32/nsNotifyAddrListener.cpp
+@@ -108,8 +108,7 @@
+ 
+ NS_IMETHODIMP
+ nsNotifyAddrListener::GetNetworkID(nsACString& aNetworkID) {
+-  MutexAutoLock lock(mMutex);
+-  aNetworkID = mNetworkId;
++  aNetworkID.Truncate();
+   return NS_OK;
+ }
+ 
+diff --git a/security/nss/lib/certhigh/ocsp.c b/security/nss/lib/certhigh/ocsp.c
+--- a/security/nss/lib/certhigh/ocsp.c
++++ b/security/nss/lib/certhigh/ocsp.c
+@@ -2926,63 +2926,10 @@
+ static PRFileDesc *
+ ocsp_ConnectToHost(const char *host, PRUint16 port)
+ {
+-    PRFileDesc *sock = NULL;
+-    PRIntervalTime timeout;
+-    PRNetAddr addr;
+-    char *netdbbuf = NULL;
+-
+-    sock = PR_NewTCPSocket();
+-    if (sock == NULL)
+-        goto loser;
+-
+-    /* XXX Some day need a way to set (and get?) the following value */
+-    timeout = PR_SecondsToInterval(30);
+-
+-    /*
+-     * If the following converts an IP address string in "dot notation"
+-     * into a PRNetAddr.  If it fails, we assume that is because we do not
+-     * have such an address, but instead a host *name*.  In that case we
+-     * then lookup the host by name.  Using the NSPR function this way
+-     * means we do not have to have our own logic for distinguishing a
+-     * valid numerical IP address from a hostname.
+-     */
+-    if (PR_StringToNetAddr(host, &addr) != PR_SUCCESS) {
+-        PRIntn hostIndex;
+-        PRHostEnt hostEntry;
+-
+-        netdbbuf = PORT_Alloc(PR_NETDB_BUF_SIZE);
+-        if (netdbbuf == NULL)
+-            goto loser;
+-
+-        if (PR_GetHostByName(host, netdbbuf, PR_NETDB_BUF_SIZE,
+-                             &hostEntry) != PR_SUCCESS)
+-            goto loser;
+-
+-        hostIndex = 0;
+-        do {
+-            hostIndex = PR_EnumerateHostEnt(hostIndex, &hostEntry, port, &addr);
+-            if (hostIndex <= 0)
+-                goto loser;
+-        } while (PR_Connect(sock, &addr, timeout) != PR_SUCCESS);
+-
+-        PORT_Free(netdbbuf);
+-    } else {
+-        /*
+-         * First put the port into the address, then connect.
+-         */
+-        if (PR_InitializeNetAddr(PR_IpAddrNull, port, &addr) != PR_SUCCESS)
+-            goto loser;
+-        if (PR_Connect(sock, &addr, timeout) != PR_SUCCESS)
+-            goto loser;
+-    }
+-
+-    return sock;
+-
+-loser:
+-    if (sock != NULL)
+-        PR_Close(sock);
+-    if (netdbbuf != NULL)
+-        PORT_Free(netdbbuf);
++    /* Only the registered HTTP client knows the browser's proxy settings. */
++    (void)host;
++    (void)port;
++    PORT_SetError(SEC_ERROR_OCSP_SERVER_ERROR);
+     return NULL;
+ }
+ 
+diff --git a/security/nss/lib/libpkix/pkix_pl_nss/module/pkix_pl_socket.c b/security/nss/lib/libpkix/pkix_pl_nss/module/pkix_pl_socket.c
+--- a/security/nss/lib/libpkix/pkix_pl_nss/module/pkix_pl_socket.c
++++ b/security/nss/lib/libpkix/pkix_pl_nss/module/pkix_pl_socket.c
+@@ -1313,6 +1313,8 @@
+  *      a non-fatal way.
+  *  Returns a Fatal Error if the function fails in an unrecoverable way.
+  */
++static const PKIX_Boolean allowDirectSockets = PKIX_FALSE;
++
+ PKIX_Error *
+ pkix_pl_Socket_Create(
+         PKIX_Boolean isServer,
+@@ -1326,6 +1328,11 @@
+ 
+         PKIX_ENTER(SOCKET, "pkix_pl_Socket_Create");
+         PKIX_NULLCHECK_ONE(pSocket);
++        /* Fail before either DNS resolution or socket creation. */
++        if (!allowDirectSockets) {
++                *pSocket = NULL;
++                PKIX_ERROR(PKIX_PRNEWTCPSOCKETFAILED);
++        }
+ 
+         PKIX_CHECK(PKIX_PL_Object_Alloc
+                     (PKIX_SOCKET_TYPE,
+@@ -1430,6 +1437,11 @@
+ 
+         PKIX_ENTER(SOCKET, "pkix_pl_Socket_CreateByName");
+         PKIX_NULLCHECK_TWO(serverName, pSocket);
++        /* Fail before either DNS resolution or socket creation. */
++        if (!allowDirectSockets) {
++                *pSocket = NULL;
++                PKIX_ERROR(PKIX_PRNEWTCPSOCKETFAILED);
++        }
+ 
+         localCopyName = PL_strdup(serverName);
+ 
+@@ -1581,6 +1593,11 @@
+ 
+         PKIX_ENTER(SOCKET, "pkix_pl_Socket_CreateByHostAndPort");
+         PKIX_NULLCHECK_THREE(hostname, pStatus, pSocket);
++        /* Fail before either DNS resolution or socket creation. */
++        if (!allowDirectSockets) {
++                *pSocket = NULL;
++                PKIX_ERROR(PKIX_PRNEWTCPSOCKETFAILED);
++        }
+ 
+ 
+         prstatus = PR_GetHostByName(hostname, buf, sizeof(buf), &hostent);
+diff --git a/toolkit/actors/FilesFilterChild.sys.mjs b/toolkit/actors/FilesFilterChild.sys.mjs
+new file mode 100644
+--- /dev/null
++++ b/toolkit/actors/FilesFilterChild.sys.mjs
+@@ -0,0 +1,52 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
++
++export class FilesFilterChild extends JSWindowActorChild {
++  handleEvent(event) {
++    const { composedTarget } = event;
++    const dt = event.clipboardData || event.dataTransfer;
++
++    if (!dt) {
++      return;
++    }
++    if ([...dt.files].some(f => f.mozFullPath)) {
++      if (
++        !composedTarget ||
++        (composedTarget.localName === "input" && composedTarget.type === "file")
++      ) {
++        return;
++      }
++      if (
++        ["HTMLInputElement", "HTMLTextAreaElement"].includes(
++          ChromeUtils.getClassName(composedTarget)
++        )
++      ) {
++        event.preventDefault();
++        event.stopImmediatePropagation();
++      }
++      return;
++    }
++
++    // "Paste Without Formatting" (ctrl+shift+V) in HTML editors coerces files into paths
++    if (!(event.clipboardData && /[\/\\]/.test(dt.getData("text")))) {
++      return;
++    }
++
++    // Check whether the clipboard contains a file.
++    const { clipboard } = Services;
++    if (
++      [clipboard.kSelectionClipboard, clipboard.kGlobalClipboard].some(
++        clipboardType =>
++          clipboard.isClipboardTypeSupported(clipboardType) &&
++          clipboard.hasDataMatchingFlavors(
++            ["application/x-moz-file"],
++            clipboardType
++          )
++      )
++    ) {
++      event.preventDefault();
++      event.stopImmediatePropagation();
++    }
++  }
++}
+diff --git a/toolkit/actors/FilesFilterParent.sys.mjs b/toolkit/actors/FilesFilterParent.sys.mjs
+new file mode 100644
+--- /dev/null
++++ b/toolkit/actors/FilesFilterParent.sys.mjs
+@@ -0,0 +1,7 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
++
++export class FilesFilterParent extends JSWindowActorParent {
++  // just a stub for now
++}
+diff --git a/toolkit/actors/moz.build b/toolkit/actors/moz.build
+--- a/toolkit/actors/moz.build
++++ b/toolkit/actors/moz.build
+@@ -52,6 +52,8 @@
+     "ControllersChild.sys.mjs",
+     "ControllersParent.sys.mjs",
+     "ExtFindChild.sys.mjs",
++    "FilesFilterChild.sys.mjs",
++    "FilesFilterParent.sys.mjs",
+     "FindBarChild.sys.mjs",
+     "FindBarParent.sys.mjs",
+     "FinderChild.sys.mjs",
+diff --git a/toolkit/components/extensions/parent/ext-privacy.js b/toolkit/components/extensions/parent/ext-privacy.js
+--- a/toolkit/components/extensions/parent/ext-privacy.js
++++ b/toolkit/components/extensions/parent/ext-privacy.js
+@@ -49,9 +49,12 @@
+ ExtensionPreferencesManager.addSetting("network.networkPredictionEnabled", {
+   permission: "privacy",
+   prefNames: [
++    "network.preconnect",
+     "network.prefetch-next",
+     "network.http.speculative-parallel-limit",
+     "network.dns.disablePrefetch",
++    "dom.prefetch_dns_for_anchor_http_document",
++    "dom.prefetch_dns_for_anchor_https_document",
+   ],
+ 
+   setCallback(value) {
+@@ -59,11 +62,15 @@
+       "network.http.speculative-parallel-limit": value ? undefined : 0,
+       "network.dns.disablePrefetch": !value,
+       "network.prefetch-next": value,
++      "network.preconnect": value,
++      "dom.prefetch_dns_for_anchor_http_document": value,
++      "dom.prefetch_dns_for_anchor_https_document": value,
+     };
+   },
+ 
+   getCallback() {
+     return (
++      getBoolPref("network.preconnect") &&
+       getBoolPref("network.prefetch-next") &&
+       getIntPref("network.http.speculative-parallel-limit") > 0 &&
+       !getBoolPref("network.dns.disablePrefetch")
+diff --git a/toolkit/components/extensions/webrequest/WebRequestUpload.sys.mjs b/toolkit/components/extensions/webrequest/WebRequestUpload.sys.mjs
+--- a/toolkit/components/extensions/webrequest/WebRequestUpload.sys.mjs
++++ b/toolkit/components/extensions/webrequest/WebRequestUpload.sys.mjs
+@@ -115,22 +115,6 @@
+ 
+     return null;
+   }
+-}
+-
+-/**
+- * Creates a new Object with a corresponding property for every
+- * key-value pair in the given Map.
+- *
+- * @param {Map} map
+- *        The map to convert.
+- * @returns {object}
+- */
+-function mapToObject(map) {
+-  let result = {};
+-  for (let [key, value] of map) {
+-    result[key] = value;
+-  }
+-  return result;
+ }
+ 
+ /**
+@@ -446,7 +430,7 @@
+   try {
+     let formData = parseFormData(stream, channel, lenient);
+     if (formData) {
+-      return mapToObject(formData);
++      return Object.fromEntries(formData);
+     }
+   } catch (e) {
+     Cu.reportError(e);
+diff --git a/toolkit/components/pdfjs/content/PdfjsParent.sys.mjs b/toolkit/components/pdfjs/content/PdfjsParent.sys.mjs
+--- a/toolkit/components/pdfjs/content/PdfjsParent.sys.mjs
++++ b/toolkit/components/pdfjs/content/PdfjsParent.sys.mjs
+@@ -218,11 +218,16 @@
+   async _handleSignature({ data }) {
+     switch (data.action) {
+       case "create":
++        if (this.browsingContext.usePrivateBrowsing) {
++          return null;
++        }
+         return this.#createSignature(data);
+       case "get":
+         return this.#getSignatures(data);
+       case "delete":
+         return this.#deleteSignature(data);
++      case "isVolatile":
++        return this.browsingContext.usePrivateBrowsing;
+       default:
+         return null;
+     }
+diff --git a/toolkit/components/pdfjs/content/web/viewer.mjs b/toolkit/components/pdfjs/content/web/viewer.mjs
+--- a/toolkit/components/pdfjs/content/web/viewer.mjs
++++ b/toolkit/components/pdfjs/content/web/viewer.mjs
+@@ -2072,6 +2072,9 @@
+   async size() {
+     return (await this.getAll()).size;
+   }
++  async isVolatile() {
++    return await this.#handleSignature({action: "isVolatile"});
++  }
+   async create(data) {
+     if (await this.isFull()) {
+       return null;
+@@ -15852,7 +15855,9 @@
+     this.#uiManager.removeEditListeners();
+     const isStorageFull = this.#isStorageFull = await this.#signatureStorage.isFull();
+     this.#saveContainer.classList.toggle("fullStorage", isStorageFull);
+-    this.#saveCheckbox.checked = !isStorageFull;
++    const isVolatile = await this.#signatureStorage.isVolatile();
++    this.#saveContainer.hidden = isVolatile;
++    this.#saveCheckbox.checked = !(isStorageFull || isVolatile);
+     await this.#overlayManager.open(this.#dialog);
+     const tabType = this.#tabButtons.get("type");
+     tabType.focus();
+diff --git a/toolkit/components/remotebrowserutils/RemoteWebNavigation.sys.mjs b/toolkit/components/remotebrowserutils/RemoteWebNavigation.sys.mjs
+--- a/toolkit/components/remotebrowserutils/RemoteWebNavigation.sys.mjs
++++ b/toolkit/components/remotebrowserutils/RemoteWebNavigation.sys.mjs
+@@ -6,19 +6,6 @@
+ ChromeUtils.defineESModuleGetters(lazy, {
+   PrivateBrowsingUtils: "resource://gre/modules/PrivateBrowsingUtils.sys.mjs",
+ });
+-
+-function NotificationCallbacks(browser) {
+-  this._browser = browser;
+-}
+-NotificationCallbacks.prototype = {
+-  QueryInterface: ChromeUtils.generateQI(["nsIInterfaceRequestor"]),
+-  getInterface(iid) {
+-    if (iid.equals(Ci.nsILoadContext)) {
+-      return this._browser.browsingContext;
+-    }
+-    throw Components.Exception("", Cr.NS_ERROR_NO_INTERFACE);
+-  },
+-};
+ 
+ // This object implements the JS parts of nsIWebNavigation.
+ export class RemoteWebNavigation {
+@@ -88,45 +75,7 @@
+     this._browser.browsingContext.goToIndex(aIndex, cancelContentJSEpoch, true);
+   }
+ 
+-  _speculativeConnect(uri, loadURIOptions) {
+-    try {
+-      // Let's start a network connection before the content process asks.
+-      // Note that we might have already set up the speculative connection in
+-      // some cases, especially when the url is from location bar or its popup
+-      // menu.
+-      if (uri.schemeIs("http") || uri.schemeIs("https")) {
+-        let isBrowserPrivate = lazy.PrivateBrowsingUtils.isBrowserPrivate(
+-          this._browser
+-        );
+-        let principal = loadURIOptions.triggeringPrincipal;
+-        // We usually have a triggeringPrincipal assigned, but in case we
+-        // don't have one or if it's a SystemPrincipal, let's create it with OA
+-        // inferred from the current context.
+-        if (!principal || principal.isSystemPrincipal) {
+-          let attrs = {
+-            userContextId: this._browser.getAttribute("usercontextid") || 0,
+-            privateBrowsingId: isBrowserPrivate ? 1 : 0,
+-          };
+-          principal = Services.scriptSecurityManager.createContentPrincipal(
+-            uri,
+-            attrs
+-          );
+-        }
+-        Services.io.speculativeConnect(
+-          uri,
+-          principal,
+-          new NotificationCallbacks(this._browser),
+-          false
+-        );
+-      }
+-    } catch (ex) {
+-      // Can't setup speculative connection for this uri for some
+-      // reason, just ignore it.
+-    }
+-  }
+-
+   loadURI(uri, loadURIOptions) {
+-    this._speculativeConnect(uri, loadURIOptions);
+     let cancelContentJSEpoch = this.maybeCancelContentJSExecution(
+       Ci.nsIRemoteTab.NAVIGATE_URL,
+       { uri }
+@@ -159,9 +108,6 @@
+       // In rare cases `uriFixup` can throw. We ignore this here, but it's
+       // likely that the fixupAndLoadURIString call below will still throw,
+       // hopefully with more details.
+-    }
+-    if (uri) {
+-      this._speculativeConnect(uri, loadURIOptions);
+     }
+ 
+     let cancelContentJSEpoch = this.maybeCancelContentJSExecution(
+diff --git a/toolkit/modules/ActorManagerParent.sys.mjs b/toolkit/modules/ActorManagerParent.sys.mjs
+--- a/toolkit/modules/ActorManagerParent.sys.mjs
++++ b/toolkit/modules/ActorManagerParent.sys.mjs
+@@ -350,6 +350,22 @@
+   ExtFind: {
+     child: {
+       esModuleURI: "resource://gre/actors/ExtFindChild.sys.mjs",
++    },
++
++    allFrames: true,
++  },
++
++  FilesFilter: {
++    parent: {
++      esModuleURI: "resource://gre/actors/FilesFilterParent.sys.mjs",
++    },
++
++    child: {
++      esModuleURI: "resource://gre/actors/FilesFilterChild.sys.mjs",
++      events: {
++        drop: { capture: true },
++        paste: { capture: true },
++      },
+     },
+ 
+     allFrames: true,
+diff --git a/uriloader/exthandler/nsExternalHelperAppService.cpp b/uriloader/exthandler/nsExternalHelperAppService.cpp
+--- a/uriloader/exthandler/nsExternalHelperAppService.cpp
++++ b/uriloader/exthandler/nsExternalHelperAppService.cpp
+@@ -913,8 +913,34 @@
+ //////////////////////////////////////////////////////////////////////////////////////////////////////
+ // begin external protocol service default implementation...
+ //////////////////////////////////////////////////////////////////////////////////////////////////////
++
++static const char kExternalProtocolPrefPrefix[] =
++    "network.protocol-handler.external.";
++static const char kExternalProtocolDefaultPref[] =
++    "network.protocol-handler.external-default";
++
+ NS_IMETHODIMP nsExternalHelperAppService::ExternalProtocolHandlerExists(
+     const char* aProtocolScheme, bool* aHandlerExists) {
++  // Replicate the same check performed in LoadURI.
++  // Deny load if the prefs say to do so
++  nsAutoCString scheme(aProtocolScheme);
++  ToLowerCase(scheme);
++  nsAutoCString externalPref(kExternalProtocolPrefPrefix);
++  externalPref += scheme;
++  bool allowLoad = false;
++  *aHandlerExists = false;
++  if (NS_FAILED(Preferences::GetBool(externalPref.get(), &allowLoad))) {
++    // no scheme-specific value, check the default
++    if (NS_FAILED(
++            Preferences::GetBool(kExternalProtocolDefaultPref, &allowLoad))) {
++      return NS_OK;  // missing default pref
++    }
++  }
++
++  if (!allowLoad) {
++    return NS_OK;  // explicitly denied
++  }
++
+   nsCOMPtr<nsIHandlerInfo> handlerInfo;
+   nsresult rv = GetProtocolHandlerInfo(nsDependentCString(aProtocolScheme),
+                                        getter_AddRefs(handlerInfo));
+@@ -956,11 +982,6 @@
+ 
+   return NS_OK;
+ }
+-
+-static const char kExternalProtocolPrefPrefix[] =
+-    "network.protocol-handler.external.";
+-static const char kExternalProtocolDefaultPref[] =
+-    "network.protocol-handler.external-default";
+ 
+ // static
+ nsresult nsExternalHelperAppService::EscapeURI(nsIURI* aURI, nsIURI** aResult) {
+diff --git a/xpcom/string/nsTDependentString.h b/xpcom/string/nsTDependentString.h
+--- a/xpcom/string/nsTDependentString.h
++++ b/xpcom/string/nsTDependentString.h
+@@ -103,12 +103,12 @@
+    */
+ 
+   using nsTString<T>::Rebind;
+-  void Rebind(const char_type* aData MOZ_LIFETIME_CAPTURE_BY(this)) {
++  void Rebind(const char_type* aData MOZ_LIFETIME_CAPTURE_BY_THIS) {
+     Rebind(aData, char_traits::length(aData));
+   }
+ 
+-  void Rebind(const char_type* aStart MOZ_LIFETIME_CAPTURE_BY(this),
+-              const char_type* aEnd MOZ_LIFETIME_CAPTURE_BY(this));
++  void Rebind(const char_type* aStart MOZ_LIFETIME_CAPTURE_BY_THIS,
++              const char_type* aEnd MOZ_LIFETIME_CAPTURE_BY_THIS);
+   void Rebind(const string_type&, index_type aStartPos);
+ 
+  protected:
