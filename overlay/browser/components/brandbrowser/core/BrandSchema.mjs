@@ -16,18 +16,184 @@ export const DEFAULT_BRAND_PRIVACY = Object.freeze({
   vpnEnforced: false,
   blockWebRtc: false,
   blockPrivateNetwork: false,
+  geoSpoofEnabled: false,
+  geoSpoofLatitude: null,
+  geoSpoofLongitude: null,
+  geoSpoofAccuracy: 100,
 });
 
 export const BRAND_PRIVACY_DEFAULTS = DEFAULT_BRAND_PRIVACY;
 
+const DECIMAL = String.raw`(?:\d+(?:\.\d*)?|\.\d+)`;
+const GEO_NUMBER = String.raw`[+-]?${DECIMAL}(?:e[+-]?\d+)?`;
+const GEO_NUMERIC_VALUE = new RegExp(`^${GEO_NUMBER}$`, "i");
+
+function finiteGeoNumber(value) {
+  if (typeof value === "string" && GEO_NUMERIC_VALUE.test(value.trim())) {
+    value = Number(value);
+  }
+  return Number.isFinite(value) ? value : null;
+}
+
+function normalizeGeoCoordinate(value, limit) {
+  const number = finiteGeoNumber(value);
+  if (number === null || Math.abs(number) > limit) {
+    return null;
+  }
+  return number === 0 ? 0 : number;
+}
+
 export function normalizeBrandPrivacy(input) {
   const source = input && typeof input === "object" ? input : {};
-  return Object.fromEntries(Object.entries(DEFAULT_BRAND_PRIVACY).map(
-    ([key, fallback]) => [
-      key,
-      Boolean(source[key] === undefined ? fallback : source[key]),
-    ],
-  ));
+  const settings = {};
+  for (const [key, fallback] of Object.entries(DEFAULT_BRAND_PRIVACY)) {
+    if (typeof fallback === "boolean") {
+      settings[key] = Boolean(source[key] === undefined ? fallback : source[key]);
+    }
+  }
+  settings.geoSpoofLatitude = normalizeGeoCoordinate(source.geoSpoofLatitude, 90);
+  settings.geoSpoofLongitude = normalizeGeoCoordinate(source.geoSpoofLongitude, 180);
+  const accuracy = finiteGeoNumber(source.geoSpoofAccuracy);
+  settings.geoSpoofAccuracy = accuracy > 0
+    ? Math.min(100000, Math.max(1, accuracy))
+    : DEFAULT_BRAND_PRIVACY.geoSpoofAccuracy;
+  return settings;
+}
+
+export function hasValidGeoSpoof(settings) {
+  return Boolean(settings && settings.geoSpoofEnabled === true &&
+    typeof settings.geoSpoofLatitude === "number" &&
+    Number.isFinite(settings.geoSpoofLatitude) &&
+    settings.geoSpoofLatitude >= -90 && settings.geoSpoofLatitude <= 90 &&
+    typeof settings.geoSpoofLongitude === "number" &&
+    Number.isFinite(settings.geoSpoofLongitude) &&
+    settings.geoSpoofLongitude >= -180 && settings.geoSpoofLongitude <= 180);
+}
+
+const GEO_SEPARATOR = String.raw`(?:\s*[,;]\s*|\s+)`;
+const GEO_DECIMAL_PAIR = new RegExp(`^(${GEO_NUMBER})${GEO_SEPARATOR}(${GEO_NUMBER})$`, "i");
+const GEO_LABELED_VALUE = String.raw`(lat|latitude|lon|lng|long|longitude)\s*[:=]\s*(${GEO_NUMBER})`;
+const GEO_LABELED_PAIR = new RegExp(`^${GEO_LABELED_VALUE}${GEO_SEPARATOR}${GEO_LABELED_VALUE}$`, "i");
+const GEO_ANGLE = String.raw`(${GEO_NUMBER})(?:\s*[°ºd](?:\s*(${DECIMAL})\s*['‘’′m](?:\s*(${DECIMAL})\s*["“”″s])?)?)?`;
+const GEO_ANGLE_PARTS = new RegExp(`^${GEO_ANGLE}$`, "i");
+const GEO_CARDINAL_VALUE = String.raw`(?:[NSEW]\s*${GEO_ANGLE}|${GEO_ANGLE}\s*[NSEW])`;
+const GEO_CARDINAL_PAIR = new RegExp(
+  String.raw`^(?<first>${GEO_CARDINAL_VALUE})\s*[,;]?\s*(?<second>${GEO_CARDINAL_VALUE})$`, "i",
+);
+
+function geoCoordinatePair(lat, lon) {
+  const latitude = normalizeGeoCoordinate(lat, 90);
+  const longitude = normalizeGeoCoordinate(lon, 180);
+  return latitude === null || longitude === null ? null : { latitude, longitude };
+}
+
+function parseCardinalAngle(value) {
+  const prefix = /^[NSEW]/i.test(value);
+  const hemisphere = (prefix ? value[0] : value.at(-1)).toUpperCase();
+  const angle = (prefix ? value.slice(1) : value.slice(0, -1)).trim();
+  const [, degrees, minutes, seconds] = GEO_ANGLE_PARTS.exec(angle);
+  const isLatitude = hemisphere === "N" || hemisphere === "S";
+  const negative = hemisphere === "S" || hemisphere === "W";
+  const magnitude = Math.abs(Number(degrees));
+  const m = Number(minutes ?? 0);
+  const s = Number(seconds ?? 0);
+  const limit = isLatitude ? 90 : 180;
+  if ((!negative && degrees.startsWith("-")) ||
+      (minutes !== undefined && !Number.isInteger(magnitude)) ||
+      (seconds !== undefined && !Number.isInteger(m)) ||
+      m >= 60 || s >= 60 || magnitude > limit ||
+      (magnitude === limit && (m > 0 || s > 0))) {
+    return null;
+  }
+  const coordinate = magnitude + (m + s / 60) / 60;
+  return { isLatitude, coordinate: negative ? -coordinate : coordinate };
+}
+
+const GEO_URI = new RegExp(
+  String.raw`^geo:(${GEO_NUMBER}),(${GEO_NUMBER})(?:,${GEO_NUMBER})?(?:;[^?\s]+)?(?:\?\S*)?$`, "i",
+);
+const MAP_HOST = /^(?:(?:(?:www|maps)\.)?google\.(?:com|[a-z]{2}|(?:co|com)\.[a-z]{2})|(?:www\.)?openstreetmap\.org|(?:www\.)?bing\.com|maps\.apple\.com)$/i;
+const MAP_PIN = new RegExp(`!3d(${GEO_NUMBER})!4d(${GEO_NUMBER})(?=[!/]|$)`, "i");
+const MAP_VIEWPORT = new RegExp(
+  String.raw`/@(${GEO_NUMBER}),(${GEO_NUMBER})(?:,${DECIMAL}[zm])?(?=/|$)`, "i",
+);
+const MAP_OSM_HASH = new RegExp(String.raw`^#map=${DECIMAL}/(${GEO_NUMBER})/(${GEO_NUMBER})(?:&|$)`, "i");
+const MAP_BING_CENTER = new RegExp(`^(${GEO_NUMBER})~(${GEO_NUMBER})$`, "i");
+
+function parseMapCoordinates(value) {
+  let address = value;
+  // Coordinate-bearing URL components can also be pasted on their own.
+  if (/^(?:q|ll|query|cp|mlat|mlon)=/.test(value)) {
+    address = `?${value}`;
+  } else if (!/^(?:(?:https?:)?\/\/|[?#]|\/@|\/?!3d)/i.test(value)) {
+    address = `https://${value}`;
+  }
+  try {
+    const url = new URL(address, "https://maps.google.com");
+    if (!MAP_HOST.test(url.hostname)) {
+      return null;
+    }
+
+    const { pathname, searchParams, hash } = url;
+    const path = decodeURIComponent(pathname);
+    const pin = MAP_PIN.exec(path) ?? MAP_PIN.exec(searchParams.get("data") ?? "");
+    if (pin) {
+      return geoCoordinatePair(pin[1], pin[2]);
+    }
+    if (searchParams.has("mlat") && searchParams.has("mlon")) {
+      return geoCoordinatePair(searchParams.get("mlat"), searchParams.get("mlon"));
+    }
+    for (const key of ["query", "q", "ll", "cp"]) {
+      const target = searchParams.get(key)?.trim();
+      const pair = (key === "cp" ? MAP_BING_CENTER : GEO_DECIMAL_PAIR).exec(target ?? "");
+      if (pair) {
+        return geoCoordinatePair(pair[1], pair[2]);
+      }
+    }
+    const center = MAP_OSM_HASH.exec(decodeURIComponent(hash)) ?? MAP_VIEWPORT.exec(path);
+    return center ? geoCoordinatePair(center[1], center[2]) : null;
+  } catch {
+    return null;
+  }
+}
+
+export function parseGeoCoordinates(raw) {
+  if (typeof raw !== "string") {
+    return null;
+  }
+  let value = raw.trim().replaceAll("−", "-");
+  if ((value.startsWith("(") && value.endsWith(")")) ||
+      (value.startsWith("[") && value.endsWith("]"))) {
+    value = value.slice(1, -1).trim();
+  }
+
+  const pair = GEO_DECIMAL_PAIR.exec(value) ?? GEO_URI.exec(value);
+  if (pair) {
+    return geoCoordinatePair(pair[1], pair[2]);
+  }
+
+  const labeled = GEO_LABELED_PAIR.exec(value);
+  if (labeled) {
+    const firstIsLat = /^lat/i.test(labeled[1]);
+    const secondIsLat = /^lat/i.test(labeled[3]);
+    return firstIsLat !== secondIsLat
+      ? geoCoordinatePair(firstIsLat ? labeled[2] : labeled[4], firstIsLat ? labeled[4] : labeled[2])
+      : null;
+  }
+
+  const cardinal = GEO_CARDINAL_PAIR.exec(value);
+  if (cardinal) {
+    const first = parseCardinalAngle(cardinal.groups.first);
+    const second = parseCardinalAngle(cardinal.groups.second);
+    if (!first || !second || first.isLatitude === second.isLatitude) {
+      return null;
+    }
+    return first.isLatitude
+      ? geoCoordinatePair(first.coordinate, second.coordinate)
+      : geoCoordinatePair(second.coordinate, first.coordinate);
+  }
+
+  return parseMapCoordinates(value);
 }
 
 // Consent is checked when the catalog commits the route. Never honor a
@@ -40,6 +206,7 @@ export function computeEffectiveBrandPrivacy(privacy, route, _provenance) {
       vpnEnforced: route.failClosed !== false,
       blockWebRtc: true,
       blockPrivateNetwork: true,
+      // Spoofed coordinates remain available with the real providers disabled.
       geoEnabled: false,
       geoUseNetwork: false,
     };

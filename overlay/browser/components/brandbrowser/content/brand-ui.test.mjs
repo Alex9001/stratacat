@@ -8,6 +8,7 @@ import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 import vm from "node:vm";
 import { fileURLToPath } from "node:url";
+import * as BrandSchema from "../core/BrandSchema.mjs";
 
 const CONTENT_DIR = path.dirname(fileURLToPath(import.meta.url));
 const CONTROLLER_PATH = path.resolve(CONTENT_DIR, "../BrandWindowController.sys.mjs");
@@ -777,6 +778,10 @@ function loadCatalog() {
       mockBeaconApi: false,
       geoEnabled: false,
       geoUseNetwork: false,
+      geoSpoofEnabled: false,
+      geoSpoofLatitude: null,
+      geoSpoofLongitude: null,
+      geoSpoofAccuracy: 100,
       screenWakeLock: false,
       videoWakeLock: true,
       vpnEnforced: false,
@@ -4017,37 +4022,174 @@ test("neterror parent scopes actions and connected notifications to the failed p
   assert.equal(notify, null);
 });
 
-test("privacy settings show effective VPN locks and release them for Direct", async () => {
+const TOKYO_COORDINATES = "35.6762, 139.6503";
+
+async function mountPrivacyCard(initialPrivacy = {}) {
   const doc = new TestDocument();
-  const brand = { name: "Alpha", uuid: "a", userContextId: 10, route: { type: "wireguard" } };
-  const stored = { blockWebRtc: false, blockPrivateNetwork: false, geoEnabled: true, geoUseNetwork: true };
+  const brand = { name: "Alpha", uuid: "a", userContextId: 10, route: { type: "direct" } };
+  const saved = new Map([[brand.uuid, initialPrivacy]]);
+  const patches = [];
+  let reads = 0;
   const catalog = {
     getCachedBrandByContextId: () => brand,
-    getBrandPrivacy: () => stored,
+    getBrandPrivacy(uuid) {
+      reads++;
+      return saved.get(uuid);
+    },
+    setBrandPrivacy(uuid, patch) {
+      patches.push({ uuid, patch: { ...patch } });
+      const privacy = { ...saved.get(uuid), ...patch };
+      saved.set(uuid, privacy);
+      return privacy;
+    },
   };
   const file = path.join(CONTENT_DIR, "../BrandPreferences.sys.mjs");
-  const source = readFileSync(file, "utf8").replace(/^import .+;$/gm, "").replace("export const", "const");
+  const source = readFileSync(file, "utf8")
+    .replace(/^import\s+[\s\S]*?from\s+"[^"]+";\n/gm, "")
+    .replace("export const", "const");
   const mount = vm.runInNewContext(source + "\nprivacyCard", {
     BrandCatalog: catalog, ChromeUtils: { defineESModuleGetters() {} },
+    // Inject the schema helpers, with fixture values for the standalone UI snapshot.
+    parseGeoCoordinates: BrandSchema.parseGeoCoordinates ?? (raw =>
+      raw === TOKYO_COORDINATES ? { latitude: 35.6762, longitude: 139.6503 } : null),
+    hasValidGeoSpoof: BrandSchema.hasValidGeoSpoof ?? (privacy =>
+      privacy.geoSpoofLatitude != null && privacy.geoSpoofLongitude != null),
   }, { filename: file });
   const embedderElement = doc.createXULElement("browser");
   embedderElement.setAttribute("usercontextid", "10");
   const refresh = mount(doc.body, { browsingContext: { embedderElement } });
   await flushMicrotasks();
+  const panel = findElement(doc.body, node => node.className === "brandbrowser-geo-spoof-panel");
+  return {
+    doc, brand, saved, patches, refresh, panel,
+    control: key => findElement(doc.body, node => node.type === "checkbox" && node.value === key),
+    input: name => findElement(panel, node => node.getAttribute("data-geo-field") === name),
+    status: () => findElement(panel, node => node.getAttribute("role") === "status").getAttribute("data-l10n-id"),
+    get reads() { return reads; },
+  };
+}
+
+test("privacy settings keep geolocation spoofing available on WireGuard and Direct", async () => {
+  const stored = { blockWebRtc: false, blockPrivateNetwork: false, geoEnabled: true, geoUseNetwork: true };
+  const { doc, brand, refresh, control, panel, input, status, patches } = await mountPrivacyCard(stored);
   assert.deepEqual(descendants(doc.body).filter(node => node.type === "checkbox").map(node => node.value), [
     "resistFingerprinting", "letterboxing", "spoofTimezoneUtc", "allowDynamicTheme",
     "strictFirstPartyIsolation", "mockBeaconApi", "blockWebRtc", "blockPrivateNetwork",
-    "geoEnabled", "geoUseNetwork", "wakeLock", "screenWakeLock", "videoWakeLock",
+    "geoEnabled", "geoUseNetwork", "geoSpoofEnabled", "wakeLock", "screenWakeLock", "videoWakeLock",
   ]);
+  const spoof = control("geoSpoofEnabled");
+  const row = spoof.parentElement;
+  assert.equal(control("geoUseNetwork").parentElement.parentElement.nextElementSibling, row);
+  assert.equal(row.nextElementSibling, panel);
   for (const routed of [true, false]) {
     brand.route.type = routed ? "wireguard" : "direct";
     await refresh();
     const notice = findElement(doc.body, node => node.getAttribute("data-l10n-id") === "brand-settings-vpn-locked");
     assert.equal(notice.hidden, !routed);
+    assert.equal(spoof.disabled, false);
+    assert.equal(panel.hidden, true);
+    spoof.checked = true;
+    spoof.dispatchEvent("change");
+    await flushMicrotasks();
+    assert.deepEqual(patches.at(-1), { uuid: brand.uuid, patch: { geoSpoofEnabled: true } });
+    assert.equal(panel.hidden, false);
+    assert.equal(panel.parentElement.disabled, false);
+    assert.equal(status(), "brand-settings-geo-spoof-missing");
+    assert.equal(doc.activeElement, input("paste"));
     for (const [key, saved] of Object.entries(stored)) {
-      const control = findElement(doc.body, node => node.value === key);
-      assert.equal(control.disabled, routed, key);
-      assert.equal(control.checked, routed ? !saved : saved, key);
+      assert.equal(control(key).disabled, routed, key);
+      assert.equal(control(key).checked, routed ? !saved : saved, key);
     }
+    spoof.checked = false;
+    spoof.dispatchEvent("change");
+    await flushMicrotasks();
+    assert.equal(panel.hidden, true);
   }
+});
+
+test("quick paste, latitude paste and submit fallback apply spoof coordinates", async () => {
+  for (const method of ["input", "paste", "submit"]) {
+    const { panel, input, status, patches } = await mountPrivacyCard({ geoSpoofEnabled: true });
+    const paste = input("paste");
+    const latitude = input("latitude");
+    const longitude = input("longitude");
+    assert.equal(input("accuracy").value, "100");
+    input("accuracy").value = "";
+    if (method === "paste") {
+      latitude.dispatchEvent(new TestEvent("paste", {
+        clipboardData: { getData: () => TOKYO_COORDINATES },
+      }));
+    } else {
+      paste.value = TOKYO_COORDINATES;
+      if (method === "input") {
+        paste.dispatchEvent("input");
+      }
+    }
+    if (method !== "submit") {
+      assert.equal(latitude.value, "35.6762");
+      assert.equal(longitude.value, "139.6503");
+      assert.equal(status(), null);
+    }
+    assert.equal(panel.dispatchEvent("submit"), false);
+    await flushMicrotasks();
+    assert.deepEqual(patches, [{
+      uuid: "a",
+      patch: {
+        geoSpoofEnabled: true,
+        geoSpoofLatitude: 35.6762,
+        geoSpoofLongitude: 139.6503,
+        geoSpoofAccuracy: 100,
+      },
+    }]);
+    assert.equal(paste.value, "");
+    assert.equal(status(), "brand-settings-geo-spoof-saved");
+  }
+});
+
+test("spoof form retains edits, rejects invalid coordinates and clears saved coordinates", async () => {
+  const card = await mountPrivacyCard({
+    geoSpoofEnabled: true,
+    geoSpoofLatitude: 35.6762,
+    geoSpoofLongitude: 139.6503,
+    geoSpoofAccuracy: 25,
+  });
+  const { panel, input, status, patches, saved, brand, refresh } = card;
+  const latitude = input("latitude");
+  assert.equal(latitude.value, "35.6762");
+  latitude.value = "95";
+  latitude.dispatchEvent("input");
+  const reads = card.reads;
+  latitude.dispatchEvent("change");
+  await flushMicrotasks();
+  assert.equal(card.reads, reads);
+  await refresh();
+  assert.equal(latitude.value, "95");
+  panel.dispatchEvent("submit");
+  await flushMicrotasks();
+  assert.equal(status(), "brand-settings-geo-spoof-invalid");
+  assert.equal(patches.length, 0);
+
+  const clear = findElement(panel, node => node.getAttribute("data-geo-action") === "clear");
+  clear.click();
+  await flushMicrotasks();
+  assert.deepEqual(patches, [{
+    uuid: "a",
+    patch: { geoSpoofLatitude: null, geoSpoofLongitude: null, geoSpoofAccuracy: 100 },
+  }]);
+  assert.equal(saved.get("a").geoSpoofEnabled, true);
+  assert.equal(latitude.value, "");
+  assert.equal(input("longitude").value, "");
+  assert.equal(input("accuracy").value, "100");
+  assert.equal(status(), "brand-settings-geo-spoof-missing");
+
+  input("paste").value = TOKYO_COORDINATES;
+  input("paste").dispatchEvent("input");
+  saved.set("b", { geoSpoofEnabled: true, geoSpoofLatitude: 0, geoSpoofLongitude: 0, geoSpoofAccuracy: 50 });
+  brand.uuid = "b";
+  await refresh();
+  assert.equal(input("paste").value, "");
+  assert.equal(latitude.value, "0");
+  assert.equal(input("longitude").value, "0");
+  assert.equal(input("accuracy").value, "50");
+  assert.equal(status(), null);
 });

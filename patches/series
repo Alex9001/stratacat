@@ -16,3 +16,4 @@
 0016-brand-scoped-settings-and-context-menu.patch
 0017-power-user-settings-rework.patch
 0018-vpn-failclosed-networking.patch
+0019-per-brand-geolocation-spoofing.patch

@@ -1,0 +1,638 @@
+diff --git a/browser/themes/shared/preferences/preferences.css b/browser/themes/shared/preferences/preferences.css
+index 33ab9a5..46d35d1 100644
+--- a/browser/themes/shared/preferences/preferences.css
++++ b/browser/themes/shared/preferences/preferences.css
+@@ -1847,3 +1847,33 @@ moz-card,
+ .navigation {
+   border-radius: 0;
+ }
++
++.brandbrowser-geo-spoof-panel {
++  margin-inline-start: var(--space-xlarge);
++  border: 1px solid var(--border-color);
++  padding: var(--space-small);
++}
++
++.brandbrowser-geo-spoof-grid {
++  display: grid;
++  grid-template-columns: repeat(auto-fit, minmax(min(10rem, 100%), 1fr));
++  gap: var(--space-small);
++}
++
++.brandbrowser-geo-spoof-field {
++  display: grid;
++  min-inline-size: 0;
++  gap: var(--space-xsmall);
++}
++
++.brandbrowser-geo-spoof-actions {
++  display: flex;
++  flex-wrap: wrap;
++  align-items: center;
++  gap: var(--space-small);
++  margin-block-start: var(--space-small);
++}
++
++.brandbrowser-geo-spoof-status {
++  color: var(--text-color-deemphasized);
++}
+diff --git a/caps/BrandPrivacyPolicy.cpp b/caps/BrandPrivacyPolicy.cpp
+index 108fcc5..9bd3f92 100644
+--- a/caps/BrandPrivacyPolicy.cpp
++++ b/caps/BrandPrivacyPolicy.cpp
+@@ -6,6 +6,7 @@
+ 
+ #include <algorithm>
+ #include <charconv>
++#include <cmath>
+ #include <iterator>
+ #include <string_view>
+ #include <system_error>
+@@ -39,9 +40,10 @@ static Atomic<bool, Relaxed> sNativeScreenLockDisabled(false);
+ static bool sObservingBrandPrivacy = false;
+ static void (*sBrandChangeListener)() = nullptr;
+ static void (*sWebRtcChangeListener)() = nullptr;
++static void (*sGeoSpoofChangeListener)() = nullptr;
+ 
+ // Accept only the catalog's object-of-objects schema with unescaped ASCII keys
+-// and boolean values. A malformed write never partially replaces the live map.
++// and typed values. A malformed write never partially replaces the live map.
+ class BrandOverridesReader {
+  public:
+   explicit BrandOverridesReader(const nsCString& aValue)
+@@ -103,6 +105,46 @@ class BrandOverridesReader {
+     return Take(":");
+   }
+ 
++  bool ReadGeoNumber(double aMin, double aMax, double aDefault, double& aValue,
++                     bool* aPresent = nullptr) {
++    if (Take("null")) {
++      aValue = aDefault;
++      if (aPresent) {
++        *aPresent = false;
++      }
++      return true;
++    }
++
++    // Take() skipped leading whitespace. Validate the JSON-specific mantissa
++    // rules that from_chars does not enforce, then require an exact conversion.
++    auto token = mInput.substr(0, mInput.find_first_of(",} \t\r\n"));
++    auto mantissa = token;
++    if (mantissa.starts_with('-')) {
++      mantissa.remove_prefix(1);
++    }
++    auto isDigit = [](char c) { return c >= '0' && c <= '9'; };
++    if (mantissa.empty() || !isDigit(mantissa.front()) ||
++        (mantissa[0] == '0' && mantissa.size() > 1 && isDigit(mantissa[1]))) {
++      return false;
++    }
++    auto dot = mantissa.find('.');
++    if (dot != std::string_view::npos &&
++        (dot + 1 == mantissa.size() || !isDigit(mantissa[dot + 1]))) {
++      return false;
++    }
++    const char* end = token.data() + token.size();
++    auto result = std::from_chars(token.data(), end, aValue);
++    if (result.ec != std::errc{} || result.ptr != end ||
++        !std::isfinite(aValue) || aValue < aMin || aValue > aMax) {
++      return false;
++    }
++    mInput.remove_prefix(token.size());
++    if (aPresent) {
++      *aPresent = true;
++    }
++    return true;
++  }
++
+   bool ReadFlags(BrandPrivacyFlags& aFlags) {
+     // Older catalogs omit vpnEnforced, including in empty entries.
+     aFlags.vpnEnforced = true;
+@@ -123,6 +165,7 @@ class BrandOverridesReader {
+         {"strictFirstPartyIsolation", &BrandPrivacyFlags::strictFirstPartyIsolation},
+         {"mockBeaconApi", &BrandPrivacyFlags::mockBeaconApi},
+         {"geoEnabled", &BrandPrivacyFlags::geoEnabled},
++        {"geoSpoofEnabled", &BrandPrivacyFlags::geoSpoofEnabled},
+         {"geoUseNetwork", &BrandPrivacyFlags::geoUseNetwork},
+         {"screenWakeLock", &BrandPrivacyFlags::screenWakeLock},
+         {"videoWakeLock", &BrandPrivacyFlags::videoWakeLock},
+@@ -130,11 +173,31 @@ class BrandOverridesReader {
+         {"blockWebRtc", &BrandPrivacyFlags::blockWebRtc},
+         {"blockPrivateNetwork", &BrandPrivacyFlags::blockPrivateNetwork},
+     };
++    bool hasLat = false, hasLon = false;
+     do {
+       std::string_view key;
+       if (!Key(key)) {
+         return false;
+       }
++      if (key == "geoSpoofLatitude") {
++        if (!ReadGeoNumber(-90.0, 90.0, 0.0, aFlags.geoSpoofLatitude, &hasLat)) {
++          return false;
++        }
++        continue;
++      }
++      if (key == "geoSpoofLongitude") {
++        if (!ReadGeoNumber(-180.0, 180.0, 0.0, aFlags.geoSpoofLongitude,
++                           &hasLon)) {
++          return false;
++        }
++        continue;
++      }
++      if (key == "geoSpoofAccuracy") {
++        if (!ReadGeoNumber(1.0, 100000.0, 100.0, aFlags.geoSpoofAccuracy)) {
++          return false;
++        }
++        continue;
++      }
+       bool value = Take("true");
+       if (!value && !Take("false")) {
+         return false;
+@@ -146,6 +209,7 @@ class BrandOverridesReader {
+       }
+       aFlags.*(field->member) = value;
+     } while (Take(","));
++    aFlags.geoSpoofHasCoords = hasLat && hasLon;
+     return Take("}");
+   }
+ 
+@@ -201,6 +265,9 @@ void ReadBrandOverrides(const char*, void*) {
+   if (sWebRtcChangeListener) {
+     sWebRtcChangeListener();
+   }
++  if (sGeoSpoofChangeListener) {
++    sGeoSpoofChangeListener();
++  }
+ }
+ 
+ }  // namespace
+@@ -228,6 +295,11 @@ void BrandPrivacyPolicy::SetWebRtcChangeListener(void (*aListener)()) {
+   sWebRtcChangeListener = aListener;
+ }
+ 
++void BrandPrivacyPolicy::SetGeoSpoofChangeListener(void (*aListener)()) {
++  MOZ_ASSERT(NS_IsMainThread());
++  sGeoSpoofChangeListener = aListener;
++}
++
+ Maybe<BrandPrivacyFlags> BrandPrivacyPolicy::GetFlags(uint32_t aUserContextId) {
+   if (!aUserContextId) {
+     return Nothing();
+@@ -322,13 +394,29 @@ bool BrandPrivacyPolicy::ShouldMockBeacon(uint32_t aUserContextId) {
+ 
+ bool BrandPrivacyPolicy::IsGeoEnabled(uint32_t aUserContextId) {
+   auto flags = GetFlags(aUserContextId);
+-  return flags ? flags->geoEnabled
+-               : StaticPrefs::geo_enabled() && !sNativeGeoDisabled;
++  if (flags) {
++    return flags->geoSpoofEnabled ? flags->geoSpoofHasCoords : flags->geoEnabled;
++  }
++  return StaticPrefs::geo_enabled() && !sNativeGeoDisabled;
+ }
+ 
+ bool BrandPrivacyPolicy::IsGeoNetworkEnabled(uint32_t aUserContextId) {
+   auto flags = GetFlags(aUserContextId);
+-  return !flags || flags->geoUseNetwork;
++  return !flags || (!flags->geoSpoofEnabled && flags->geoUseNetwork);
++}
++
++bool BrandPrivacyPolicy::IsGeoSpoofEnabled(uint32_t aUserContextId) {
++  auto flags = GetFlags(aUserContextId);
++  return flags && flags->geoSpoofEnabled;
++}
++
++Maybe<BrandGeoSpoof> BrandPrivacyPolicy::GetGeoSpoof(uint32_t aUserContextId) {
++  auto flags = GetFlags(aUserContextId);
++  if (flags && flags->geoSpoofEnabled && flags->geoSpoofHasCoords) {
++    return Some(BrandGeoSpoof{flags->geoSpoofLatitude, flags->geoSpoofLongitude,
++                              flags->geoSpoofAccuracy});
++  }
++  return Nothing();
+ }
+ 
+ bool BrandPrivacyPolicy::IsScreenWakeLockEnabled(uint32_t aUserContextId) {
+diff --git a/caps/BrandPrivacyPolicy.h b/caps/BrandPrivacyPolicy.h
+index 52e99e3..2549d8e 100644
+--- a/caps/BrandPrivacyPolicy.h
++++ b/caps/BrandPrivacyPolicy.h
+@@ -13,6 +13,12 @@ union PRNetAddr;
+ 
+ namespace mozilla {
+ 
++struct BrandGeoSpoof {
++  double latitude = 0.0;
++  double longitude = 0.0;
++  double accuracy = 100.0;
++};
++
+ struct BrandPrivacyFlags {
+   bool resistFingerprinting = false;
+   bool letterboxing = false;
+@@ -22,6 +28,11 @@ struct BrandPrivacyFlags {
+   bool mockBeaconApi = false;
+   bool geoEnabled = false;
+   bool geoUseNetwork = false;
++  bool geoSpoofEnabled = false;
++  bool geoSpoofHasCoords = false;
++  double geoSpoofLatitude = 0.0;
++  double geoSpoofLongitude = 0.0;
++  double geoSpoofAccuracy = 100.0;
+   bool screenWakeLock = false;
+   bool videoWakeLock = true;
+   bool vpnEnforced = true;
+@@ -36,6 +47,7 @@ class BrandPrivacyPolicy final {
+   static void Init();
+   static void SetChangeListener(void (*aListener)());
+   static void SetWebRtcChangeListener(void (*aListener)());
++  static void SetGeoSpoofChangeListener(void (*aListener)());
+   static bool IsPrivateOrLocalAddress(const PRNetAddr& aAddr);
+   static bool MustUseTunnel(uint32_t aUserContextId);
+   static bool ShouldBlockWebRtc(uint32_t aUserContextId);
+@@ -45,6 +57,8 @@ class BrandPrivacyPolicy final {
+   static bool ShouldMockBeacon(uint32_t aUserContextId);
+   static bool IsGeoEnabled(uint32_t aUserContextId);
+   static bool IsGeoNetworkEnabled(uint32_t aUserContextId);
++  static bool IsGeoSpoofEnabled(uint32_t aUserContextId);
++  static Maybe<BrandGeoSpoof> GetGeoSpoof(uint32_t aUserContextId);
+   static bool IsScreenWakeLockEnabled(uint32_t aUserContextId);
+   static bool IsVideoWakeLockEnabled(uint32_t aUserContextId);
+ };
+diff --git a/dom/geolocation/Geolocation.cpp b/dom/geolocation/Geolocation.cpp
+index e324baf..93cef51 100644
+--- a/dom/geolocation/Geolocation.cpp
++++ b/dom/geolocation/Geolocation.cpp
+@@ -4,6 +4,9 @@
+ 
+ #include "Geolocation.h"
+ 
++#include <algorithm>
++#include <utility>
++
+ #include "GeolocationIPCUtils.h"
+ #include "GeolocationSystem.h"
+ #include "mozilla/ClearOnShutdown.h"
+@@ -12,6 +15,7 @@
+ #include "nsIPrincipal.h"
+ #include "mozilla/CycleCollectedJSContext.h"  // for nsAutoMicroTask
+ #include "mozilla/EventStateManager.h"
++#include "mozilla/FloatingPoint.h"
+ #include "mozilla/Preferences.h"
+ #include "mozilla/Services.h"
+ #include "mozilla/StaticPrefs_geo.h"
+@@ -21,6 +25,7 @@
+ #include "mozilla/dom/BrowserChild.h"
+ #include "mozilla/dom/ContentChild.h"
+ #include "mozilla/dom/Document.h"
++#include "mozilla/dom/GeolocationPosition.h"
+ #include "mozilla/dom/GeolocationPositionError.h"
+ #include "mozilla/dom/GeolocationPositionErrorBinding.h"
+ #include "mozilla/dom/PermissionMessageUtils.h"
+@@ -130,7 +135,8 @@ class nsGeolocationRequest final : public ContentPermissionRequestBase,
+   MOZ_CAN_RUN_SCRIPT_BOUNDARY
+   void SendLocation(nsIDOMGeoPosition* aLocation);
+   bool WantsHighAccuracy() {
+-    return !mShutdown && mOptions && mOptions->mEnableHighAccuracy;
++    return !mShutdown && !mIsSpoofedRequest && mOptions &&
++           mOptions->mEnableHighAccuracy;
+   }
+   void SetTimeoutTimer();
+   void StopTimeoutTimer();
+@@ -139,6 +145,9 @@ class nsGeolocationRequest final : public ContentPermissionRequestBase,
+   using ContentPermissionRequestBase::GetPrincipal;
+   nsIPrincipal* GetPrincipal();
+ 
++  bool IsSpoofedRequest() const { return mIsSpoofedRequest; }
++  bool IsShutdown() const { return mShutdown; }
++  void ShutdownSpoofedWatchAsync(uint16_t aErrorCode);
+   bool IsWatch() { return mIsWatchPositionRequest; }
+   int32_t WatchId() { return mWatchId; }
+ 
+@@ -156,6 +165,7 @@ class nsGeolocationRequest final : public ContentPermissionRequestBase,
+ 
+  private:
+   virtual ~nsGeolocationRequest();
++  bool UseSpoofedPosition(uint32_t aUci, const BrandGeoSpoof& aSpoof);
+ 
+   class TimerCallbackHolder final : public nsITimerCallback, public nsINamed {
+    public:
+@@ -179,6 +189,7 @@ class nsGeolocationRequest final : public ContentPermissionRequestBase,
+   MOZ_CAN_RUN_SCRIPT_BOUNDARY void Notify();
+ 
+   bool mIsWatchPositionRequest;
++  bool mIsSpoofedRequest = false;
+ 
+   nsCOMPtr<nsITimer> mTimeoutTimer;
+   GeoPositionCallback mCallback;
+@@ -195,6 +206,142 @@ class nsGeolocationRequest final : public ContentPermissionRequestBase,
+   SystemGeolocationPermissionBehavior mBehavior;
+ };
+ 
++static RefPtr<nsIDOMGeoPosition> MakeSpoofedGeoPosition(
++    const BrandGeoSpoof& aSpoof) {
++  const double unknown = UnspecifiedNaN<double>();
++  return new nsGeoPosition(
++      aSpoof.latitude, aSpoof.longitude, unknown, aSpoof.accuracy, unknown,
++      unknown, unknown, static_cast<EpochTimeStamp>(PR_Now() / PR_USEC_PER_MSEC));
++}
++
++struct SpoofedWatch {
++  nsGeolocationRequest* request;
++  uint32_t userContextId;
++  Maybe<BrandGeoSpoof> lastSpoof;
++};
++static StaticAutoPtr<nsTArray<SpoofedWatch>> sSpoofedWatchRequests;
++static bool sSpoofedWatchShutdown = false;
++
++static bool SameGeoSpoof(const BrandGeoSpoof& aLeft,
++                         const BrandGeoSpoof& aRight) {
++  return aLeft.latitude == aRight.latitude &&
++         aLeft.longitude == aRight.longitude &&
++         aLeft.accuracy == aRight.accuracy;
++}
++
++class RequestSendErrorEvent : public Runnable {
++ public:
++  RequestSendErrorEvent(uint16_t aErrorCode, nsGeolocationRequest* aRequest)
++      : mozilla::Runnable("RequestSendErrorEvent"),
++        mErrorCode(aErrorCode),
++        mRequest(aRequest) {}
++
++  MOZ_CAN_RUN_SCRIPT_BOUNDARY NS_IMETHOD Run() override {
++    if (mRequest->GetPrincipal()) {
++      MOZ_KnownLive(mRequest)->NotifyError(mErrorCode);
++    }
++    return NS_OK;
++  }
++
++ private:
++  uint16_t mErrorCode;
++  RefPtr<nsGeolocationRequest> mRequest;
++};
++
++void nsGeolocationRequest::ShutdownSpoofedWatchAsync(uint16_t aErrorCode) {
++  MOZ_ASSERT(NS_IsMainThread());
++  if (mShutdown) {
++    return;
++  }
++  Shutdown();
++  mLocator->RemoveRequest(this);
++  nsCOMPtr<nsIRunnable> ev = new RequestSendErrorEvent(aErrorCode, this);
++  mMainThreadSerialEventTarget->Dispatch(ev.forget());
++}
++
++static void UpdateSpoofedWatchRequests() {
++  MOZ_ASSERT(NS_IsMainThread());
++  if (!sSpoofedWatchRequests) {
++    return;
++  }
++  struct PendingUpdate {
++    RefPtr<nsGeolocationRequest> request;
++    Maybe<BrandGeoSpoof> spoof;
++    uint16_t errorCode = 0;
++  };
++  nsTArray<PendingUpdate> updates;
++  for (auto& entry : *sSpoofedWatchRequests) {
++    if (entry.request->IsShutdown()) {
++      continue;
++    }
++    if (auto spoof = BrandPrivacyPolicy::GetGeoSpoof(entry.userContextId)) {
++      if (entry.lastSpoof && SameGeoSpoof(*entry.lastSpoof, *spoof)) {
++        continue;
++      }
++      entry.lastSpoof = spoof;
++      updates.AppendElement(
++          PendingUpdate{RefPtr{entry.request}, std::move(spoof), 0});
++    } else {
++      const bool denied =
++          !BrandPrivacyPolicy::IsGeoEnabled(entry.userContextId) ||
++          BrandPrivacyPolicy::IsGeoSpoofEnabled(entry.userContextId);
++      updates.AppendElement(PendingUpdate{
++          RefPtr{entry.request}, Nothing(),
++          static_cast<uint16_t>(
++              denied ? GeolocationPositionError_Binding::PERMISSION_DENIED
++                     : GeolocationPositionError_Binding::POSITION_UNAVAILABLE)});
++    }
++  }
++  for (const auto& update : updates) {
++    if (update.request->IsShutdown()) {
++      continue;
++    }
++    if (update.spoof) {
++      RefPtr<nsIDOMGeoPosition> position =
++          MakeSpoofedGeoPosition(*update.spoof);
++      update.request->Update(position);
++    } else {
++      update.request->ShutdownSpoofedWatchAsync(update.errorCode);
++    }
++  }
++}
++
++bool nsGeolocationRequest::UseSpoofedPosition(uint32_t aUci,
++                                              const BrandGeoSpoof& aSpoof) {
++  MOZ_ASSERT(NS_IsMainThread());
++  if (mIsSpoofedRequest) {
++    return true;
++  }
++  mIsSpoofedRequest = true;
++  if (!mIsWatchPositionRequest) {
++    return true;
++  }
++  if (!sSpoofedWatchShutdown && !sSpoofedWatchRequests) {
++    sSpoofedWatchRequests = new nsTArray<SpoofedWatch>();
++    BrandPrivacyPolicy::SetGeoSpoofChangeListener(UpdateSpoofedWatchRequests);
++    RunOnShutdown([] {
++      sSpoofedWatchShutdown = true;
++      BrandPrivacyPolicy::SetGeoSpoofChangeListener(nullptr);
++      sSpoofedWatchRequests = nullptr;
++    });
++  }
++  // RunOnShutdown may already have invoked the callback.
++  if (!sSpoofedWatchShutdown && sSpoofedWatchRequests) {
++    sSpoofedWatchRequests->AppendElement(
++        SpoofedWatch{this, aUci, Some(aSpoof)});
++    return true;
++  }
++  return false;
++}
++
++static void UnregisterSpoofedWatch(nsGeolocationRequest* aRequest) {
++  MOZ_ASSERT(NS_IsMainThread());
++  if (sSpoofedWatchRequests) {
++    sSpoofedWatchRequests->RemoveElementsBy(
++        [aRequest](const auto& entry) { return entry.request == aRequest; });
++  }
++}
++
+ static UniquePtr<PositionOptions> CreatePositionOptionsCopy(
+     const PositionOptions& aOptions) {
+   UniquePtr<PositionOptions> geoOptions = MakeUnique<PositionOptions>();
+@@ -259,7 +406,10 @@ nsGeolocationRequest::nsGeolocationRequest(
+       mMainThreadSerialEventTarget(aMainThreadSerialEventTarget),
+       mBehavior(SystemGeolocationPermissionBehavior::NoPrompt) {}
+ 
+-nsGeolocationRequest::~nsGeolocationRequest() { StopTimeoutTimer(); }
++nsGeolocationRequest::~nsGeolocationRequest() {
++  UnregisterSpoofedWatch(this);
++  StopTimeoutTimer();
++}
+ 
+ NS_IMPL_QUERY_INTERFACE_CYCLE_COLLECTION_INHERITED(nsGeolocationRequest,
+                                                    ContentPermissionRequestBase,
+@@ -281,7 +431,7 @@ void nsGeolocationRequest::NotifyErrorAndShutdown(uint16_t aErrorCode) {
+           ("nsGeolocationRequest::NotifyErrorAndShutdown with error code: %u",
+            aErrorCode));
+   MOZ_ASSERT(!mShutdown, "timeout after shutdown");
+-  if (!mIsWatchPositionRequest) {
++  if (!mIsWatchPositionRequest || mIsSpoofedRequest) {
+     Shutdown();
+     mLocator->RemoveRequest(this);
+   }
+@@ -432,6 +582,21 @@ nsGeolocationRequest::Allow(JS::Handle<JS::Value> aChoices) {
+   if (!GeoEnabledFor(principal)) {
+     return Cancel();
+   }
++  const uint32_t uci =
++      principal ? principal->OriginAttributesRef().mUserContextId : 0;
++  if (BrandPrivacyPolicy::IsGeoSpoofEnabled(uci)) {
++    auto spoof = BrandPrivacyPolicy::GetGeoSpoof(uci);
++    if (!spoof || !UseSpoofedPosition(uci, *spoof)) {
++      return Cancel();
++    }
++    if (mIsWatchPositionRequest) {
++      mLocator->NotifyAllowedRequest(this);
++    }
++    RefPtr<nsIDOMGeoPosition> position = MakeSpoofedGeoPosition(*spoof);
++    Update(position);
++    return NS_OK;
++  }
++
+   RefPtr<nsGeolocationService> gs = nsGeolocationService::GetGeolocationService(
+       mLocator->GetBrowsingContext());
+   const bool networkAllowed = GeoNetworkEnabledFor(principal);
+@@ -589,13 +754,30 @@ void nsGeolocationRequest::SendLocation(nsIDOMGeoPosition* aPosition) {
+   }
+ 
+   nsIPrincipal* principal = GetPrincipal();
+-  bool enabled = GeoEnabledFor(principal);
+-  auto* bc = mLocator->GetBrowsingContext();
+-  const bool usesLocalProvider =
+-      (bc && bc->GetGeolocationServiceOverride()) ||
+-      HasLocalGeolocationProvider();
+-  if (!enabled ||
+-      (!GeoNetworkEnabledFor(principal) && !usesLocalProvider)) {
++  const uint32_t uci =
++      principal ? principal->OriginAttributesRef().mUserContextId : 0;
++  RefPtr<nsIDOMGeoPosition> spoofed;
++  bool enabled;
++  bool available = true;
++  if (BrandPrivacyPolicy::IsGeoSpoofEnabled(uci)) {
++    auto spoof = BrandPrivacyPolicy::GetGeoSpoof(uci);
++    enabled = spoof.isSome();
++    if (spoof) {
++      // A queued provider update may be the first delivery after enabling
++      // spoofing. Move that watch onto preference updates as well.
++      available = UseSpoofedPosition(uci, *spoof);
++      spoofed = MakeSpoofedGeoPosition(*spoof);
++      aPosition = spoofed;
++    }
++  } else {
++    enabled = GeoEnabledFor(principal);
++    auto* bc = mLocator->GetBrowsingContext();
++    available = !mIsSpoofedRequest &&
++                (GeoNetworkEnabledFor(principal) ||
++                 (bc && bc->GetGeolocationServiceOverride()) ||
++                 HasLocalGeolocationProvider());
++  }
++  if (!enabled || !available) {
+     Shutdown();
+     mLocator->RemoveRequest(this);
+     NotifyError(enabled ? GeolocationPositionError_Binding::POSITION_UNAVAILABLE
+@@ -722,12 +904,16 @@ nsGeolocationRequest::NotifyError(uint16_t aErrorCode) {
+ void nsGeolocationRequest::Shutdown() {
+   MOZ_ASSERT(!mShutdown, "request shutdown twice");
+   mShutdown = true;
++  UnregisterSpoofedWatch(this);
+ 
+   StopTimeoutTimer();
+ 
+   // If there are no other high accuracy requests, the geolocation service will
+   // notify the provider to switch to the default accuracy.
+-  if (mOptions && mOptions->mEnableHighAccuracy) {
++  nsIPrincipal* principal = GetPrincipal();
++  if (!mIsSpoofedRequest && mOptions && mOptions->mEnableHighAccuracy &&
++      !(principal && BrandPrivacyPolicy::IsGeoSpoofEnabled(
++                         principal->OriginAttributesRef().mUserContextId))) {
+     RefPtr<nsGeolocationService> gs =
+         nsGeolocationService::GetGeolocationService(
+             mLocator->GetBrowsingContext());
+@@ -1205,13 +1391,21 @@ nsresult Geolocation::Init(nsPIDOMWindowInner* aContentDom) {
+ }
+ 
+ void Geolocation::Shutdown() {
++  const bool hadHighAccuracy = HighAccuracyRequested();
++  for (const auto& watch : mWatchingCallbacks) {
++    if (watch->IsSpoofedRequest() && !watch->IsShutdown()) {
++      watch->Shutdown();
++    }
++  }
+   // Release all callbacks
+   mPendingCallbacks.Clear();
+   mWatchingCallbacks.Clear();
+ 
+   if (mService) {
+     mService->RemoveLocator(this);
+-    mService->UpdateAccuracy();
++    if (hadHighAccuracy) {
++      mService->UpdateAccuracy();
++    }
+   }
+ 
+   mService = nullptr;
+@@ -1224,7 +1418,12 @@ nsPIDOMWindowInner* Geolocation::GetParentObject() const {
+ }
+ 
+ bool Geolocation::HasActiveCallbacks() {
+-  return mPendingCallbacks.Length() || mWatchingCallbacks.Length();
++  // Spoofed watches receive preference changes independently of the device.
++  return !mPendingCallbacks.IsEmpty() ||
++         std::any_of(mWatchingCallbacks.begin(), mWatchingCallbacks.end(),
++                     [](const auto& watch) {
++                       return !watch->IsSpoofedRequest();
++                     });
+ }
+ 
+ bool Geolocation::HighAccuracyRequested() {
+@@ -1287,7 +1486,9 @@ Geolocation::Update(nsIDOMGeoPosition* aSomewhere) {
+ 
+   // notify everyone that is watching
+   for (uint32_t i = 0; i < mWatchingCallbacks.Length(); i++) {
+-    mWatchingCallbacks[i]->Update(aSomewhere);
++    if (!mWatchingCallbacks[i]->IsSpoofedRequest()) {
++      mWatchingCallbacks[i]->Update(aSomewhere);
++    }
+   }
+ 
+   return NS_OK;
+@@ -1311,7 +1512,9 @@ Geolocation::NotifyError(uint16_t aErrorCode) {
+   // notify everyone that is watching
+   for (uint32_t i = 0; i < mWatchingCallbacks.Length(); i++) {
+     RefPtr<nsGeolocationRequest> request = mWatchingCallbacks[i];
+-    request->NotifyErrorAndShutdown(aErrorCode);
++    if (!request->IsSpoofedRequest()) {
++      request->NotifyErrorAndShutdown(aErrorCode);
++    }
+   }
+ 
+   return NS_OK;
+@@ -1598,6 +1801,12 @@ Geolocation::GetLocationOSPermission() {
+ }
+ 
+ void Geolocation::RequestIfPermitted(nsGeolocationRequest* request) {
++  nsIPrincipal* principal = request ? request->GetPrincipal() : nullptr;
++  if (principal && BrandPrivacyPolicy::IsGeoSpoofEnabled(
++                       principal->OriginAttributesRef().mUserContextId)) {
++    RegisterRequestWithPrompt(request);
++    return;
++  }
+   auto getPermission = [request = RefPtr{request}](auto aPermission) {
+     switch (aPermission) {
+       case geolocation::SystemGeolocationPermissionBehavior::

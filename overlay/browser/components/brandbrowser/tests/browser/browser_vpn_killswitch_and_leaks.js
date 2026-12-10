@@ -165,3 +165,112 @@ add_task(async function test_per_profile_leakage_and_error_page() {
     await BrowserTestUtils.removeTab(tab);
   }
 });
+
+add_task(async function test_per_profile_geolocation_spoofing() {
+  const catalog = brandService("BrandCatalog");
+  const direct = await testBrand("Direct geolocation control");
+  const vpn = await testBrand("VPN geolocation spoofing");
+  const server = new HttpServer();
+  server.registerPathHandler("/geo", (_request, response) => {
+    response.setHeader("Content-Type", "text/html", false);
+    response.write("<!doctype html><title>Profile geolocation checks</title>");
+  });
+  server.start(-1);
+  const page = "http://localhost:" + server.identity.primaryPort + "/geo";
+  const tabs = [];
+  const principals = [];
+
+  async function openProbe(brand) {
+    await switchToBrand(brand);
+    const tab = brandTab(brand, page);
+    tabs.push(tab);
+    gBrowser.selectedTab = tab;
+    const browser = tab.linkedBrowser;
+    await BrowserTestUtils.browserLoaded(browser, false, page);
+    const principal = browser.contentPrincipal;
+    is(principal.originAttributes.userContextId, brand.userContextId, "Site permission uses the Brand's principal");
+    Services.perms.addFromPrincipal(principal, "geo", Services.perms.ALLOW_ACTION);
+    principals.push(principal);
+    return tab;
+  }
+
+  function getPosition(tab) {
+    return SpecialPowers.spawn(tab.linkedBrowser, [], () => new Promise(resolve => {
+      content.navigator.geolocation.getCurrentPosition(
+        ({ coords: { latitude, longitude, accuracy } }) => resolve({ latitude, longitude, accuracy }),
+        ({ code }) => resolve({ code }),
+        { timeout: 3000 },
+      );
+    }));
+  }
+
+  try {
+    // Load the VPN document before binding the route so localhost stays blocked
+    // for all new requests once the profile is routed.
+    const directTab = await openProbe(direct);
+    const vpnTab = await openProbe(vpn);
+    await catalog.updateBrand(vpn.uuid, { route: { type: "wireguard", failClosed: true } });
+    await catalog.setBrandPrivacy(direct.uuid, { geoEnabled: false, geoSpoofEnabled: false });
+    const initial = { latitude: 35.6762, longitude: 139.6503, accuracy: 25 };
+    await catalog.setBrandPrivacy(vpn.uuid, {
+      geoEnabled: false,
+      geoUseNetwork: false,
+      geoSpoofEnabled: true,
+      geoSpoofLatitude: initial.latitude,
+      geoSpoofLongitude: initial.longitude,
+      geoSpoofAccuracy: initial.accuracy,
+    });
+
+    Assert.deepEqual(await getPosition(vpnTab), initial, "The VPN Brand receives its exact spoofed position");
+    await switchToBrand(direct);
+    gBrowser.selectedTab = directTab;
+    Assert.deepEqual(await getPosition(directTab), { code: 1 }, "The Direct Brand is denied despite its site permission");
+    await switchToBrand(vpn);
+    gBrowser.selectedTab = vpnTab;
+
+    const browser = vpnTab.linkedBrowser;
+    const first = await SpecialPowers.spawn(browser, [], () => new Promise(resolve => {
+      const state = content.document.documentElement.dataset;
+      const report = result => {
+        state.geoWatchResult = JSON.stringify(result);
+        resolve(result);
+      };
+      state.geoWatchId = content.navigator.geolocation.watchPosition(
+        ({ coords: { latitude, longitude, accuracy } }) => report({ latitude, longitude, accuracy }),
+        ({ code }) => report({ code }),
+        { timeout: 3000 },
+      );
+    }));
+    Assert.deepEqual(first, initial, "The watch starts with the VPN Brand's saved coordinates");
+
+    const updated = { latitude: 40.7128, longitude: -74.006, accuracy: 25 };
+    await catalog.setBrandPrivacy(vpn.uuid, {
+      geoSpoofLatitude: updated.latitude,
+      geoSpoofLongitude: updated.longitude,
+    });
+    const next = await SpecialPowers.spawn(browser, [JSON.stringify(first)], async previous => {
+      const state = content.document.documentElement.dataset;
+      try {
+        await ContentTaskUtils.waitForCondition(
+          () => state.geoWatchResult !== previous,
+          "The existing geolocation watch receives the live profile update",
+        );
+        return JSON.parse(state.geoWatchResult);
+      } finally {
+        content.navigator.geolocation.clearWatch(Number(state.geoWatchId));
+      }
+    });
+    Assert.deepEqual(next, updated, "The active watch updates to the new position without reloading");
+
+    await catalog.setBrandPrivacy(vpn.uuid, { geoSpoofLatitude: null, geoSpoofLongitude: null });
+    Assert.deepEqual(await getPosition(vpnTab), { code: 1 }, "Spoofing with missing coordinates fails closed");
+  } finally {
+    for (const principal of principals) {
+      Services.perms.removeFromPrincipal(principal, "geo");
+    }
+    for (const tab of tabs) {
+      await BrowserTestUtils.removeTab(tab);
+    }
+    await new Promise(resolve => server.stop(resolve));
+  }
+});

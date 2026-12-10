@@ -17,6 +17,7 @@ import {
   CATALOG_DDL,
   DEFAULT_BRAND_PRIVACY,
   computeEffectiveBrandPrivacy,
+  hasValidGeoSpoof,
   normalizeBrandPrivacy,
   serializeBrandPrivacyOverrides,
   allocateNextUserContextId,
@@ -806,7 +807,7 @@ export const BrandCatalog = {
       prefs.clearUserPref(`${PRIVACY_PARTS}.${i}`);
     }
     const geoChanged = syncExposurePref("geo.enabled", "geoEnabled",
-      entries.some(({ settings }) => settings.geoEnabled));
+      entries.some(({ settings }) => settings.geoEnabled || hasValidGeoSpoof(settings)));
     const wakeLockChanged = syncExposurePref("dom.screenwakelock.enabled", "screenWakeLock",
       entries.some(({ settings }) => settings.screenWakeLock));
     if (changed || geoChanged || wakeLockChanged) {

@@ -354,6 +354,21 @@ brand-settings-vpn-webrtc = { brandbrowser-vpn-webrtc }
 brand-settings-vpn-private-network = { brandbrowser-vpn-private-network }
 brand-settings-vpn-locked = These safeguards are locked by this profile’s network route.
 
+brand-settings-geo-spoof = Spoof Geolocation
+brand-settings-geo-spoof-description = Return custom coordinates to websites instead of your real location. Safe to use with VPN profiles.
+brand-settings-geo-spoof-paste = Paste coordinates or map link
+brand-settings-geo-spoof-paste-placeholder =
+    .placeholder = e.g. 40.7128, -74.0060 or Google Maps / OSM URL
+brand-settings-geo-spoof-latitude = Latitude
+brand-settings-geo-spoof-longitude = Longitude
+brand-settings-geo-spoof-accuracy = Accuracy (meters)
+brand-settings-geo-spoof-apply = Apply Location
+brand-settings-geo-spoof-clear = Clear
+brand-settings-geo-spoof-missing = Enter or paste coordinates to enable spoofed location responses.
+brand-settings-geo-spoof-invalid = Enter a valid latitude (-90 to 90), longitude (-180 to 180), and accuracy (1 to 100000 m).
+# $latitude and $longitude (String) - Saved coordinates with their full precision.
+brand-settings-geo-spoof-saved = Spoofing location at { $latitude }, { $longitude }.
+
 brandbrowser-vpn-downgrade-title = Change VPN protection?
 brandbrowser-vpn-downgrade-warning = Sites can link your real IP address to cookies, logins, and storage previously used with this VPN profile.
 brandbrowser-vpn-downgrade-name = To accept this risk, type the profile name exactly: { $brand }

@@ -4,6 +4,10 @@
 
 import { BrandCatalog } from "resource:///modules/brandbrowser/BrandCatalog.sys.mjs";
 import { BrandRouter } from "resource:///modules/brandbrowser/BrandRouter.sys.mjs";
+import {
+  hasValidGeoSpoof,
+  parseGeoCoordinates,
+} from "resource:///modules/brandbrowser/core/BrandSchema.mjs";
 
 const lazy = {};
 ChromeUtils.defineESModuleGetters(lazy, {
@@ -25,6 +29,7 @@ const PRIVACY_ROWS = [
   { key: "blockPrivateNetwork", label: "vpn-private-network", vpnLock: true },
   { key: "geoEnabled", vpnLock: true, label: "geo", description: true, pref: "geo.enabled" },
   { key: "geoUseNetwork", vpnLock: true, label: "geo-network", parent: "geoEnabled", pref: "geo.provider.use_geoclue" },
+  { key: "geoSpoofEnabled", label: "geo-spoof", description: true },
   { key: "wakeLock", label: "wake", description: true },
   { key: "screenWakeLock", label: "wake-screen", parent: "wakeLock", pref: "dom.screenwakelock.enabled" },
   { key: "videoWakeLock", label: "wake-video", parent: "wakeLock", pref: "media.video-wakelock" },
@@ -126,6 +131,155 @@ function contextBar(win, doc) {
   };
 }
 
+function geoSpoofForm(fields, savePrivacy) {
+  const panel = append(fields, "form");
+  panel.className = "brandbrowser-geo-spoof-panel";
+  panel.hidden = true;
+  panel.style.setProperty("margin-block-end", "var(--space-small)");
+
+  function addInput(parent, name, size) {
+    const label = append(parent, "label");
+    label.className = "brandbrowser-geo-spoof-field";
+    append(label, "span", "geo-spoof-" + name);
+    const input = append(label, "input");
+    input.type = "text";
+    input.size = size;
+    input.value = "";
+    input.setAttribute("data-geo-field", name);
+    input.style.setProperty("max-inline-size", "100%");
+    if (name !== "paste") {
+      input.setAttribute("inputmode", "decimal");
+    }
+    return input;
+  }
+
+  const paste = addInput(panel, "paste", 48);
+  localize(paste, "geo-spoof-paste-placeholder");
+  const coordinates = append(panel, "div");
+  coordinates.className = "brandbrowser-geo-spoof-grid";
+  coordinates.style.setProperty("margin-block-start", "var(--space-small)");
+  const latitude = addInput(coordinates, "latitude", 12);
+  const longitude = addInput(coordinates, "longitude", 12);
+  const accuracy = addInput(coordinates, "accuracy", 12);
+  const actions = append(panel, "div");
+  actions.className = "brandbrowser-geo-spoof-actions";
+  const apply = append(actions, "button", "geo-spoof-apply");
+  apply.type = "submit";
+  apply.setAttribute("data-geo-action", "apply");
+  const clear = append(actions, "button", "geo-spoof-clear");
+  clear.type = "button";
+  clear.setAttribute("data-geo-action", "clear");
+  const status = append(actions, "small");
+  status.className = "brandbrowser-geo-spoof-status";
+  status.setAttribute("role", "status");
+  let editing = false;
+
+  function clearStatus() {
+    status.removeAttribute("data-l10n-id");
+    status.removeAttribute("data-l10n-args");
+    status.textContent = "";
+  }
+
+  function fillCoordinates(raw) {
+    const parsed = parseGeoCoordinates(raw);
+    if (!parsed) {
+      return false;
+    }
+    latitude.value = String(parsed.latitude);
+    longitude.value = String(parsed.longitude);
+    clearStatus();
+    return true;
+  }
+
+  function refresh(privacy, reset) {
+    panel.hidden = !privacy?.geoSpoofEnabled;
+    if (reset || panel.hidden) {
+      editing = false;
+      paste.value = "";
+      clearStatus();
+    }
+    if (editing) {
+      return;
+    }
+    for (const [input, saved] of [
+      [latitude, privacy?.geoSpoofLatitude ?? ""],
+      [longitude, privacy?.geoSpoofLongitude ?? ""],
+      [accuracy, privacy?.geoSpoofAccuracy ?? 100],
+    ]) {
+      if (input.value !== String(saved)) {
+        input.value = String(saved);
+        clearStatus();
+      }
+    }
+    if (!panel.hidden && !hasValidGeoSpoof(privacy)) {
+      localize(status, "geo-spoof-missing");
+    }
+  }
+
+  panel.addEventListener("input", ({ target }) => {
+    editing = true;
+    if (target === paste) {
+      fillCoordinates(target.value);
+    }
+  });
+  for (const input of [paste, latitude]) {
+    input.addEventListener("paste", event => {
+      const raw = event.clipboardData?.getData("text/plain");
+      if (raw && fillCoordinates(raw)) {
+        event.preventDefault();
+        editing = true;
+        if (input === paste) {
+          paste.value = raw;
+        }
+      }
+    });
+  }
+
+  panel.addEventListener("submit", async event => {
+    event.preventDefault();
+    editing = true;
+    if (!latitude.value.trim() && !longitude.value.trim() && paste.value.trim()) {
+      fillCoordinates(paste.value);
+    }
+    const lat = latitude.value.trim() ? Number(latitude.value) : NaN;
+    const lon = longitude.value.trim() ? Number(longitude.value) : NaN;
+    const acc = accuracy.value.trim() ? Number(accuracy.value) : 100;
+    if (!Number.isFinite(lat) || lat < -90 || lat > 90 ||
+        !Number.isFinite(lon) || lon < -180 || lon > 180 ||
+        !Number.isFinite(acc) || acc < 1 || acc > 100000) {
+      localize(status, "geo-spoof-invalid");
+      return;
+    }
+    await savePrivacy({
+      geoSpoofEnabled: true,
+      geoSpoofLatitude: lat,
+      geoSpoofLongitude: lon,
+      geoSpoofAccuracy: acc,
+    }, privacy => {
+      refresh(privacy, true);
+      localize(status, "geo-spoof-saved", {
+        latitude: String(privacy?.geoSpoofLatitude ?? lat),
+        longitude: String(privacy?.geoSpoofLongitude ?? lon),
+      });
+    });
+  });
+  clear.addEventListener("click", async () => {
+    await savePrivacy({
+      geoSpoofLatitude: null,
+      geoSpoofLongitude: null,
+      geoSpoofAccuracy: 100,
+    }, privacy => refresh(privacy, true));
+  });
+  return {
+    refresh,
+    focusPasteIfMissing() {
+      if (!panel.hidden && status.getAttribute("data-l10n-id") === "brand-settings-geo-spoof-missing") {
+        paste.focus();
+      }
+    },
+  };
+}
+
 function privacyCard(host, win) {
   const card = append(host, "section");
   card.id = "brandbrowser-privacy-card";
@@ -136,10 +290,10 @@ function privacyCard(host, win) {
   const fields = append(card, "fieldset");
   fields.disabled = true;
   const controls = new Map();
-  let safeguards, lockedNotice;
+  let safeguards, lockedNotice, geoSpoof;
   const status = append(card, "small");
   status.setAttribute("role", "status");
-  let uuid, revision = 0, saving = false;
+  let uuid, renderedUuid, revision = 0, saving = false;
 
   for (const { key, label, description, parent, pref, vpnLock } of PRIVACY_ROWS) {
     if (vpnLock && !safeguards) {
@@ -165,6 +319,9 @@ function privacyCard(host, win) {
     }
     if (description) {
       append(copy, "small", label + "-description");
+    }
+    if (key === "geoSpoofEnabled") {
+      geoSpoof = geoSpoofForm(fields, savePrivacy);
     }
   }
 
@@ -196,6 +353,8 @@ function privacyCard(host, win) {
         }
         input.disabled = !!parent && parent !== "wakeLock" && !privacy?.[parent];
       }
+      geoSpoof.refresh(privacy, uuid !== renderedUuid);
+      renderedUuid = uuid;
       fields.disabled = saving || !privacy;
     } catch (ex) {
       if (generation === revision) {
@@ -205,25 +364,43 @@ function privacyCard(host, win) {
     }
   }
 
-  fields.addEventListener("change", async ({ target }) => {
-    if (saving || target.disabled || !uuid || activeBrand(win)?.uuid !== uuid || controls.get(target.value) !== target) {
-      await refresh();
-      return;
+  async function savePrivacy(patch, onSaved) {
+    if (saving || fields.disabled || !uuid || activeBrand(win)?.uuid !== uuid) {
+      return false;
     }
-    const patch = target.value === "wakeLock"
-      ? { screenWakeLock: target.checked, videoWakeLock: target.checked }
-      : { [target.value]: target.checked };
+    const savedUuid = uuid;
     saving = fields.disabled = true;
     status.removeAttribute("data-l10n-id");
     status.textContent = "";
     try {
-      await BrandCatalog.setBrandPrivacy(uuid, patch);
+      const privacy = await BrandCatalog.setBrandPrivacy(savedUuid, patch);
+      if (activeBrand(win)?.uuid === savedUuid && card.isConnected) {
+        onSaved?.(privacy);
+        return true;
+      }
     } catch (ex) {
       console.error(ex);
       localize(status, "privacy-error");
     } finally {
       saving = false;
       await refresh();
+    }
+    return false;
+  }
+
+  fields.addEventListener("change", async ({ target }) => {
+    if (controls.get(target.value) !== target) {
+      return;
+    }
+    if (target.disabled || activeBrand(win)?.uuid !== uuid) {
+      await refresh();
+      return;
+    }
+    const patch = target.value === "wakeLock"
+      ? { screenWakeLock: target.checked, videoWakeLock: target.checked }
+      : { [target.value]: target.checked };
+    if (await savePrivacy(patch) && patch.geoSpoofEnabled === true) {
+      geoSpoof.focusPasteIfMissing();
     }
   });
   refresh();

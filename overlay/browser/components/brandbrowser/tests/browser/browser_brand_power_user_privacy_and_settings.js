@@ -310,11 +310,12 @@ add_task(async function test_brand_scoped_settings_power_user_ui_and_privacy_con
         "blockPrivateNetwork",
         "geoEnabled",
         "geoUseNetwork",
+        "geoSpoofEnabled",
         "wakeLock",
         "screenWakeLock",
         "videoWakeLock",
       ],
-      "All 13 Website Privacy Preferences controls render in the expected hierarchy",
+      "All 14 Website Privacy Preferences controls render in the expected hierarchy",
     );
     ok(
       privacySnapshot.beforeDisabled.letterbox &&

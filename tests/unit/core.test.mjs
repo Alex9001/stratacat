@@ -11,7 +11,9 @@ import {
   CATALOG_DDL,
   DEFAULT_BRAND_PRIVACY,
   computeEffectiveBrandPrivacy,
+  hasValidGeoSpoof,
   normalizeBrandPrivacy,
+  parseGeoCoordinates,
   serializeBrandPrivacyOverrides,
   MAX_USER_CONTEXT_ID,
   allocateNextUserContextId,
@@ -88,18 +90,24 @@ test("Brand privacy defaults and normalized keys match the engine contract", () 
     allowDynamicTheme: true, strictFirstPartyIsolation: false, mockBeaconApi: false,
     geoEnabled: false, geoUseNetwork: false, screenWakeLock: false, videoWakeLock: true,
     vpnEnforced: false, blockWebRtc: false, blockPrivateNetwork: false,
+    geoSpoofEnabled: false, geoSpoofLatitude: null, geoSpoofLongitude: null, geoSpoofAccuracy: 100,
   });
   assert.deepEqual(Object.keys(DEFAULT_BRAND_PRIVACY), [
     "resistFingerprinting", "letterboxing", "spoofTimezoneUtc",
     "allowDynamicTheme", "strictFirstPartyIsolation", "mockBeaconApi",
     "geoEnabled", "geoUseNetwork", "screenWakeLock", "videoWakeLock",
     "vpnEnforced", "blockWebRtc", "blockPrivateNetwork",
+    "geoSpoofEnabled", "geoSpoofLatitude", "geoSpoofLongitude", "geoSpoofAccuracy",
   ]);
   assert.equal(Object.isFrozen(DEFAULT_BRAND_PRIVACY), true);
   for (const input of [undefined, null, false, {}, { unknown: true }]) {
     assert.deepEqual(normalizeBrandPrivacy(input), DEFAULT_BRAND_PRIVACY);
   }
-  for (const key of Object.keys(DEFAULT_BRAND_PRIVACY)) {
+  for (const [key, fallback] of Object.entries(DEFAULT_BRAND_PRIVACY)) {
+    assert.deepEqual(normalizeBrandPrivacy({ [key]: undefined }), DEFAULT_BRAND_PRIVACY);
+    if (typeof fallback !== "boolean") {
+      continue;
+    }
     for (const [value, expected] of [
       [0, false], ["", false], [null, false], [1, true],
       ["yes", true], [false, false],
@@ -107,7 +115,6 @@ test("Brand privacy defaults and normalized keys match the engine contract", () 
       assert.deepEqual(normalizeBrandPrivacy({ [key]: value, unknown: 1 }),
         { ...DEFAULT_BRAND_PRIVACY, [key]: expected });
     }
-    assert.deepEqual(normalizeBrandPrivacy({ [key]: undefined }), DEFAULT_BRAND_PRIVACY);
   }
   assert.deepEqual(
     Object.keys(normalizeBrandPrivacy({ videoWakeLock: 0 })),
@@ -115,10 +122,70 @@ test("Brand privacy defaults and normalized keys match the engine contract", () 
   );
 });
 
+test("Brand spoof coordinates normalize bounds, signed zero, and cleared values", () => {
+  for (const [input, expected] of [
+    [[90, "-180"], [90, -180]],
+    [[" -90 ", 180], [-90, 180]],
+    [[-0, "-0.0"], [0, 0]],
+    [[" +.25 ", "1.5e2"], [0.25, 150]],
+    [[-90.001, 181], [null, null]],
+    [[90.001, -181], [null, null]],
+    [[null, 23.5], [null, 23.5]],
+    [[12.5, null], [12.5, null]],
+    [[undefined, undefined], [null, null]],
+    [[true, false], [null, null]],
+    [["", "  "], [null, null]],
+    [[{}, [0]], [null, null]],
+    [[NaN, Infinity], [null, null]],
+    [["0x10", "12.5 west"], [null, null]],
+  ]) {
+    const settings = normalizeBrandPrivacy({
+      geoSpoofEnabled: true, geoSpoofLatitude: input[0], geoSpoofLongitude: input[1],
+    });
+    assert.equal(settings.geoSpoofEnabled, true);
+    assert.deepEqual([settings.geoSpoofLatitude, settings.geoSpoofLongitude], expected);
+  }
+});
+
+test("Brand spoof accuracy clamps positive values and defaults invalid ones", () => {
+  for (const [value, expected] of [
+    [1, 1], [" 0.1 ", 1], [32.5, 32.5], ["42.5", 42.5],
+    ["100000", 100000], [200000, 100000], [undefined, 100], [null, 100],
+    [-1, 100], [0, 100], ["-0", 100], [NaN, 100], [Infinity, 100],
+    ["1e999", 100], [true, 100], ["", 100], [" ", 100], [{}, 100],
+    [[5], 100], ["0x10", 100], ["60m", 100],
+  ]) {
+    assert.equal(normalizeBrandPrivacy({ geoSpoofAccuracy: value }).geoSpoofAccuracy, expected);
+  }
+});
+
+test("Brand geolocation spoofing requires explicit enablement and finite in-range coordinates", () => {
+  const valid = { geoSpoofEnabled: true, geoSpoofLatitude: 90, geoSpoofLongitude: -180 };
+  assert.equal(hasValidGeoSpoof(valid), true);
+  assert.equal(hasValidGeoSpoof({ ...valid, geoSpoofLatitude: -90, geoSpoofLongitude: 180 }), true);
+  assert.equal(hasValidGeoSpoof({ ...valid, geoSpoofLatitude: 0, geoSpoofLongitude: 0 }), true);
+  for (const settings of [null, undefined, {}, DEFAULT_BRAND_PRIVACY]) {
+    assert.equal(hasValidGeoSpoof(settings), false);
+  }
+  for (const value of [false, 1, "true", null, undefined]) {
+    assert.equal(hasValidGeoSpoof({ ...valid, geoSpoofEnabled: value }), false);
+  }
+  for (const [key, outOfRange] of [
+    ["geoSpoofLatitude", [-91, 91]],
+    ["geoSpoofLongitude", [-181, 181]],
+  ]) {
+    for (const value of [...outOfRange, "0", null, undefined, true, NaN, Infinity, -Infinity]) {
+      assert.equal(hasValidGeoSpoof({ ...valid, [key]: value }), false);
+    }
+  }
+});
+
 test("effective privacy follows the committed route without overwriting operator settings", () => {
   const privacy = Object.freeze({
     ...DEFAULT_BRAND_PRIVACY, geoEnabled: true, geoUseNetwork: true,
     blockPrivateNetwork: true, vpnEnforced: true,
+    geoSpoofEnabled: true, geoSpoofLatitude: 40.7128, geoSpoofLongitude: -74.006,
+    geoSpoofAccuracy: 275,
   });
   for (const route of [null, undefined, {}, { type: "" }, { type: "direct" }]) {
     assert.deepEqual(computeEffectiveBrandPrivacy(privacy, route, null), {
@@ -127,10 +194,12 @@ test("effective privacy follows the committed route without overwriting operator
   }
   for (const type of ["wireguard", "socks5", "http", "openvpn"]) {
     for (const failClosed of [undefined, true, false]) {
-      assert.deepEqual(computeEffectiveBrandPrivacy(privacy, { type, failClosed }, {}), {
+      const effective = computeEffectiveBrandPrivacy(privacy, { type, failClosed }, {});
+      assert.deepEqual(effective, {
         ...privacy, vpnEnforced: failClosed !== false, blockWebRtc: true,
         blockPrivateNetwork: true, geoEnabled: false, geoUseNetwork: false,
       });
+      assert.equal(hasValidGeoSpoof(effective), true);
     }
   }
 });
@@ -159,6 +228,128 @@ test("Brand overrides serialize only valid context IDs in stable compact order",
     ]),
   );
   assert.equal(serializeBrandPrivacyOverrides([null, undefined, {}]), "{}");
+});
+
+test("Brand override serialization preserves spoof numbers and cleared coordinates", () => {
+  const json = serializeBrandPrivacyOverrides([
+    {
+      userContextId: 6,
+      settings: {
+        geoSpoofEnabled: true, geoSpoofLatitude: " 40.7128 ", geoSpoofLongitude: -74.006,
+        geoSpoofAccuracy: "250.5",
+      },
+    },
+    {
+      userContextId: 7,
+      settings: {
+        geoSpoofEnabled: true, geoSpoofLatitude: null, geoSpoofLongitude: "-0",
+        geoSpoofAccuracy: null,
+      },
+    },
+  ]);
+  assert.equal(json, JSON.stringify({
+    6: {
+      ...DEFAULT_BRAND_PRIVACY, geoSpoofEnabled: true, geoSpoofLatitude: 40.7128,
+      geoSpoofLongitude: -74.006, geoSpoofAccuracy: 250.5,
+    },
+    7: {
+      ...DEFAULT_BRAND_PRIVACY, geoSpoofEnabled: true, geoSpoofLatitude: null,
+      geoSpoofLongitude: 0, geoSpoofAccuracy: 100,
+    },
+  }));
+});
+
+test("coordinate parser accepts decimal, labeled, and hemisphere pairs", () => {
+  const expected = { latitude: 40.7128, longitude: -74.006 };
+  for (const raw of [
+    "40.7128, -74.0060",
+    "40.7128; -74.0060",
+    "40.7128 -74.0060",
+    " (40.7128, -74.0060) ",
+    "[40.7128, −74.0060]",
+    "lat: 40.7128, lng: -74.0060",
+    "longitude=-74.0060, latitude=40.7128",
+    "LONG: -74.0060 LAT=40.7128",
+    "lat=40.7128; lon=-74.0060",
+    "40.7128° N, 74.0060° W",
+    "74.0060°W, 40.7128°N",
+    "N 40.7128 W 74.0060",
+    "w 74.0060; 40.7128° n",
+  ]) {
+    assert.deepEqual(parseGeoCoordinates(raw), expected, raw);
+  }
+  assert.deepEqual(parseGeoCoordinates("33.8688 S, 151.2093 E"),
+    { latitude: -33.8688, longitude: 151.2093 });
+  assert.deepEqual(parseGeoCoordinates("-33.8688 S, 151.2093 E"),
+    { latitude: -33.8688, longitude: 151.2093 });
+  assert.deepEqual(parseGeoCoordinates("-0, −0"), { latitude: 0, longitude: 0 });
+  assert.deepEqual(parseGeoCoordinates("-90, 180"), { latitude: -90, longitude: 180 });
+});
+
+test("coordinate parser converts degrees with minutes and seconds", () => {
+  for (const [raw, latitude, longitude] of [
+    ["40°42'46.1\"N 74°00'21.6\"W", 40 + 42 / 60 + 46.1 / 3600, -74.006],
+    ["40° 42.768' N, 74° 0.360' W", 40.7128, -74.006],
+    ["35°40'34.3\"N, 139°39'01.1\"E", 35 + 40 / 60 + 34.3 / 3600, 139 + 39 / 60 + 1.1 / 3600],
+    ["W 74°0′21.6″, N 40°42′46.1″", 40 + 42 / 60 + 46.1 / 3600, -74.006],
+    ["N40d42m46.1s W74d0m21.6s", 40 + 42 / 60 + 46.1 / 3600, -74.006],
+    ["40°42’46.1”N, 74°0’21.6”W", 40 + 42 / 60 + 46.1 / 3600, -74.006],
+    ["90°0′0″S, 180°0′0″E", -90, 180],
+  ]) {
+    const actual = parseGeoCoordinates(raw);
+    assert.ok(actual, raw);
+    assert.ok(Math.abs(actual.latitude - latitude) < 1e-12, raw);
+    assert.ok(Math.abs(actual.longitude - longitude) < 1e-12, raw);
+  }
+});
+
+test("coordinate parser accepts geo URIs and map links, preferring a Google Maps pin", () => {
+  const expected = { latitude: 40.7128, longitude: -74.006 };
+  for (const raw of [
+    "geo:40.7128,-74.0060",
+    "geo:40.7128,-74.0060,42;u=35?q=New%20York",
+    "https://www.google.com/maps/@40.7128,-74.0060,15z",
+    "https://www.google.com/maps/place/NYC/@41,-75,15z/data=!8m2!3d40.7128!4d-74.0060!16sNYC",
+    "https://maps.google.com/?q=40.7128,-74.0060",
+    "https://maps.google.co.uk/?ll=40.7128,-74.0060",
+    "https://www.google.com/maps/search/?api=1&query=40.7128%2C%20-74.0060",
+    "https://www.openstreetmap.org/#map=15/40.7128/-74.0060",
+    "https://www.openstreetmap.org/?mlat=40.7128&mlon=-74.0060#map=15/41/-75",
+    "https://www.bing.com/maps?cp=40.7128~-74.0060",
+    "maps.apple.com/?ll=40.7128,-74.0060",
+    "/@40.7128,-74.0060,15z",
+    "!3d40.7128!4d-74.0060",
+    "?q=40.7128,-74.0060",
+    "query=40.7128,-74.0060",
+    "#map=15/40.7128/-74.0060",
+    "cp=40.7128~-74.0060",
+  ]) {
+    assert.deepEqual(parseGeoCoordinates(raw), expected, raw);
+  }
+});
+
+test("coordinate parser rejects malformed and out-of-range inputs", () => {
+  for (const raw of [
+    undefined, null, 40, ["40", "-74"], {}, "", " \t ", "NYC",
+    "91, 0", "-91, 0", "0, 181", "0, -181", "NaN, 0", "0, Infinity", "1e999, 0",
+    "0x10, 20", "1,2,3", "1,,2", "1-2", "1,2 trailing", "[1,2)", "lat: 20",
+    "lat: 1, latitude: 2", "lng: 1, longitude: 2", "lat: -91, lon: 0",
+    "40 N, 74 S", "40 E, 74 W", "-40° N, 74° W", "40° S, −74° E",
+    "40°60'N, 74°0'W", "40°-1'N, 74°0'W", "40°42'60\"N, 74°0'W",
+    "40°42'-1\"N, 74°0'W", "40°42.5'1\"N, 74°0'W", "90°0.001'N, 180°0'E",
+    "90°0'N, 180°0.001'E", "40°42'46.1\"N 74°00'21.6\"W extra",
+    "geo:0,181", "geo:40,-74junk", "geo:40,-74,invalid",
+    "https://example.com/?q=40,-74", "https://maps.google.com/?q=40%2C-74junk",
+    "https://www.google.com/maps/@40,-74,15zjunk",
+    "https://www.google.com/maps/@40,-74,15z/data=!3d91!4d0",
+    "https://www.google.com/maps/data=!3d40!4d-74junk",
+    "https://www.openstreetmap.org/#map=15/91/0",
+    "https://www.openstreetmap.org/?mlat=40&mlon=NaN",
+    "https://www.bing.com/maps?cp=40~-181",
+    "https://maps.apple.com/?ll=40",
+  ]) {
+    assert.equal(parseGeoCoordinates(raw), null, JSON.stringify(raw));
+  }
 });
 
 test("activity DDL defines visits and downloads", () => {
@@ -412,7 +603,9 @@ test("unchanged privacy refreshes preserve the signed chunk count and skip disk 
     prefIsLocked: () => false, prefHasUserValue: user.has.bind(user),
     savePrefFile() { saves++; },
   };
-  const { BrandCatalog } = loadService("BrandCatalog", ["BrandCatalog"], { Services: { prefs } });
+  const { BrandCatalog } = loadService("BrandCatalog", ["BrandCatalog"], {
+    Services: { prefs }, hasValidGeoSpoof,
+  });
   const entries = Array.from({ length: 20 }, (_, index) => ({
     userContextId: 6 + index, settings: { geoEnabled: true },
   }));
@@ -443,6 +636,38 @@ test("unchanged privacy refreshes preserve the signed chunk count and skip disk 
   assert.equal(user.has(countPref + ".0"), false);
   sync();
   assert.equal(saves, 4);
+});
+
+test("catalog exposes geolocation for a routed Brand with valid spoof coordinates", () => {
+  const user = new Map([["geo.enabled", false]]);
+  const read = (key, fallback) => user.get(key) ?? fallback;
+  const prefs = {
+    getDefaultBranch: () => ({ setStringPref() {} }),
+    getStringPref: read, getIntPref: read, getBoolPref: read,
+    setStringPref: user.set.bind(user), setIntPref: user.set.bind(user),
+    setBoolPref: user.set.bind(user), clearUserPref: user.delete.bind(user),
+    prefIsLocked: () => false, prefHasUserValue: user.has.bind(user),
+    savePrefFile() {},
+  };
+  const { BrandCatalog } = loadService("BrandCatalog", ["BrandCatalog"], {
+    Services: { prefs }, hasValidGeoSpoof,
+  });
+  const entries = [
+    { userContextId: 6, settings: { geoSpoofEnabled: true, geoSpoofLatitude: 40 } },
+    { userContextId: 7, settings: computeEffectiveBrandPrivacy({
+      geoEnabled: true, geoUseNetwork: true, geoSpoofEnabled: true,
+      geoSpoofLatitude: 40.7128, geoSpoofLongitude: -74.006,
+    }, { type: "wireguard" }) },
+  ];
+  const sync = () => BrandCatalog.syncPrivacyOverrides(entries, serializeBrandPrivacyOverrides(entries));
+  assert.equal(entries[1].settings.geoEnabled, false);
+  sync();
+  assert.equal(read("geo.enabled"), true);
+
+  entries[1].settings.geoSpoofLongitude = null;
+  sync();
+  assert.equal(read("geo.enabled"), false);
+  assert.equal(user.has("stratacat.privacy.disabledGate.geoEnabled"), false);
 });
 
 test("catalog primes default override prefs beyond 256 parts up to the engine limit", () => {
