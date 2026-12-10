@@ -1,0 +1,46 @@
+version: 2
+updates:
+  - package-ecosystem: gomod
+    directory: /tools/vpn-bridge
+    schedule:
+      interval: weekly
+    groups:
+      security-updates:
+        applies-to: security-updates
+        patterns: ['*']
+      patch-updates:
+        patterns: ['*']
+        update-types: [patch]
+      minor-major-updates:
+        patterns: ['*']
+        update-types: [minor, major]
+
+  - package-ecosystem: gomod
+    directory: /tools/agent-mcp
+    schedule:
+      interval: weekly
+    groups:
+      security-updates:
+        applies-to: security-updates
+        patterns: ['*']
+      patch-updates:
+        patterns: ['*']
+        update-types: [patch]
+      minor-major-updates:
+        patterns: ['*']
+        update-types: [minor, major]
+
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      security-updates:
+        applies-to: security-updates
+        patterns: ['*']
+      patch-updates:
+        patterns: ['*']
+        update-types: [patch]
+      minor-major-updates:
+        patterns: ['*']
+        update-types: [minor, major]

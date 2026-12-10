@@ -1,0 +1,39 @@
+name: Bug report
+description: Report incorrect behavior in Stratacat.
+body:
+  - type: markdown
+    attributes:
+      value: |
+        For suspected security vulnerabilities (including VPN leak, isolation escape, or agent permission issues), please report privately via [GitHub Security Advisories](https://github.com/Alex9001/stratacat/security/advisories/new). Redact personal data and credentials from public reports.
+  - type: input
+    id: version
+    attributes:
+      label: Stratacat version
+      description: Include the build or commit if you are testing a development build.
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Operating system and architecture
+      placeholder: Ubuntu 24.04, x86_64
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: Include any relevant settings or prerequisites.
+    validations:
+      required: true
+  - type: textarea
+    id: behavior
+    attributes:
+      label: Expected and actual behavior
+    validations:
+      required: true
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: Logs or screenshots
+      description: Include any relevant diagnostics with sensitive values removed.

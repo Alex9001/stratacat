@@ -8,9 +8,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
-	"syscall"
 	"time"
 )
 
@@ -90,9 +88,12 @@ func AgentSocketEnv() string {
 
 // Discover ignores stale and untrusted records and returns each socket once.
 func Discover() []Discovery {
-	dirs := []string{filepath.Join("/tmp", "bb-"+strconv.Itoa(os.Getuid()))}
+	var dirs []string
 	if runtime := os.Getenv("XDG_RUNTIME_DIR"); filepath.IsAbs(runtime) {
-		dirs = append([]string{filepath.Join(runtime, "bb")}, dirs...)
+		dirs = append(dirs, filepath.Join(runtime, "bb"))
+	}
+	if dir := defaultDiscoveryDir(); dir != "" {
+		dirs = append(dirs, dir)
 	}
 	found := make([]Discovery, 0)
 	seen := make(map[string]bool)
@@ -135,18 +136,17 @@ func readDiscovery(path string) (Discovery, error) {
 	if err := verifyPrivateDir(filepath.Dir(path)); err != nil {
 		return Discovery{}, err
 	}
-	fd, err := syscall.Open(path, syscall.O_RDONLY|syscall.O_CLOEXEC|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	f, err := openDiscovery(path)
 	if err != nil {
 		return Discovery{}, fmt.Errorf("open discovery %s: %w", path, err)
 	}
-	f := os.NewFile(uintptr(fd), path)
 	defer f.Close()
 	info, err := f.Stat()
 	if err != nil {
 		return Discovery{}, err
 	}
 	const maxDiscovery = 64 << 10
-	if !info.Mode().IsRegular() || !ownedWithMode(info, 0600) || info.Size() > maxDiscovery {
+	if !validDiscoveryFile(info) || info.Size() > maxDiscovery {
 		return Discovery{}, fmt.Errorf("invalid discovery permissions or size: %s", path)
 	}
 	data, err := io.ReadAll(io.LimitReader(f, maxDiscovery+1))
@@ -162,39 +162,8 @@ func readDiscovery(path string) (Discovery, error) {
 	if d.Version != 1 || d.PID <= 0 || d.SocketPath != expectedSocket || d.AuthToken == "" {
 		return Discovery{}, fmt.Errorf("invalid discovery record: %s", path)
 	}
-	if err := syscall.Kill(d.PID, 0); err != nil {
+	if err := checkDiscoveryPID(d.PID); err != nil {
 		return Discovery{}, fmt.Errorf("discovery PID %d is unavailable: %w", d.PID, err)
 	}
 	return d, verifySocket(d.SocketPath)
-}
-
-func verifyPrivateDir(path string) error {
-	info, err := os.Lstat(path)
-	if err != nil {
-		return err
-	}
-	if !info.IsDir() || !ownedWithMode(info, 0700) {
-		return fmt.Errorf("discovery directory must be owned by this user with mode 0700: %s", path)
-	}
-	return nil
-}
-
-func verifySocket(path string) error {
-	if len(path) > 103 {
-		return fmt.Errorf("agent socket path exceeds 103 bytes: %s", path)
-	}
-	info, err := os.Lstat(path)
-	if err != nil {
-		return err
-	}
-	if info.Mode()&os.ModeSocket == 0 || !ownedWithMode(info, 0600) {
-		return fmt.Errorf("agent socket must be owned by this user with mode 0600: %s", path)
-	}
-	return nil
-}
-
-func ownedWithMode(info os.FileInfo, mode os.FileMode) bool {
-	stat, ok := info.Sys().(*syscall.Stat_t)
-	return ok && stat.Uid == uint32(os.Getuid()) &&
-		info.Mode()&(os.ModePerm|os.ModeSetuid|os.ModeSetgid|os.ModeSticky) == mode
 }

@@ -1,0 +1,47 @@
+pkgname=stratacat
+pkgver=1.0.0
+pkgrel=1
+pkgdesc='Multi-profile privacy browser with per-profile fail-closed VPN and background AI agent'
+arch=('x86_64')
+url='https://cyberfracture.com'
+license=('MPL-2.0')
+depends=('gtk3' 'dbus-glib' 'libxt' 'mime-types' 'nss' 'ttf-font' 'alsa-lib' 'libx11' 'libxcb')
+optdepends=('openvpn: per-profile OpenVPN namespace routing' 'keepassxc: native messaging password integration')
+provides=('stratacat')
+conflicts=('stratacat-bin')
+options=('!strip' '!debug')
+source=("https://github.com/Alex9001/stratacat/releases/download/v${pkgver}/stratacat-1.0-linux-x86_64.tar.xz")
+# Replace SKIP with the published release digest when it is available.
+sha256sums=('cc9cee1b79481a6510b6695532116b7136a7dd8b2eff32f231476c0ce18d4dad')
+
+package() {
+    local app share binary size icon doc
+    local -a applications=("$srcdir"/*/application.ini)
+    if (( ${#applications[@]} != 1 )) || [[ ! -f "${applications[0]}" ]]; then
+        printf 'Expected a single application directory in the Stratacat tarball\n' >&2
+        return 1
+    fi
+    app="$pkgdir/opt/stratacat"
+    share="$pkgdir/usr/share"
+    install -d -- "$app" "$pkgdir/usr/bin"
+    cp -a --no-preserve=ownership -- "${applications[0]%/*}/." "$app/"
+    for binary in stratacat stratacat-agent stratacat-vpn-bridge; do
+        if [[ ! -f "$app/$binary" || ! -x "$app/$binary" ]]; then
+            printf 'Missing executable: %s\n' "$binary" >&2
+            return 1
+        fi
+        ln -s -- "/opt/stratacat/$binary" "$pkgdir/usr/bin/$binary"
+    done
+
+    install -Dm644 -- "$app/stratacat.desktop" "$share/applications/stratacat.desktop"
+    sed -i 's|^Exec=stratacat\([[:blank:]]\)|Exec=/usr/bin/stratacat\1|' "$share/applications/stratacat.desktop"
+    for size in 16 22 24 32 48 64 128 256; do
+        icon="icons/hicolor/${size}x${size}/apps/stratacat.png"
+        install -Dm644 -- "$app/$icon" "$share/$icon"
+    done
+    icon=icons/hicolor/scalable/apps/stratacat.svg
+    install -Dm644 -- "$app/$icon" "$share/$icon"
+    for doc in LICENSE THIRD_PARTY_NOTICES.md; do
+        install -Dm644 -- "$app/$doc" "$share/licenses/stratacat/$doc"
+    done
+}

@@ -1,0 +1,26 @@
+pkgbase = stratacat
+	pkgdesc = Multi-profile privacy browser with per-profile fail-closed VPN and background AI agent
+	pkgver = 1.0.0
+	pkgrel = 1
+	url = https://cyberfracture.com
+	arch = x86_64
+	license = MPL-2.0
+	depends = gtk3
+	depends = dbus-glib
+	depends = libxt
+	depends = mime-types
+	depends = nss
+	depends = ttf-font
+	depends = alsa-lib
+	depends = libx11
+	depends = libxcb
+	optdepends = openvpn: per-profile OpenVPN namespace routing
+	optdepends = keepassxc: native messaging password integration
+	provides = stratacat
+	conflicts = stratacat-bin
+	options = !strip
+	options = !debug
+	source = https://github.com/Alex9001/stratacat/releases/download/v1.0.0/stratacat-1.0-linux-x86_64.tar.xz
+	sha256sums = cc9cee1b79481a6510b6695532116b7136a7dd8b2eff32f231476c0ce18d4dad
+
+pkgname = stratacat
