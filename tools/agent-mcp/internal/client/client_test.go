@@ -16,7 +16,7 @@ import (
 )
 
 func TestDiscoveryAndAuthentication(t *testing.T) {
-	runtime := testserver.Runtime(t)
+	runtimeDir := testserver.Runtime(t)
 	auth := make(chan string, 2)
 	handler := func(r testserver.Request) (any, *protocol.Error) {
 		switch r.Method {
@@ -28,32 +28,34 @@ func TestDiscoveryAndAuthentication(t *testing.T) {
 		}
 		return nil, &protocol.Error{Code: -32601, Message: "unexpected method"}
 	}
-	socket := testserver.Start(t, runtime, "aaaaaaaa", "example", handler)
-	other := testserver.Start(t, runtime, "bbbbbbbb", "other", handler)
+	socket := testserver.Start(t, runtimeDir, "aaaaaaaa", "example", handler)
+	other := testserver.Start(t, runtimeDir, "bbbbbbbb", "other", handler)
 
 	if _, err := (client.Target{}).Resolve(); err == nil || !strings.Contains(err.Error(), "multiple live") {
 		t.Fatalf("ambiguous discovery = %v", err)
 	}
 	for _, profile := range []string{"example", "aaaaaaaa"} {
 		found, err := (client.Target{Profile: profile}).Resolve()
-		if err != nil || found.SocketPath != socket {
+		if err != nil || found.Address() != socket {
 			t.Fatalf("profile discovery returned %+v, %v", found, err)
 		}
 	}
-	if err := os.Chmod(strings.TrimSuffix(other, ".sock")+".json", 0644); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := (client.Target{Profile: "other"}).Resolve(); err == nil {
-		t.Fatal("discovered a publicly readable token file")
-	}
-	if err := os.Chmod(filepath.Join(runtime, "bb"), 0755); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := (client.Target{Profile: "example"}).Resolve(); err == nil {
-		t.Fatal("discovered a profile in a public socket directory")
-	}
-	if err := os.Chmod(filepath.Join(runtime, "bb"), 0700); err != nil {
-		t.Fatal(err)
+	if runtime.GOOS != "windows" {
+		if err := os.Chmod(strings.TrimSuffix(other, ".sock")+".json", 0644); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := (client.Target{Profile: "other"}).Resolve(); err == nil {
+			t.Fatal("discovered a publicly readable token file")
+		}
+		if err := os.Chmod(filepath.Join(runtimeDir, "bb"), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := (client.Target{Profile: "example"}).Resolve(); err == nil {
+			t.Fatal("discovered a profile in a public socket directory")
+		}
+		if err := os.Chmod(filepath.Join(runtimeDir, "bb"), 0700); err != nil {
+			t.Fatal(err)
+		}
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()

@@ -59,6 +59,7 @@ func TestManagerValidateTunnel(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { _ = manager.Close(context.Background()) })
 	if err := manager.ValidateTunnel(context.Background(), ValidateRequest{Type: "wireguard", Config: validWireGuardForManager()}); err != nil {
 		t.Fatalf("wireguard validation failed: %v", err)
 	}
@@ -78,6 +79,7 @@ func TestManagerRejectsInvalidIDsAndDoesNotLeakSecrets(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { _ = manager.Close(context.Background()) })
 	for _, id := range []string{"", "../x", "bad id", "-hidden", "start", "stop", "status", "restart", "validate", "health", "StArT", "STOP", "Status", "RESTART", "Validate", "Health"} {
 		_, err := manager.StartTunnel(context.Background(), StartTunnelRequest{ID: id, Type: "wireguard", Config: validWireGuardForManager()})
 		if !errors.Is(err, ErrInvalidRequest) {
@@ -138,6 +140,7 @@ func TestManagerOpenVPNStartupRequiresOperatorAllowlist(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { _ = manager.Close(context.Background()) })
 	_, err = manager.StartTunnel(context.Background(), StartTunnelRequest{
 		ID: "vpn", Type: "openvpn", Config: validOpenVPNForManager() + "up /usr/local/bin/trusted-up\n",
 		AllowDangerous: []string{"up"},
@@ -150,14 +153,16 @@ func TestManagerOpenVPNStartupRequiresOperatorAllowlist(t *testing.T) {
 func TestManagerWorkDirPermissions(t *testing.T) {
 	root := t.TempDir()
 	workdir := filepath.Join(root, "state")
-	if _, err := NewManager(ManagerConfig{WorkDir: workdir}); err != nil {
+	manager, err := NewManager(ManagerConfig{WorkDir: workdir})
+	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { _ = manager.Close(context.Background()) })
 	st, err := os.Stat(workdir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if st.Mode().Perm() != 0o700 {
+	if runtime.GOOS != "windows" && st.Mode().Perm() != 0o700 {
 		t.Fatalf("workdir mode = %o, want 700", st.Mode().Perm())
 	}
 }
@@ -174,6 +179,9 @@ func TestManagerRejectsSymlinkWorkDir(t *testing.T) {
 }
 
 func TestRejectUnsafeSocketParent(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("UNIX control socket POSIX mode checks are Unix-only")
+	}
 	dir := t.TempDir()
 	if err := os.Chmod(dir, 0777); err != nil {
 		t.Fatal(err)

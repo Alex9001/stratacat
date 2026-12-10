@@ -7,6 +7,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"sync"
 	"syscall"
@@ -33,38 +34,93 @@ type Handler func(Request) (any, *protocol.Error)
 // discovery tests work even in checkouts with long paths.
 func Runtime(t *testing.T) string {
 	t.Helper()
-	dir, err := os.Open(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { dir.Close() })
-	runtime := "/proc/self/fd/" + strconv.FormatUint(uint64(dir.Fd()), 10)
-	if err := os.Mkdir(filepath.Join(runtime, "bb"), 0700); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("XDG_RUNTIME_DIR", runtime)
 	t.Setenv("BRANDBROWSER_AGENT_SOCK", "")
-	return runtime
+	t.Setenv("STRATACAT_AGENT_SOCK", "")
+	switch runtime.GOOS {
+	case "windows":
+		dir := t.TempDir()
+		if err := os.Mkdir(filepath.Join(dir, "bb"), 0700); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("LocalAppData", dir)
+		t.Setenv("XDG_RUNTIME_DIR", "")
+		return dir
+	case "darwin":
+		dir, err := os.MkdirTemp("/private/tmp", "sc-ts-*")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(dir, 0700); err != nil {
+			os.RemoveAll(dir)
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { os.RemoveAll(dir) })
+		if err := os.Mkdir(filepath.Join(dir, "bb"), 0700); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("XDG_RUNTIME_DIR", dir)
+		return dir
+	default:
+		dir, err := os.Open(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { dir.Close() })
+		runtimeDir := "/proc/self/fd/" + strconv.FormatUint(uint64(dir.Fd()), 10)
+		if err := os.Mkdir(filepath.Join(runtimeDir, "bb"), 0700); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("XDG_RUNTIME_DIR", runtimeDir)
+		return runtimeDir
+	}
 }
 
-func Start(t *testing.T, runtime, hash, profile string, handler Handler) string {
+func Start(t *testing.T, runtimeDir, hash, profile string, handler Handler) string {
 	t.Helper()
-	stem := filepath.Join(runtime, "bb", hash+"-"+strconv.Itoa(os.Getpid()))
-	socket := stem + ".sock"
-	ln, err := net.ListenUnix("unix", &net.UnixAddr{Name: socket, Net: "unix"})
-	if errors.Is(err, syscall.EPERM) {
-		t.Skipf("Unix socket listeners are prohibited in this environment: %v", err)
+	stem := filepath.Join(runtimeDir, "bb", hash+"-"+strconv.Itoa(os.Getpid()))
+	var ln net.Listener
+	var endpoint string
+	var record map[string]any
+	if runtime.GOOS == "windows" {
+		tcpLn, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		ln = tcpLn
+		endpoint = tcpLn.Addr().String()
+		record = map[string]any{
+			"version": 1, "pid": os.Getpid(), "profile_hash": hash, "profile_name": profile,
+			"transport": "tcp", "endpoint": endpoint, "socket_path": "",
+			"auth_token": "bootstrap-token", "started_at": "2025-11-25T00:00:00Z",
+		}
+	} else {
+		socket := stem + ".sock"
+		unixLn, err := net.ListenUnix("unix", &net.UnixAddr{Name: socket, Net: "unix"})
+		if errors.Is(err, syscall.EPERM) {
+			t.Skipf("Unix socket listeners are prohibited in this environment: %v", err)
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(socket, 0600); err != nil {
+			unixLn.Close()
+			t.Fatal(err)
+		}
+		ln = unixLn
+		endpoint = socket
+		record = map[string]any{
+			"version": 1, "pid": os.Getpid(), "profile_hash": hash, "profile_name": profile,
+			"socket_path": socket, "auth_token": "bootstrap-token", "started_at": "2025-11-25T00:00:00Z",
+		}
 	}
-	if err != nil {
-		t.Fatal(err)
-	}
+
 	var workers sync.WaitGroup
 	done := make(chan struct{})
 	var connections sync.Map
 	go func() {
 		defer close(done)
 		for {
-			conn, err := ln.AcceptUnix()
+			conn, err := ln.Accept()
 			if err != nil {
 				return
 			}
@@ -82,26 +138,20 @@ func Start(t *testing.T, runtime, hash, profile string, handler Handler) string 
 		ln.Close()
 		<-done
 		connections.Range(func(key, _ any) bool {
-			key.(*net.UnixConn).Close()
+			key.(net.Conn).Close()
 			return true
 		})
 		workers.Wait()
 	})
 
-	if err := os.Chmod(socket, 0600); err != nil {
-		t.Fatal(err)
-	}
-	data, err := json.Marshal(map[string]any{
-		"version": 1, "pid": os.Getpid(), "profile_hash": hash, "profile_name": profile,
-		"socket_path": socket, "auth_token": "bootstrap-token", "started_at": "2025-11-25T00:00:00Z",
-	})
+	data, err := json.Marshal(record)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(stem+".json", data, 0600); err != nil {
 		t.Fatal(err)
 	}
-	return socket
+	return endpoint
 }
 
 func serve(conn net.Conn, handler Handler) {

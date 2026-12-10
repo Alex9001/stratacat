@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -329,11 +330,38 @@ func TestOptimalCLIRoundTrips(t *testing.T) {
 	}
 }
 
+func setIsolatedCacheDir(t *testing.T, dir string) string {
+	t.Helper()
+	switch runtime.GOOS {
+	case "windows":
+		t.Setenv("LocalAppData", dir)
+	case "darwin":
+		t.Setenv("HOME", dir)
+		if err := os.MkdirAll(filepath.Join(dir, "Library", "Caches"), 0700); err != nil {
+			t.Fatal(err)
+		}
+	default:
+		t.Setenv("XDG_CACHE_HOME", dir)
+	}
+	sessionDir, err := sessionDirectory()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return filepath.Join(sessionDir, cacheFilename)
+}
+
 func TestSessionCache(t *testing.T) {
-	t.Setenv("XDG_CACHE_HOME", t.TempDir())
+	setIsolatedCacheDir(t, t.TempDir())
 	t.Setenv("BRANDBROWSER_AGENT_SOCK", "")
-	first := cachedSession{SessionHandle: browser.SessionHandle{ID: "first", Token: "token-1"}, Socket: "/first.sock"}
-	second := cachedSession{SessionHandle: browser.SessionHandle{ID: "second", Token: "token-2"}, Socket: "/second.sock"}
+	t.Setenv("STRATACAT_AGENT_SOCK", "")
+	firstSocket := "/first.sock"
+	secondSocket := "/second.sock"
+	if runtime.GOOS == "windows" {
+		firstSocket = "127.0.0.1:41001"
+		secondSocket = "127.0.0.1:41002"
+	}
+	first := cachedSession{SessionHandle: browser.SessionHandle{ID: "first", Token: "token-1"}, Socket: firstSocket}
+	second := cachedSession{SessionHandle: browser.SessionHandle{ID: "second", Token: "token-2"}, Socket: secondSocket}
 	for _, handle := range []cachedSession{first, second} {
 		if err := saveSession(handle); err != nil {
 			t.Fatal(err)
@@ -356,17 +384,22 @@ func TestSessionCache(t *testing.T) {
 }
 
 func TestCLISessionRoundTrips(t *testing.T) {
-	runtime := testserver.Runtime(t)
+	runtimeDir := testserver.Runtime(t)
 	cache := t.TempDir()
-	t.Setenv("XDG_CACHE_HOME", cache)
+	if runtime.GOOS == "windows" {
+		// On Windows both discovery and session cache resolve under %LocalAppData%.
+		cache = runtimeDir
+	}
+	cachePath := setIsolatedCacheDir(t, cache)
 	t.Setenv("BRANDBROWSER_SESSION", "")
 	t.Setenv("BRANDBROWSER_SESSION_TOKEN", "")
-	cachePath := filepath.Join(cache, "stratacat-agent", "session.json")
+	t.Setenv("STRATACAT_SESSION", "")
+	t.Setenv("STRATACAT_SESSION_TOKEN", "")
 
 	var mu sync.Mutex
 	var auth []string
 	var methods []string
-	socket := testserver.Start(t, runtime, "aaaaaaaa", "example", func(r testserver.Request) (any, *protocol.Error) {
+	socket := testserver.Start(t, runtimeDir, "aaaaaaaa", "example", func(r testserver.Request) (any, *protocol.Error) {
 		mu.Lock()
 		defer mu.Unlock()
 		methods = append(methods, r.Method)
@@ -421,7 +454,7 @@ func TestCLISessionRoundTrips(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if stat.Mode().Perm() != 0600 {
+	if runtime.GOOS != "windows" && stat.Mode().Perm() != 0600 {
 		t.Fatalf("cache permissions = %04o", stat.Mode().Perm())
 	}
 	if got := invoke("click", "tab-1", "e7", "--json"); got != "{\"outcome\":\"clicked\"}\n" {

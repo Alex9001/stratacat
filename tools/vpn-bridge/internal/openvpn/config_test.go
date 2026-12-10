@@ -9,6 +9,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -201,7 +202,7 @@ func TestWriteSanitizedUses0600(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if st.Mode().Perm() != 0o600 {
+	if runtime.GOOS != "windows" && st.Mode().Perm() != 0o600 {
 		t.Fatalf("mode = %o, want 600", st.Mode().Perm())
 	}
 }
@@ -214,8 +215,12 @@ func TestBuildNetnsPlanUsesArgvAndIsolation(t *testing.T) {
 	if plan.Namespace != "testns" || len(plan.Setup) == 0 || len(plan.Cleanup) == 0 {
 		t.Fatalf("incomplete plan: %+v", plan)
 	}
+	wantConfig, err := filepath.Abs("/tmp/client.ovpn")
+	if err != nil {
+		t.Fatal(err)
+	}
 	joined := fmt.Sprintf("%s %s", plan.OpenVPN.Name, strings.Join(plan.OpenVPN.Args, " "))
-	for _, want := range []string{"netns exec testns", "openvpn", "--config /tmp/client.ovpn", "--script-security 1"} {
+	for _, want := range []string{"netns exec testns", "openvpn", "--config " + wantConfig, "--script-security 1"} {
 		if !strings.Contains(joined, want) {
 			t.Fatalf("openvpn command missing %q: %s", want, joined)
 		}
@@ -304,7 +309,11 @@ func TestOpenVPNSupervisorRunsPlanAndStops(t *testing.T) {
 	runner.mu.Lock()
 	commands := append([]string(nil), runner.commands...)
 	runner.mu.Unlock()
-	if len(commands) < 2 || !strings.Contains(commands[0], "-P OUTPUT DROP") || !strings.Contains(strings.Join(commands, "\n"), "--config /tmp/client.ovpn") {
+	wantConfig, err := filepath.Abs("/tmp/client.ovpn")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(commands) < 2 || !strings.Contains(commands[0], "-P OUTPUT DROP") || !strings.Contains(strings.Join(commands, "\n"), "--config "+wantConfig) {
 		t.Fatalf("unexpected commands: %#v", commands)
 	}
 }
@@ -501,8 +510,12 @@ func TestSplitTunnelAndPersistTun(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	wantMgmt, err := filepath.Abs("/tmp/client.mgmt")
+	if err != nil {
+		t.Fatal(err)
+	}
 	cmd := strings.Join(plan.OpenVPN.Args, " ")
-	if !strings.Contains(cmd, "--management /tmp/client.mgmt unix --ping 5 --ping-restart 30") {
+	if !strings.Contains(cmd, "--management "+wantMgmt+" unix --ping 5 --ping-restart 30") {
 		t.Fatal(cmd)
 	}
 	var commands []string

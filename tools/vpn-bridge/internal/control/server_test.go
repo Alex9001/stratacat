@@ -12,6 +12,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -299,6 +300,9 @@ func TestControlServerRejectsReservedTunnelIDs(t *testing.T) {
 
 func listenTestUnixSocket(t *testing.T, path string) *net.UnixListener {
 	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("UNIX control sockets are not used on Windows")
+	}
 	listener, err := net.ListenUnix("unix", &net.UnixAddr{Name: path, Net: "unix"})
 	if err != nil {
 		if errors.Is(err, syscall.EPERM) || errors.Is(err, syscall.EACCES) {
@@ -401,6 +405,9 @@ func TestListenUnix0600RefusesActiveSocket(t *testing.T) {
 }
 
 func TestListenUnix0600PreservesNonSockets(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("UNIX control sockets are not used on Windows")
+	}
 	for _, entry := range []struct {
 		name   string
 		create func(string) error
@@ -435,6 +442,9 @@ func TestListenUnix0600PreservesNonSockets(t *testing.T) {
 }
 
 func TestControlServerUnixSocketUses0600(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("UNIX control sockets are not used on Windows")
+	}
 	socketPath := filepath.Join(t.TempDir(), "control.sock")
 	server, err := NewServer(ServerConfig{Token: testToken, UnixSocket: socketPath}, newFakeController())
 	if err != nil {
