@@ -198,9 +198,15 @@ $extraPaths = @(
 if ($LlvmBin) {
     $extraPaths += $LlvmBin
 }
+if ($env:VC_PATH) {
+    $vcBin = Join-Path $env:VC_PATH 'bin\Hostx64\x64'
+    if (Test-Path -LiteralPath (Join-Path $vcBin 'link.exe') -PathType Leaf) {
+        $extraPaths += $vcBin
+    }
+}
 $extraPaths += @(
-    (Join-Path $MozillaBuildDir 'msys2\usr\bin'),
-    (Join-Path $MozillaBuildDir 'bin')
+    (Join-Path $MozillaBuildDir 'bin'),
+    (Join-Path $MozillaBuildDir 'msys2\usr\bin')
 )
 $userCargo = Join-Path $env:USERPROFILE '.cargo\bin'
 if (Test-Path -LiteralPath $userCargo -PathType Container) {
@@ -209,7 +215,18 @@ if (Test-Path -LiteralPath $userCargo -PathType Container) {
 $env:PATH = (($extraPaths -join ';') + ';' + $env:PATH)
 
 # 1f. Install job-scoped cbindgen into $CARGO_HOME (zero writes to host user profile)
-Invoke-Checked 'cargo' @('install', '--locked', 'cbindgen')
+$CargoTmp = Join-Path $JobTools 'tmp'
+New-Item -ItemType Directory -Force -Path $CargoTmp | Out-Null
+$prevTemp = $env:TEMP
+$prevTmp = $env:TMP
+$env:TEMP = $CargoTmp
+$env:TMP = $CargoTmp
+try {
+    Invoke-Checked 'cargo' @('install', '--locked', 'cbindgen')
+} finally {
+    $env:TEMP = $prevTemp
+    $env:TMP = $prevTmp
+}
 $CbindgenExe = Join-Path $JobTools 'cargo\bin\cbindgen.exe'
 if (-not (Test-Path -LiteralPath $CbindgenExe -PathType Leaf)) {
     throw "Missing cbindgen.exe at $CbindgenExe"
