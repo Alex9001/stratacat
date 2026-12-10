@@ -202,7 +202,12 @@ func vethNames(namespace string) (string, string) {
 	return "bbh" + suffix, "bbp" + suffix
 }
 
-var ErrPrerequisite = errors.New("OpenVPN prerequisite unavailable")
+var (
+	ErrPrerequisite        = errors.New("OpenVPN prerequisite unavailable")
+	ErrUnsupportedPlatform = errors.New("OpenVPN network namespaces require Linux")
+)
+
+const ReasonUnsupportedPlatform = "ovpn_unsupported_platform"
 
 type CommandRunner interface {
 	RunOpenVPN(ctx context.Context, command Command, state func(bool), reconnect <-chan struct{}) error
@@ -270,6 +275,9 @@ func (s *Supervisor) Start(ctx context.Context) error {
 		if err := s.Preflight(); err != nil {
 			s.setFailed(err.Error())
 			s.reason = "ovpn_privilege_missing"
+			if errors.Is(err, ErrUnsupportedPlatform) {
+				s.reason = ReasonUnsupportedPlatform
+			}
 			return err
 		}
 	}
@@ -407,7 +415,7 @@ func (s *Supervisor) Stop(ctx context.Context) error {
 
 func (s *Supervisor) Preflight() error {
 	if runtime.GOOS != "linux" {
-		return fmt.Errorf("%w: openvpn network namespaces require Linux", ErrPrerequisite)
+		return ErrUnsupportedPlatform
 	}
 	if err := s.preflightLinux(os.Geteuid()); err != nil {
 		return fmt.Errorf("%w: %w", ErrPrerequisite, err)

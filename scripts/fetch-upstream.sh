@@ -9,7 +9,8 @@ if ! [[ -f "$archive" ]] || ! verify_archive "$archive"; then
     trap 'rm -f -- "$download"' EXIT
     curl --fail --location --silent --show-error --retry 3 --output "$download" "$UPSTREAM_URL"
     verify_archive "$download" || die "SHA-256 mismatch for $UPSTREAM_TARBALL"
-    mv -fT -- "$download" "$archive"
+    [[ ! -d "$archive" ]] || die "Expected a file at $archive"
+    mv -f -- "$download" "$archive"
 fi
 ensure_ublock_xpi
 ensure_localcdn_xpi

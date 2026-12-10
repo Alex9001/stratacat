@@ -28,6 +28,8 @@ function isWindows(options) {
   return options?.win32 ?? options?.windows ?? false;
 }
 
+const UNC_ROOT = /^\/\/(?!\.{1,2}\/)([^/"<>|:*?]+)\/+(?!\.{1,2}(?:\/|$))([^/"<>|:*?]+)(?=\/|$)/;
+
 function withPlatformSeparators(path, options) {
   return isWindows(options) ? path.replace(/\\/g, "/") : path;
 }
@@ -40,32 +42,23 @@ export function normalizePathString(path, options = {}) {
   if (typeof path !== "string") {
     return "";
   }
-  let value = withPlatformSeparators(path, options);
-  if (value === "") {
+  if (path === "") {
     return "";
   }
 
-  let prefix = "";
-  let rest = value;
-  const driveMatch = /^([a-zA-Z]:)(?:\/(.*))?$/.exec(value);
-  if (isWindows(options) && driveMatch) {
-    prefix = driveMatch[1].toLowerCase();
-    rest = driveMatch[2] ?? "";
-  } else if (value.startsWith("/")) {
-    prefix = "/";
-    rest = value.replace(/^\/+/, "");
-  }
-  rest = rest.replace(/\/{2,}/g, "/");
-
+  const { root, segments: pathSegments } = splitPath(
+    withPlatformSeparators(path, options),
+    options,
+  );
   const segments = [];
-  for (const segment of rest.split("/")) {
+  for (const segment of pathSegments) {
     if (segment === "" || segment === ".") {
       continue;
     }
     if (segment === "..") {
       if (segments.length > 0 && segments[segments.length - 1] !== "..") {
         segments.pop();
-      } else if (prefix === "") {
+      } else if (root === "") {
         segments.push("..");
       }
       continue;
@@ -73,22 +66,24 @@ export function normalizePathString(path, options = {}) {
     segments.push(segment);
   }
 
-  const body = segments.join("/");
-  if (prefix === "") {
-    return body === "" ? "." : body;
-  }
-  if (prefix === "/") {
-    return body === "" ? "/" : `/${body}`;
-  }
-  return body === "" ? `${prefix}/` : `${prefix}/${body}`;
+  return joinPath(root[1] === ":" ? root.toLowerCase() : root, segments);
 }
 
 export function isAbsolutePathString(path, options = {}) {
   if (typeof path !== "string" || path.trim() === "") {
     return false;
   }
-  return path.startsWith("/") ||
-    (isWindows(options) && (/^[a-zA-Z]:[\\/]/.test(path) || /^\\\\[^\\]/.test(path)));
+  if (isWindows(options)) {
+    const value = withPlatformSeparators(path, options);
+    return /^[a-zA-Z]:\//.test(value) || UNC_ROOT.test(value);
+  }
+  return path.startsWith("/");
+}
+
+export function toNativePath(path, options = {}) {
+  return isWindows(options) && isAbsolutePathString(path, options)
+    ? path.replace(/\//g, "\\")
+    : path;
 }
 
 function comparisonKey(path, caseSensitive) {
@@ -151,27 +146,33 @@ function brandRoots(brand, options) {
 }
 
 function splitPath(path, options) {
-  if (path.startsWith("/")) {
-    const rest = path.slice(1);
-    return { root: "/", segments: rest === "" ? [] : rest.split("/") };
+  let root = "";
+  let rest = path;
+  if (isWindows(options)) {
+    const unc = UNC_ROOT.exec(path);
+    const drive = /^([a-zA-Z]:)(?:\/.*)?$/.exec(path);
+    if (unc) {
+      // The server and share together form the root. Never traverse above it.
+      root = `//${unc[1]}/${unc[2]}`;
+      rest = path.slice(unc[0].length);
+    } else if (drive) {
+      root = `${drive[1]}/`;
+      rest = path.slice(drive[1].length);
+    }
   }
-  const driveMatch = /^([a-zA-Z]:\/)(.*)$/.exec(path);
-  if (isWindows(options) && driveMatch) {
-    return {
-      root: driveMatch[1],
-      segments: driveMatch[2] === "" ? [] : driveMatch[2].split("/"),
-    };
+  if (!root && path.startsWith("/")) {
+    root = "/";
   }
-  return { root: "", segments: path === "" || path === "." ? [] : path.split("/") };
+  if (root) {
+    rest = rest.replace(/^\/+/, "");
+  }
+  return { root, segments: rest === "" || path === "." ? [] : rest.split(/\/+/) };
 }
 
 function joinPath(root, segments) {
   const body = segments.join("/");
-  if (root === "/") {
-    return body === "" ? "/" : `/${body}`;
-  }
   if (root !== "") {
-    return body === "" ? root : `${root}${body}`;
+    return body === "" ? root : `${root}${root.endsWith("/") ? "" : "/"}${body}`;
   }
   return body === "" ? "." : body;
 }
@@ -191,15 +192,16 @@ function canonicalPath(path, options) {
     return normalizePathString(path, options);
   }
 
-  const direct = attemptRealpath(realpathFn, path);
-  if (direct !== null && direct !== path) {
+  const nativePath = toNativePath(path, options);
+  const direct = attemptRealpath(realpathFn, nativePath);
+  if (direct !== null && direct !== nativePath) {
     return normalizePathString(direct, options);
   }
 
   // Probe unresolved parents for paths whose final component does not exist yet.
-  const { root, segments } = splitPath(withPlatformSeparators(path, options).replace(/\/+/g, "/"), options);
+  const { root, segments } = splitPath(withPlatformSeparators(path, options), options);
   for (let length = segments.length - 1; length >= 0; length -= 1) {
-    const ancestor = joinPath(root, segments.slice(0, length));
+    const ancestor = toNativePath(joinPath(root, segments.slice(0, length)), options);
     const resolvedAncestor = attemptRealpath(realpathFn, ancestor);
     if (resolvedAncestor !== null && resolvedAncestor !== ancestor) {
       return normalizePathString(`${resolvedAncestor}/${segments.slice(length).join("/")}`, options);
@@ -298,7 +300,7 @@ export function resolvePickerDirectoryDetailed(brand, optionsInput = {}) {
     }
     const resolved = canonicalPath(candidate, options);
     const normalized = normalizePathString(candidate, options);
-    const directory = hasParentSegment(candidate, options) ? resolved : normalized;
+    const directory = toNativePath(hasParentSegment(candidate, options) ? resolved : normalized, options);
     if (!pathExists(directory, existsFn)) {
       rejected.push({ source, candidate: directory, reason: "missing" });
       return null;

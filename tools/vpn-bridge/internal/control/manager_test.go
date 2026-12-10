@@ -5,16 +5,15 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
-
 	"net/http"
-
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"testing"
 	"time"
 
 	"brandbrowser/tools/vpn-bridge/internal/openvpn"
-	"os"
-	"path/filepath"
-	"strings"
-	"testing"
 )
 
 func managerTestKey(seed byte) string {
@@ -191,9 +190,13 @@ func TestDeleteAndClosePurgeRuntimeAndRestartState(t *testing.T) {
 		t.Fatal(err)
 	}
 	ctx := context.Background()
+	wantReason := "ovpn_privilege_missing"
+	if runtime.GOOS != "linux" {
+		wantReason = "ovpn_unsupported_platform"
+	}
 	for _, id := range []string{"retired", "shutdown"} {
 		info, err := manager.StartTunnel(ctx, StartTunnelRequest{ID: id, Type: "openvpn", Config: validOpenVPNForManager()})
-		if err != nil || info.State != "failed" || info.ReasonCode != "ovpn_privilege_missing" || !info.Permanent {
+		if err != nil || info.State != "failed" || info.ReasonCode != wantReason || !info.Permanent || info.Endpoint != "" {
 			t.Fatalf("preflight status: %+v, %v", info, err)
 		}
 		path := filepath.Join(dir, id+".ovpn")

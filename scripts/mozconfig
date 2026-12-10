@@ -1,4 +1,33 @@
 # shellcheck shell=sh source-path=SCRIPTDIR
+stratacat_config=${STRATACAT_MOZCONFIG:-}
+stratacat_repo=${STRATACAT_REPO_DIR:-${BRANDBROWSER_REPO_DIR:-}}
+if [ -z "$stratacat_config" ]; then
+    case "$(uname -s)" in
+        Darwin)
+            case "$(uname -m)" in
+                arm64) stratacat_target=macos-arm64 ;;
+                x86_64) stratacat_target=macos-x86_64 ;;
+                *) printf '%s\n' "Unsupported macOS architecture." >&2; return 1 ;;
+            esac
+            ;;
+        MINGW*|MSYS*|CYGWIN*|Windows*|WINDOWS*)
+            stratacat_target=windows-x86_64
+            ;;
+        Linux) stratacat_target=linux-x86_64 ;;
+        *) printf '%s\n' "Unsupported host. Set STRATACAT_MOZCONFIG." >&2; return 1 ;;
+    esac
+    stratacat_config="$stratacat_repo/config/mozconfig.$stratacat_target"
+fi
+
+STRATACAT_OBJ_DIR=${STRATACAT_OBJ_DIR:-${BRANDBROWSER_OBJ_DIR:-}}
 # shellcheck source=../config/mozconfig.linux-x86_64
-. "${STRATACAT_REPO_DIR:-$BRANDBROWSER_REPO_DIR}/config/mozconfig.linux-x86_64"
-mk_add_options "MOZ_OBJDIR=${STRATACAT_OBJ_DIR:-${BRANDBROWSER_OBJ_DIR:-@TOPSRCDIR@/obj-brand-browser}}"
+. "$stratacat_config" || return 1
+if [ "$stratacat_config" = "$stratacat_repo/config/mozconfig.linux-x86_64" ]; then
+    mk_add_options "MOZ_OBJDIR=${STRATACAT_OBJ_DIR:-@TOPSRCDIR@/obj-brand-browser}"
+fi
+if [ "${STRATACAT_ENABLE_BOOTSTRAP:-0}" = "1" ]; then
+    ac_add_options --enable-bootstrap
+fi
+if [ "${STRATACAT_DISABLE_TESTS:-0}" = "1" ]; then
+    ac_add_options --disable-tests
+fi

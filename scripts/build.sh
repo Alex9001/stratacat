@@ -28,5 +28,10 @@ pointer=$(latest_build_pointer)
 mkdir -p -- "$(dirname -- "$pointer")"
 tmp_pointer=$(mktemp "$pointer.XXXXXXXX")
 trap 'rm -f -- "$tmp_pointer"' EXIT
-printf '%s\n' "$obj_dir" > "$tmp_pointer"
-mv -fT -- "$tmp_pointer" "$pointer"
+obj_pointer=$obj_dir
+if declare -F mach_path >/dev/null; then
+    obj_pointer=$(mach_path "$obj_dir")
+fi
+printf '%s\n' "$obj_pointer" > "$tmp_pointer"
+[[ ! -d "$pointer" ]] || die "Expected a file at $pointer"
+mv -f -- "$tmp_pointer" "$pointer"

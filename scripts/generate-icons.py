@@ -5,17 +5,21 @@ import argparse
 import ast
 import io
 from pathlib import Path
+from random import Random
 import struct
 from xml.etree import ElementTree
 
-from PIL import Image, ImageDraw
+from PIL import Image, ImageDraw, ImageFilter, ImageOps
 
 REPO = Path(__file__).resolve().parents[1]
 ASSETS = REPO / "assets/branding"
 BRANDING = REPO / "overlay/browser/branding/stratacat"
 ICON_SIZES = (16, 22, 24, 32, 48, 64, 128, 256)
 ICO_SIZES = (16, 24, 32, 48, 64, 128, 256)
+ICNS_CHUNKS = ((b"ic07", 128), (b"ic08", 256), (b"ic09", 512), (b"ic10", 1024))
 ABOUT_SIZE = 192
+NIGHT = (14, 16, 28)
+STARLIGHT = (167, 222, 250)
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 SVG_NS = "http://www.w3.org/2000/svg"
 
@@ -59,16 +63,20 @@ def make_cosmic_cat_icon(
     if hi != size:
         out = out.resize((size, size), Image.Resampling.LANCZOS)
 
-    buf = io.BytesIO()
-    out.save(buf, format="PNG", optimize=True)
-    return buf.getvalue()
+    return image_bytes(out, optimize=True)
 
 
-def ico_file(icons: dict[int, bytes]) -> bytes:
-    directory = bytearray(struct.pack("<HHH", 0, 1, len(ICO_SIZES)))
-    offset = len(directory) + 16 * len(ICO_SIZES)
+def image_bytes(image: Image.Image, format: str = "PNG", **options) -> bytes:
+    out = io.BytesIO()
+    image.save(out, format=format, **options)
+    return out.getvalue()
+
+
+def ico_file(icons: dict[int, bytes], sizes: tuple[int, ...] = ICO_SIZES) -> bytes:
+    directory = bytearray(struct.pack("<HHH", 0, 1, len(sizes)))
+    offset = len(directory) + 16 * len(sizes)
     frames = []
-    for size in ICO_SIZES:
+    for size in sizes:
         frame = icons[size]
         dimension = size % 256  # 0 represents 256px in ICO headers.
         entry = struct.pack(
@@ -78,6 +86,108 @@ def ico_file(icons: dict[int, bytes]) -> bytes:
         frames.append(frame)
         offset += len(frame)
     return bytes(directory) + b"".join(frames)
+
+
+def icns_file(icons: dict[int, bytes]) -> bytes:
+    chunks = []
+    for kind, size in ICNS_CHUNKS:
+        png = icons[size]
+        chunks.append(struct.pack(">4sI", kind, 8 + len(png)) + png)
+    payload = b"".join(chunks)
+    return struct.pack(">4sI", b"icns", 8 + len(payload)) + payload
+
+
+def cosmic_background(
+    size: tuple[int, int], glow_at: tuple[float, float]
+) -> Image.Image:
+    """Paint a dark nebula with subtle fracture lines and seeded starlight."""
+    width, height = size
+    glow = Image.new("L", (160, 100))
+    x, y = (int(glow_at[0] * glow.width), int(glow_at[1] * glow.height))
+    ImageDraw.Draw(glow).ellipse((x - 27, y - 20, x + 27, y + 20), fill=200)
+    glow = glow.filter(ImageFilter.GaussianBlur(16)).resize(size, Image.Resampling.BICUBIC)
+    image = ImageOps.colorize(glow, black=NIGHT, white=(37, 58, 102))
+    draw = ImageDraw.Draw(image)
+
+    def point(x, y):
+        return round(x * (width - 1)), round(y * (height - 1))
+
+    draw.line([point(0, .84), point(.21, .76), point(.32, .84), point(.64, .73),
+               point(.79, .81), point(1, .69)], fill=(35, 46, 70))
+    draw.line([point(0, .91), point(.21, .76), point(.27, .81), point(.32, .84),
+               point(.54, .88), point(.79, .81), point(.93, .87), point(1, .79)],
+              fill=(28, 36, 57))
+    random = Random(924)
+    for _ in range(max(12, width * height // 6500)):
+        x, y = point(random.random(), random.random())
+        strength = random.randrange(25, 145)
+        draw.point((x, y), fill=(strength // 2, strength * 3 // 4, strength))
+    return image
+
+
+def place_icon(image: Image.Image, icon: bytes, size: int, center: tuple[int, int]):
+    with Image.open(io.BytesIO(icon)) as source:
+        emblem = source.resize((size, size), Image.Resampling.LANCZOS)
+    origin = (center[0] - size // 2, center[1] - size // 2)
+    if image.mode == "RGBA":
+        image.alpha_composite(emblem, origin)
+    else:
+        image.paste(emblem, origin, emblem)
+
+
+def file_icon(icon: bytes, size: int, kind: str) -> bytes:
+    """Frame the emblem as a document, PDF, or installer volume."""
+    canvas = 256
+    image = Image.new("RGBA", (canvas, canvas))
+    draw = ImageDraw.Draw(image)
+    if kind == "disk":
+        draw.polygon([(46, 46), (210, 46), (239, 172), (17, 172)], fill=(46, 59, 88))
+        draw.rounded_rectangle((17, 151, 239, 213), radius=18, fill=NIGHT,
+                               outline=STARLIGHT, width=4)
+        draw.ellipse((193, 176, 205, 188), fill=STARLIGHT)
+        place_icon(image, icon, 105, (128, 104))
+    else:
+        page = [(47, 18), (157, 18), (209, 70), (209, 237), (47, 237)]
+        draw.polygon(page, fill=(30, 36, 62), outline=STARLIGHT, width=4)
+        draw.polygon([(157, 18), (209, 70), (157, 70)], fill=(106, 149, 184))
+        place_icon(image, icon, 126, (128, 135))
+        if kind == "pdf":
+            draw.rounded_rectangle((59, 183, 197, 225), radius=9, fill=(115, 43, 78))
+            for stroke in (
+                [(98, 214), (98, 194), (110, 194), (110, 204), (98, 204)],
+                [(120, 214), (120, 194), (128, 194), (134, 200), (134, 208), (128, 214), (120, 214)],
+                [(145, 214), (145, 194), (159, 194)],
+                [(145, 204), (156, 204)],
+            ):
+                draw.line(stroke, fill="white", width=4, joint="curve")
+    image = image.resize((size, size), Image.Resampling.LANCZOS)
+    return image_bytes(image, optimize=True)
+
+
+def installer_artwork(icon: bytes) -> dict[str, bytes]:
+    header = cosmic_background((150, 57), (.77, .5))
+    header_rtl = ImageOps.mirror(header)
+    place_icon(header, icon, 49, (119, 28))
+    place_icon(header_rtl, icon, 49, (30, 28))
+    watermark = cosmic_background((164, 314), (.5, .29))
+    place_icon(watermark, icon, 120, (82, 92))
+
+    # Keep the drag arrow aligned to the icon positions in the supplied dsstore.
+    dmg = cosmic_background((1440, 880), (.29, .41))
+    draw = ImageDraw.Draw(dmg)
+    draw.line([(594, 388), (738, 388)], fill=STARLIGHT, width=8)
+    draw.line([(711, 362), (738, 388), (711, 414)], fill=STARLIGHT, width=8, joint="curve")
+    draw.rounded_rectangle((329, 524, 507, 568), radius=22, fill=(217, 232, 250))
+
+    stub = cosmic_background((1344, 822), (.86, .79))
+    place_icon(stub, icon, 120, (1156, 648))
+    return {
+        "wizHeader.bmp": image_bytes(header, "BMP"),
+        "wizHeaderRTL.bmp": image_bytes(header_rtl, "BMP"),
+        "wizWatermark.bmp": image_bytes(watermark, "BMP"),
+        "background.png": image_bytes(dmg, optimize=True),
+        "stubinstaller/bgstub.jpg": image_bytes(stub, "JPEG", quality=88, optimize=True, dpi=(144, 144)),
+    }
 
 
 def logo_svg() -> bytes:
@@ -182,23 +292,52 @@ def generated_files() -> dict[str, bytes]:
     main_rim = (180, 224, 255, 115)
     priv_rim = (196, 174, 255, 120)
 
-    icons = {size: make_cosmic_cat_icon(main_master, size, main_rim, crop_frac=0.268) for size in ICON_SIZES}
+    windows_sizes = (16, 32, 48, 256)
+    visual_sizes = (70, 150)
+    icons = {size: make_cosmic_cat_icon(main_master, size, main_rim) for size in ICON_SIZES}
+    private = {
+        size: make_cosmic_cat_icon(priv_master, size, priv_rim, crop_frac=0.285)
+        for size in (*windows_sizes, *visual_sizes, ABOUT_SIZE, ABOUT_SIZE * 2)
+    }
+    mac_icons = {
+        size: icons[size] if size in icons else make_cosmic_cat_icon(main_master, size, main_rim)
+        for _, size in ICNS_CHUNKS
+    }
     wordmark = wordmark_svg()
     files = {f"default{size}.png": icon for size, icon in icons.items()}
     files.update(
         {
+            "firefox.ico": ico_file(icons, windows_sizes),
+            "firefox64.ico": ico_file(icons, (16, 32, 48, 64)),
             "document.ico": ico_file(icons),
+            "document_pdf.ico": ico_file({
+                size: file_icon(icons[128], size, "pdf") for size in windows_sizes
+            }, windows_sizes),
+            "newwindow.ico": ico_file(icons, (16, 32)),
+            "newtab.ico": ico_file(icons, (16, 32)),
+            "pbmode.ico": ico_file(private, windows_sizes),
+            "firefox.icns": icns_file(mac_icons),
+            "document.icns": icns_file({
+                size: file_icon(mac_icons[size], size, "document") for _, size in ICNS_CHUNKS
+            }),
+            "disk.icns": icns_file({
+                size: file_icon(mac_icons[size], size, "disk") for _, size in ICNS_CHUNKS
+            }),
             "content/about.png": icons[128],
-            "content/about-logo.png": make_cosmic_cat_icon(main_master, ABOUT_SIZE, main_rim, crop_frac=0.268),
-            "content/about-logo@2x.png": make_cosmic_cat_icon(main_master, ABOUT_SIZE * 2, main_rim, crop_frac=0.268),
-            "content/about-logo-private.png": make_cosmic_cat_icon(priv_master, ABOUT_SIZE, priv_rim, crop_frac=0.285),
-            "content/about-logo-private@2x.png": make_cosmic_cat_icon(priv_master, ABOUT_SIZE * 2, priv_rim, crop_frac=0.285),
+            "content/about-logo.png": make_cosmic_cat_icon(main_master, ABOUT_SIZE, main_rim),
+            "content/about-logo@2x.png": make_cosmic_cat_icon(main_master, ABOUT_SIZE * 2, main_rim),
+            "content/about-logo-private.png": private[ABOUT_SIZE],
+            "content/about-logo-private@2x.png": private[ABOUT_SIZE * 2],
             "content/about-logo.svg": logo_svg(),
             "content/about-wordmark.svg": wordmark,
             "content/firefox-wordmark.svg": wordmark,
             "content/document_pdf.svg": pdf_svg(),
         }
     )
+    for size in visual_sizes:
+        files[f"VisualElements_{size}.png"] = make_cosmic_cat_icon(main_master, size, main_rim)
+        files[f"PrivateBrowsing_{size}.png"] = private[size]
+    files.update(installer_artwork(icons[128]))
     return files
 
 
@@ -208,6 +347,13 @@ def verify_manifests():
         "configure.sh",
         "pref/firefox-branding.js",
         "locales/en-US/brand.ftl",
+        "Assets.car",
+        "dsstore",
+        "branding.nsi",
+        "firefox.VisualElementsManifest.xml",
+        "private_browsing.VisualElementsManifest.xml",
+        "stubinstaller/installing_page.css",
+        "stubinstaller/profile_cleanup_page.css",
     ):
         if not (BRANDING / relative).is_file():
             yield f"Missing {relative}"
@@ -258,6 +404,15 @@ def verify(files: dict[str, bytes]):
         if path.suffix == ".png":
             if not data.startswith(PNG_SIGNATURE) or data[8:16] != b"\0\0\0\rIHDR":
                 yield f"{relative} has an invalid PNG header"
+        elif path.suffix in {".ico", ".icns", ".bmp", ".jpg"}:
+            format = "JPEG" if path.suffix == ".jpg" else path.suffix[1:].upper()
+            try:
+                with Image.open(io.BytesIO(data), formats=[format]) as image:
+                    image.verify()
+            except (OSError, SyntaxError, ValueError) as error:
+                yield f"{relative}: {error}"
+            if format == "BMP" and data[28:30] != b"\x18\0":
+                yield f"{relative} must be a 24-bit BMP"
         elif path.suffix == ".svg":
             try:
                 if ElementTree.fromstring(data).tag != f"{{{SVG_NS}}}svg":
@@ -269,17 +424,19 @@ def verify(files: dict[str, bytes]):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--verify", action="store_true", help="Check assets and manifests")
+    parser.add_argument("--check", "--verify", action="store_true", help="Check assets and manifests")
     args = parser.parse_args()
     files = generated_files()
-    if args.verify:
+    if args.check:
         errors = list(verify(files))
         if errors:
             parser.exit(1, "\n".join(errors) + "\n")
         print(f"Verified {len(files)} generated assets and their local build references.")
     else:
         for relative, data in files.items():
-            (BRANDING / relative).write_bytes(data)
+            path = BRANDING / relative
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(data)
         print(f"Generated {len(files)} Stratacat assets.")
 
 

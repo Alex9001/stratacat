@@ -40,15 +40,21 @@ diff --git a/caps/BrandPrivacyPolicy.cpp b/caps/BrandPrivacyPolicy.cpp
 index 108fcc5..9bd3f92 100644
 --- a/caps/BrandPrivacyPolicy.cpp
 +++ b/caps/BrandPrivacyPolicy.cpp
-@@ -6,6 +6,7 @@
+@@ -6,10 +6,13 @@
  
  #include <algorithm>
  #include <charconv>
 +#include <cmath>
  #include <iterator>
++#include <limits>
  #include <string_view>
  #include <system_error>
-@@ -39,9 +40,10 @@ static Atomic<bool, Relaxed> sNativeScreenLockDisabled(false);
+ 
++#include "double-conversion/string-to-double.h"
+ #include "mozilla/Assertions.h"
+ #include "mozilla/DataMutex.h"
+ #include "mozilla/Atomics.h"
+@@ -39,9 +42,10 @@ static Atomic<bool, Relaxed> sNativeScreenLockDisabled(false);
  static bool sObservingBrandPrivacy = false;
  static void (*sBrandChangeListener)() = nullptr;
  static void (*sWebRtcChangeListener)() = nullptr;
@@ -60,7 +66,7 @@ index 108fcc5..9bd3f92 100644
  class BrandOverridesReader {
   public:
    explicit BrandOverridesReader(const nsCString& aValue)
-@@ -103,6 +105,46 @@ class BrandOverridesReader {
+@@ -103,6 +107,75 @@ class BrandOverridesReader {
      return Take(":");
    }
  
@@ -74,9 +80,13 @@ index 108fcc5..9bd3f92 100644
 +      return true;
 +    }
 +
-+    // Take() skipped leading whitespace. Validate the JSON-specific mantissa
-+    // rules that from_chars does not enforce, then require an exact conversion.
++    // Take() skipped leading whitespace. Validate the JSON mantissa and
++    // exponent syntax before requiring the converter to consume the whole
++    // token.
 +    auto token = mInput.substr(0, mInput.find_first_of(",} \t\r\n"));
++    if (token.size() > 1024) {
++      return false;
++    }
 +    auto mantissa = token;
 +    if (mantissa.starts_with('-')) {
 +      mantissa.remove_prefix(1);
@@ -91,10 +101,35 @@ index 108fcc5..9bd3f92 100644
 +        (dot + 1 == mantissa.size() || !isDigit(mantissa[dot + 1]))) {
 +      return false;
 +    }
-+    const char* end = token.data() + token.size();
-+    auto result = std::from_chars(token.data(), end, aValue);
-+    if (result.ec != std::errc{} || result.ptr != end ||
-+        !std::isfinite(aValue) || aValue < aMin || aValue > aMax) {
++    auto exponent = mantissa.find_first_of("eE");
++    if (exponent != std::string_view::npos) {
++      auto exponentDigit = exponent + 1;
++      if (exponentDigit < mantissa.size() &&
++          (mantissa[exponentDigit] == '+' || mantissa[exponentDigit] == '-')) {
++        ++exponentDigit;
++      }
++      if (exponentDigit == mantissa.size()) {
++        return false;
++      }
++      for (auto i = exponentDigit; i < mantissa.size(); ++i) {
++        if (!isDigit(mantissa[i])) {
++          return false;
++        }
++      }
++    }
++    // Only a zero significand may convert to zero.
++    const bool nonzeroSignificand =
++        mantissa.substr(0, exponent).find_first_of("123456789") !=
++        std::string_view::npos;
++    static const double_conversion::StringToDoubleConverter converter(
++        double_conversion::StringToDoubleConverter::NO_FLAGS, 0.0,
++        std::numeric_limits<double>::quiet_NaN(), nullptr, nullptr);
++    const int length = static_cast<int>(token.size());
++    int consumed = 0;
++    aValue = converter.StringToDouble(token.data(), length, &consumed);
++    if (consumed != length || !std::isfinite(aValue) ||
++        (aValue == 0.0 && nonzeroSignificand) || aValue < aMin ||
++        aValue > aMax) {
 +      return false;
 +    }
 +    mInput.remove_prefix(token.size());
@@ -107,7 +142,7 @@ index 108fcc5..9bd3f92 100644
    bool ReadFlags(BrandPrivacyFlags& aFlags) {
      // Older catalogs omit vpnEnforced, including in empty entries.
      aFlags.vpnEnforced = true;
-@@ -123,6 +165,7 @@ class BrandOverridesReader {
+@@ -123,6 +196,7 @@ class BrandOverridesReader {
          {"strictFirstPartyIsolation", &BrandPrivacyFlags::strictFirstPartyIsolation},
          {"mockBeaconApi", &BrandPrivacyFlags::mockBeaconApi},
          {"geoEnabled", &BrandPrivacyFlags::geoEnabled},
@@ -115,7 +150,7 @@ index 108fcc5..9bd3f92 100644
          {"geoUseNetwork", &BrandPrivacyFlags::geoUseNetwork},
          {"screenWakeLock", &BrandPrivacyFlags::screenWakeLock},
          {"videoWakeLock", &BrandPrivacyFlags::videoWakeLock},
-@@ -130,11 +173,31 @@ class BrandOverridesReader {
+@@ -130,11 +204,31 @@ class BrandOverridesReader {
          {"blockWebRtc", &BrandPrivacyFlags::blockWebRtc},
          {"blockPrivateNetwork", &BrandPrivacyFlags::blockPrivateNetwork},
      };
@@ -147,7 +182,7 @@ index 108fcc5..9bd3f92 100644
        bool value = Take("true");
        if (!value && !Take("false")) {
          return false;
-@@ -146,6 +209,7 @@ class BrandOverridesReader {
+@@ -146,6 +240,7 @@ class BrandOverridesReader {
        }
        aFlags.*(field->member) = value;
      } while (Take(","));
@@ -155,7 +190,7 @@ index 108fcc5..9bd3f92 100644
      return Take("}");
    }
  
-@@ -201,6 +265,9 @@ void ReadBrandOverrides(const char*, void*) {
+@@ -201,6 +296,9 @@ void ReadBrandOverrides(const char*, void*) {
    if (sWebRtcChangeListener) {
      sWebRtcChangeListener();
    }
@@ -165,7 +200,7 @@ index 108fcc5..9bd3f92 100644
  }
  
  }  // namespace
-@@ -228,6 +295,11 @@ void BrandPrivacyPolicy::SetWebRtcChangeListener(void (*aListener)()) {
+@@ -228,6 +326,11 @@ void BrandPrivacyPolicy::SetWebRtcChangeListener(void (*aListener)()) {
    sWebRtcChangeListener = aListener;
  }
  
@@ -177,7 +212,7 @@ index 108fcc5..9bd3f92 100644
  Maybe<BrandPrivacyFlags> BrandPrivacyPolicy::GetFlags(uint32_t aUserContextId) {
    if (!aUserContextId) {
      return Nothing();
-@@ -322,13 +394,29 @@ bool BrandPrivacyPolicy::ShouldMockBeacon(uint32_t aUserContextId) {
+@@ -322,13 +425,29 @@ bool BrandPrivacyPolicy::ShouldMockBeacon(uint32_t aUserContextId) {
  
  bool BrandPrivacyPolicy::IsGeoEnabled(uint32_t aUserContextId) {
    auto flags = GetFlags(aUserContextId);

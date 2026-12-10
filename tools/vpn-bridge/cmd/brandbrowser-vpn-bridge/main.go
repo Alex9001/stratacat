@@ -36,7 +36,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 	case "validate":
 		err = runValidate(args[1:], stdout)
 	case "serve-control":
-		err = runServeControl(args[1:], stdout, stderr)
+		err = runServeControl(args[1:], os.Stdin, stdout, stderr)
 	case "_netns-socks":
 		err = openvpn.ServeProxy(os.Stdin, os.Stdout)
 	case "version":
@@ -58,7 +58,7 @@ func usage(w io.Writer) {
 
 Usage:
   stratacat-vpn-bridge validate -type wireguard|openvpn -config PATH
-  stratacat-vpn-bridge serve-control [-addr 127.0.0.1:PORT | -socket PATH] -token-file PATH [-workdir DIR]
+  stratacat-vpn-bridge serve-control [-addr 127.0.0.1:PORT | -socket PATH] -token-file PATH [-workdir DIR] [-parent-eof]
   stratacat-vpn-bridge version
 
 The control bearer token may also be supplied with STRATACAT_VPN_BRIDGE_TOKEN
@@ -114,7 +114,7 @@ func runValidate(args []string, stdout io.Writer) error {
 	return json.NewEncoder(stdout).Encode(map[string]any{"valid": true, "type": strings.ToLower(*typeName)})
 }
 
-func runServeControl(args []string, stdout, stderr io.Writer) error {
+func runServeControl(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	fs := flag.NewFlagSet("serve-control", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	address := fs.String("addr", "127.0.0.1:0", "loopback TCP listen address")
@@ -122,6 +122,7 @@ func runServeControl(args []string, stdout, stderr io.Writer) error {
 	token := fs.String("token", "", "bearer token (prefer -token-file or environment)")
 	tokenFile := fs.String("token-file", "", "file containing bearer token")
 	workdir := fs.String("workdir", "", "runtime work directory")
+	parentEOF := fs.Bool("parent-eof", false, "shut down when the parent closes stdin")
 	openvpnPath := fs.String("openvpn", "openvpn", "openvpn binary")
 	ipPath := fs.String("ip", "ip", "ip binary")
 	var openvpnAllowDangerous stringListFlag
@@ -167,8 +168,18 @@ func runServeControl(args []string, stdout, stderr io.Writer) error {
 	if err != nil {
 		return err
 	}
+	signalCtx, stopSignals := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stopSignals()
+	ctx, cancel := context.WithCancel(signalCtx)
+	defer cancel()
 	if err := server.Start(); err != nil {
 		return err
+	}
+	if *parentEOF {
+		go func() {
+			_, _ = io.Copy(io.Discard, stdin)
+			cancel()
+		}()
 	}
 	if *socketPath != "" {
 		fmt.Fprintf(stdout, "control socket: %s\n", *socketPath)
@@ -177,11 +188,9 @@ func runServeControl(args []string, stdout, stderr io.Writer) error {
 	}
 	fmt.Fprintln(stderr, "control server started")
 
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
 	<-ctx.Done()
-	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
+	shutdownCtx, stopServer := context.WithTimeout(context.Background(), 5*time.Second)
+	defer stopServer()
 	serverErr := server.Close(shutdownCtx)
 	tunnelCtx, stopTunnels := context.WithTimeout(context.Background(), 15*time.Second)
 	defer stopTunnels()

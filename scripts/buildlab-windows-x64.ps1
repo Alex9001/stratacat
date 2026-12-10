@@ -1,0 +1,204 @@
+[CmdletBinding()]
+param()
+
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+
+function Invoke-Checked {
+    param(
+        [Parameter(Mandatory = $true)][string]$FilePath,
+        [string[]]$Arguments = @()
+    )
+    & $FilePath @Arguments
+    if ($LASTEXITCODE -ne 0) {
+        throw "Command failed with exit code ${LASTEXITCODE}: $FilePath $($Arguments -join ' ')"
+    }
+}
+
+$RepoDir = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
+$JobTools = Join-Path $RepoDir '.job-tools'
+$ArtifactsDir = if ($env:BUILDLAB_ARTIFACTS) { $env:BUILDLAB_ARTIFACTS } else { Join-Path $RepoDir 'dist' }
+
+New-Item -ItemType Directory -Force -Path $JobTools, $ArtifactsDir | Out-Null
+
+$env:MOZBUILD_STATE_PATH = Join-Path $JobTools 'mozbuild'
+$env:GOROOT = Join-Path $JobTools 'go'
+$env:GOPATH = Join-Path $JobTools 'gopath'
+$env:GOCACHE = Join-Path $JobTools 'gocache'
+$env:GOMODCACHE = Join-Path $JobTools 'gomodcache'
+$env:XDG_CACHE_HOME = Join-Path $JobTools 'xdg-cache'
+$env:UV_CACHE_DIR = Join-Path $JobTools 'uv-cache'
+$env:UV_PYTHON_INSTALL_DIR = Join-Path $JobTools 'uv-python'
+$env:STRATACAT_ENABLE_BOOTSTRAP = '1'
+$env:STRATACAT_DISABLE_TESTS = '1'
+
+Add-Type -AssemblyName System.IO.Compression, System.IO.Compression.FileSystem
+
+Write-Host "=== [1/6] Staging job-scoped Windows x64 toolchain in $JobTools ==="
+
+# 1a. Job-scoped Go 1.27.5
+$GoZip = Join-Path $JobTools 'go1.27.5.windows-amd64.zip'
+Invoke-Checked 'curl.exe' @('-fsSL', '--retry', '3', '-o', $GoZip, 'https://dl.google.com/go/go1.27.5.windows-amd64.zip')
+[IO.Compression.ZipFile]::ExtractToDirectory($GoZip, $JobTools)
+$GoExe = Join-Path $JobTools 'go\bin\go.exe'
+if (-not (Test-Path -LiteralPath $GoExe -PathType Leaf)) {
+    throw "Missing extracted Go executable at $GoExe"
+}
+
+# 1b. Portable MozillaBuild (extracted without running installer or touching registry)
+$SevenZr = Join-Path $JobTools '7zr.exe'
+$SevenZInstaller = Join-Path $JobTools '7z2301-x64.exe'
+$SevenZDir = Join-Path $JobTools '7zip'
+$MozillaBuildInstaller = Join-Path $JobTools 'MozillaBuildSetup-Latest.exe'
+$MozillaBuildDir = Join-Path $JobTools 'mozilla-build'
+
+Invoke-Checked 'curl.exe' @('-fsSL', '--retry', '3', '-o', $SevenZr, 'https://www.7-zip.org/a/7zr.exe')
+Invoke-Checked 'curl.exe' @('-fsSL', '--retry', '3', '-o', $SevenZInstaller, 'https://www.7-zip.org/a/7z2301-x64.exe')
+Invoke-Checked $SevenZr @('x', '-y', "-o$SevenZDir", $SevenZInstaller)
+$SevenZ = Join-Path $SevenZDir '7z.exe'
+if (-not (Test-Path -LiteralPath $SevenZ -PathType Leaf)) {
+    throw "Missing extracted 7z.exe at $SevenZ"
+}
+
+Invoke-Checked 'curl.exe' @('-fsSL', '--retry', '3', '-o', $MozillaBuildInstaller, 'https://ftp.mozilla.org/pub/mozilla/libraries/win32/MozillaBuildSetup-Latest.exe')
+Invoke-Checked $SevenZ @('x', '-y', "-o$MozillaBuildDir", $MozillaBuildInstaller)
+
+$VersionFile = Join-Path $MozillaBuildDir 'VERSION'
+if (-not (Test-Path -LiteralPath $VersionFile -PathType Leaf)) {
+    Set-Content -LiteralPath $VersionFile -Value '4.1' -Encoding ASCII
+}
+$BashExe = Join-Path $MozillaBuildDir 'msys2\usr\bin\bash.exe'
+$ShExe = Join-Path $MozillaBuildDir 'msys2\usr\bin\sh.exe'
+if (-not (Test-Path -LiteralPath $BashExe -PathType Leaf)) {
+    throw "Missing MozillaBuild bash.exe at $BashExe"
+}
+
+$env:MOZILLABUILD = $MozillaBuildDir
+$env:CONFIG_SHELL = ($ShExe -replace '\\', '/')
+$env:MSYSTEM = 'MINGW64'
+$env:CHERE_INVOKING = '1'
+$env:MSYS2_PATH_TYPE = 'inherit'
+
+# 1c. Select Python 3.12 (MozillaBuild's bundled python3 if 3.12, else job-scoped uv Python 3.12)
+$Py312 = $null
+$MbPython = Join-Path $MozillaBuildDir 'python3\python.exe'
+if (Test-Path -LiteralPath $MbPython -PathType Leaf) {
+    $ver = (& $MbPython -c 'import sys; print(f"{sys.version_info[0]}.{sys.version_info[1]}")').Trim()
+    if ($ver -eq '3.12') {
+        $Py312 = $MbPython
+    }
+}
+if (-not $Py312) {
+    $UvZip = Join-Path $JobTools 'uv-x86_64-pc-windows-msvc.zip'
+    $UvDir = Join-Path $JobTools 'uv'
+    Invoke-Checked 'curl.exe' @('-fsSL', '--retry', '3', '-o', $UvZip, 'https://github.com/astral-sh/uv/releases/latest/download/uv-x86_64-pc-windows-msvc.zip')
+    [IO.Compression.ZipFile]::ExtractToDirectory($UvZip, $UvDir)
+    $UvExe = (Get-ChildItem -LiteralPath $UvDir -Recurse -Filter 'uv.exe' | Select-Object -First 1).FullName
+    if (-not $UvExe) {
+        throw "Missing uv.exe after extracting $UvZip"
+    }
+    Invoke-Checked $UvExe @('python', 'install', '3.12')
+    $Py312 = (& $UvExe python find --managed-python 3.12).Trim()
+}
+$env:STRATACAT_PYTHON = ($Py312 -replace '\\', '/')
+
+# 1d. Detect host Visual Studio / Windows SDK (if present) so configure skips private vs bootstrap
+if (-not $env:VC_PATH) {
+    $vsRoots = @()
+    $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+    if (Test-Path -LiteralPath $vswhere -PathType Leaf) {
+        $found = & $vswhere -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+        if ($found) { $vsRoots += $found }
+    }
+    if (Test-Path -LiteralPath 'C:\SHADOWFRAG-BuildTools2022' -PathType Container) {
+        $vsRoots += 'C:\SHADOWFRAG-BuildTools2022'
+    }
+    foreach ($root in $vsRoots) {
+        $msvcRoot = Join-Path $root 'VC\Tools\MSVC'
+        if (Test-Path -LiteralPath $msvcRoot -PathType Container) {
+            $latestVc = Get-ChildItem -LiteralPath $msvcRoot -Directory | Sort-Object Name -Descending | Select-Object -First 1
+            if ($latestVc) {
+                $env:VC_PATH = $latestVc.FullName
+                break
+            }
+        }
+    }
+}
+if (-not $env:WINDOWSSDKDIR) {
+    $sdk10 = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10'
+    if (Test-Path -LiteralPath (Join-Path $sdk10 'Include') -PathType Container) {
+        $env:WINDOWSSDKDIR = $sdk10
+    }
+}
+
+$extraPaths = @(
+    (Join-Path $JobTools 'go\bin'),
+    (Join-Path $MozillaBuildDir 'msys2\usr\bin'),
+    (Join-Path $MozillaBuildDir 'bin')
+)
+$userCargo = Join-Path $env:USERPROFILE '.cargo\bin'
+if (Test-Path -LiteralPath $userCargo -PathType Container) {
+    $extraPaths += $userCargo
+}
+$env:PATH = (($extraPaths -join ';') + ';' + $env:PATH)
+
+Write-Host "Host:   $([System.Environment]::OSVersion.VersionString)"
+Write-Host "Python: $(& $Py312 --version)"
+Write-Host "Go:     $(& $GoExe version)"
+Write-Host "Rust:   $(rustc --version)"
+Write-Host "Cargo:  $(cargo --version)"
+Write-Host "VC_PATH=$env:VC_PATH"
+Write-Host "WINDOWSSDKDIR=$env:WINDOWSSDKDIR"
+
+Write-Host "=== [2/6] Running native Windows x64 Go test suites ==="
+Invoke-Checked $GoExe @('test', '-C', (Join-Path $RepoDir 'tools\vpn-bridge'), '-count=1', './...')
+Invoke-Checked $GoExe @('test', '-C', (Join-Path $RepoDir 'tools\agent-mcp'), '-count=1', './...')
+
+Write-Host "=== [3/6] Fetching Firefox ESR 153 + XPIs, applying patches, building & mach package ==="
+$RepoPosix = ($RepoDir -replace '\\', '/')
+$BuildScript = @"
+set -euo pipefail
+cd "$RepoPosix"
+./scripts/fetch-upstream.sh
+./scripts/apply-patches.sh
+STRATACAT_ENABLE_BOOTSTRAP=1 STRATACAT_DISABLE_TESTS=1 ./scripts/build.sh
+(
+  source ./scripts/common.sh
+  enter_source
+  STRATACAT_ENABLE_BOOTSTRAP=1 STRATACAT_DISABLE_TESTS=1 run_mach package
+)
+"@
+Invoke-Checked $BashExe @('-lc', $BuildScript)
+
+Write-Host "=== [4/6] Packaging Windows x64 ZIP via scripts/package-windows.ps1 ==="
+& (Join-Path $RepoDir 'scripts\package-windows.ps1')
+$ZipPath = Join-Path $RepoDir 'dist\stratacat-1.0-windows-x86_64.zip'
+if (-not (Test-Path -LiteralPath $ZipPath -PathType Leaf)) {
+    throw "Expected packaged ZIP at $ZipPath"
+}
+
+Write-Host "=== [5/6] Extracting ZIP and running native Windows x64 runtime verification ==="
+$VerifyRoot = Join-Path $JobTools 'verify-app'
+if (Test-Path -LiteralPath $VerifyRoot) {
+    Remove-Item -LiteralPath $VerifyRoot -Recurse -Force
+}
+[IO.Compression.ZipFile]::ExtractToDirectory($ZipPath, $VerifyRoot)
+$VerifyAppDir = Join-Path $VerifyRoot 'stratacat'
+$ReportPath = Join-Path $ArtifactsDir 'windows-x64-runtime-report.json'
+Invoke-Checked $Py312 @((Join-Path $RepoDir 'scripts\verify-native-runtime.py'), $VerifyAppDir, $ReportPath)
+
+# Confirm zero lingering browser or VPN bridge helper processes remain from the test bundle
+$escapedPrefix = [regex]::Escape($VerifyAppDir)
+$stray = Get-CimInstance Win32_Process | Where-Object {
+    $_.ExecutablePath -and ($_.ExecutablePath -match "^$escapedPrefix")
+}
+if ($stray) {
+    $names = ($stray | ForEach-Object { "$($_.Name)($($_.ProcessId))" }) -join ', '
+    throw "Orphan Stratacat processes remained after clean shutdown: $names"
+}
+
+Write-Host "=== [6/6] Exporting verified Windows x64 artifacts to $ArtifactsDir ==="
+Copy-Item -LiteralPath $ZipPath -Destination $ArtifactsDir -Force
+Copy-Item -LiteralPath (Join-Path $RepoDir 'dist\SHA256SUMS') -Destination $ArtifactsDir -Force
+Get-ChildItem -LiteralPath $ArtifactsDir | Format-Table Name, Length

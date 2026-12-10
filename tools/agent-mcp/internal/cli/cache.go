@@ -39,7 +39,7 @@ func (o *options) useCachedSession() error {
 		if err != nil {
 			return err
 		}
-		if target.SocketPath != cached.Socket {
+		if target.Address() != cached.Socket {
 			return nil
 		}
 	}
@@ -100,7 +100,8 @@ func readSession(dir string) (cachedSession, error) {
 		return cached, err
 	}
 	if len(data) > maxSize || json.Unmarshal(data, &cached) != nil ||
-		cached.ID == "" || cached.Token == "" || !filepath.IsAbs(cached.Socket) {
+		cached.ID == "" || cached.Token == "" ||
+		(!filepath.IsAbs(cached.Socket) && !client.IsLoopbackEndpoint(cached.Socket)) {
 		return cachedSession{}, errors.New("invalid cached session handle")
 	}
 	return cached, nil

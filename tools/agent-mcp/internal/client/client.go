@@ -48,15 +48,36 @@ func Connect(ctx context.Context, target Target, sessionToken string) (*Client, 
 	if token == "" {
 		return nil, errors.New("no agent auth token found; use discovery or --token")
 	}
-	conn, err := (&net.Dialer{}).DialContext(ctx, "unix", d.SocketPath)
+	return connectDiscovery(ctx, d, token)
+}
+
+func connectDiscovery(ctx context.Context, d Discovery, token string) (*Client, error) {
+	conn, err := d.dial(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("connect to Stratacat agent: %w", err)
 	}
-	if err := verifyPeer(conn.(*net.UnixConn), d.PID); err != nil {
-		conn.Close()
+	return authenticate(ctx, conn, token)
+}
+
+func (d Discovery) dial(ctx context.Context) (net.Conn, error) {
+	network := "unix"
+	if d.Transport == "tcp" {
+		if !IsLoopbackEndpoint(d.Endpoint) {
+			return nil, errors.New("agent TCP endpoint must use IPv4 loopback")
+		}
+		network = "tcp4"
+	}
+	conn, err := (&net.Dialer{}).DialContext(ctx, network, d.Address())
+	if err != nil {
 		return nil, err
 	}
-	return authenticate(ctx, conn, token)
+	if network == "unix" {
+		if err := verifyPeer(conn.(*net.UnixConn), d.PID); err != nil {
+			conn.Close()
+			return nil, err
+		}
+	}
+	return conn, nil
 }
 
 func authenticate(ctx context.Context, conn net.Conn, token string) (*Client, error) {

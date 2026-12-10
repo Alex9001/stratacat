@@ -141,6 +141,20 @@ export async function readBridgePort(stdout) {
   return port;
 }
 
+async function stopBridge(proc) {
+  // EOF starts cleanup in the Windows bridge or the Unix watchdog.
+  proc.stdin.close().catch(() => {});
+  // The bridge allows five seconds for the server and fifteen for tunnels.
+  const timeout = setTimeout(() => {
+    proc.kill().catch(() => {});
+  }, 21000);
+  try {
+    await proc.wait();
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
 async function launchBridge() {
   const token =
     Services.uuid.generateUUID().toString() +
@@ -161,7 +175,7 @@ async function launchBridge() {
     command: unix ? "/bin/sh" : binary.path,
     arguments: unix
       ? ["-c", watchParent, "stratacat-vpn-bridge", binary.path, ...args]
-      : args,
+      : [...args, "-parent-eof"],
     environmentAppend: true,
     environment: {
       STRATACAT_VPN_BRIDGE_TOKEN: token,
@@ -190,12 +204,17 @@ async function launchBridge() {
     }
     BrandCatalog.notifyListeners("status");
   });
-  const timeout = setTimeout(() => proc.kill(), 10000);
+  let timeout;
   try {
-    const port = await readBridgePort(proc.stdout);
+    const port = await Promise.race([
+      readBridgePort(proc.stdout),
+      new Promise((_, reject) => {
+        timeout = setTimeout(() => reject(new Error("VPN bridge startup timed out")), 10000);
+      }),
+    ]);
     return { base: "http://127.0.0.1:" + port, token };
   } catch (error) {
-    await proc.kill();
+    await stopBridge(proc);
     throw error;
   } finally {
     clearTimeout(timeout);
@@ -845,7 +864,7 @@ export const BrandTunnelManager = {
     const proc = child;
     child = bridge = null;
     if (proc) {
-      await proc.kill(20000);
+      await stopBridge(proc);
     }
     tunnels.clear();
     activeRequests.clear();

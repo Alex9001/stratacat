@@ -11,33 +11,25 @@ import (
 
 func defaultDiscoveryDir() string {
 	base, err := os.UserCacheDir()
-	if err != nil {
+	if err != nil || !filepath.IsAbs(base) {
 		return ""
 	}
 	return filepath.Join(base, "bb")
 }
 
 func openDiscovery(path string) (*os.File, error) {
-	before, err := os.Lstat(path)
+	// Open the leaf itself if it is a reparse point so Stat can reject it.
+	name, err := syscall.UTF16PtrFromString(path)
 	if err != nil {
 		return nil, err
 	}
-	if !validDiscoveryFile(before) {
-		return nil, fmt.Errorf("discovery record must be a regular file: %s", path)
-	}
-	f, err := os.Open(path)
+	handle, err := syscall.CreateFile(name, syscall.GENERIC_READ,
+		syscall.FILE_SHARE_READ|syscall.FILE_SHARE_WRITE|syscall.FILE_SHARE_DELETE, nil,
+		syscall.OPEN_EXISTING, syscall.FILE_FLAG_OPEN_REPARSE_POINT, 0)
 	if err != nil {
 		return nil, err
 	}
-	after, err := f.Stat()
-	if err == nil && (!validDiscoveryFile(after) || !os.SameFile(before, after)) {
-		err = fmt.Errorf("discovery record changed while opening: %s", path)
-	}
-	if err != nil {
-		f.Close()
-		return nil, err
-	}
-	return f, nil
+	return os.NewFile(uintptr(handle), path), nil
 }
 
 func validDiscoveryFile(info os.FileInfo) bool {
@@ -45,11 +37,22 @@ func validDiscoveryFile(info os.FileInfo) bool {
 }
 
 func checkDiscoveryPID(pid int) error {
-	process, err := os.FindProcess(pid)
+	if uint64(pid) > uint64(^uint32(0)) {
+		return fmt.Errorf("invalid Windows process ID: %d", pid)
+	}
+	process, err := syscall.OpenProcess(syscall.SYNCHRONIZE, false, uint32(pid))
 	if err != nil {
 		return err
 	}
-	return process.Release()
+	defer syscall.CloseHandle(process)
+	status, err := syscall.WaitForSingleObject(process, 0)
+	if err != nil {
+		return err
+	}
+	if status != syscall.WAIT_TIMEOUT {
+		return fmt.Errorf("process %d has exited", pid)
+	}
+	return nil
 }
 
 func verifyPrivateDir(path string) error {

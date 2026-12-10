@@ -88,13 +88,14 @@ function safeUint(value, fallback = 0) {
  * terminating NUL, so every pathname used here must fit in 103 UTF-8 bytes.
  * The caller supplied runtime directory is preferred, but the conservative
  * 28-byte leaf budget from the protocol is enforced before the socket is
- * created. If it does not fit, the short per-user /tmp fallback is used.
+ * created. If it does not fit, a short per-user temporary directory is used.
  */
 export function computeAgentSocketLayout({
   runtimeDir = "",
   uid = 0,
   profileHash = "",
   pid = 0,
+  platform = "",
 } = {}) {
   const numericUid = safeUint(uid, 0);
   const numericPid = safeUint(pid, 0);
@@ -104,7 +105,7 @@ export function computeAgentSocketLayout({
   const absoluteRuntime = typeof runtimeDir === "string" && runtimeDir.startsWith("/");
   const preferredRuntime = stripTrailingSlashes(typeof runtimeDir === "string" ? runtimeDir : "/");
   const preferredDirectory = joinPosix(preferredRuntime, "bb");
-  const fallbackDirectory = `/tmp/bb-${numericUid}`;
+  const fallbackDirectory = `${platform === "Darwin" ? "/private/tmp" : "/tmp"}/bb-${numericUid}`;
 
   let directory = preferredDirectory;
   let usedFallback = false;

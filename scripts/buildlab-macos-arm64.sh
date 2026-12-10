@@ -1,0 +1,107 @@
+#!/usr/bin/env bash
+# Build, package, and natively runtime-verify Stratacat for macOS ARM64 inside a
+# disposable BuildLab job directory without modifying the host environment.
+set -euo pipefail
+
+REPO_DIR=$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
+JOB_TOOLS="$REPO_DIR/.job-tools"
+ARTIFACTS_DIR="${BUILDLAB_ARTIFACTS:-$REPO_DIR/dist}"
+
+mkdir -p "$JOB_TOOLS/bin" "$JOB_TOOLS/uv-stage" "$ARTIFACTS_DIR"
+
+export MOZBUILD_STATE_PATH="$JOB_TOOLS/mozbuild"
+export RUSTUP_HOME="$JOB_TOOLS/rustup"
+export CARGO_HOME="$JOB_TOOLS/cargo"
+export UV_CACHE_DIR="$JOB_TOOLS/uv-cache"
+export UV_PYTHON_INSTALL_DIR="$JOB_TOOLS/uv-python"
+export GOROOT="$JOB_TOOLS/go"
+export GOPATH="$JOB_TOOLS/gopath"
+export GOCACHE="$JOB_TOOLS/gocache"
+export GOMODCACHE="$JOB_TOOLS/gomodcache"
+export XDG_CACHE_HOME="$JOB_TOOLS/xdg-cache"
+export XDG_CONFIG_HOME="$JOB_TOOLS/xdg-config"
+export XDG_DATA_HOME="$JOB_TOOLS/xdg-data"
+
+echo "=== [1/6] Staging job-scoped macOS ARM64 toolchain in $JOB_TOOLS ==="
+curl -fsSL --retry 3 https://github.com/astral-sh/uv/releases/latest/download/uv-aarch64-apple-darwin.tar.gz \
+  | tar -xz -C "$JOB_TOOLS/uv-stage"
+UV_BIN=$(find "$JOB_TOOLS/uv-stage" -maxdepth 3 -name uv -type f | head -n 1)
+[[ -n "$UV_BIN" ]] || { echo "Failed to locate extracted uv binary" >&2; exit 1; }
+install -m755 "$UV_BIN" "$JOB_TOOLS/bin/uv"
+
+curl -fsSL --retry 3 https://dl.google.com/go/go1.27.5.darwin-arm64.tar.gz \
+  | tar -xz -C "$JOB_TOOLS"
+
+export PATH="$JOB_TOOLS/go/bin:$JOB_TOOLS/cargo/bin:$JOB_TOOLS/bin:$PATH"
+
+curl -fsSL --retry 3 https://sh.rustup.rs \
+  | sh -s -- -y --no-modify-path --profile minimal --default-toolchain stable
+
+"$JOB_TOOLS/bin/uv" python install 3.12
+STRATACAT_PYTHON=$("$JOB_TOOLS/bin/uv" python find --managed-python 3.12)
+export STRATACAT_PYTHON
+
+echo "Host: $(uname -a)"
+echo "SDK:  $(xcrun --show-sdk-path) ($(xcrun --show-sdk-version))"
+echo "Clang: $(clang --version | head -n 1)"
+echo "Python: $("$STRATACAT_PYTHON" --version)"
+echo "Go:     $(go version)"
+echo "Rust:   $(rustc --version)"
+echo "Cargo:  $(cargo --version)"
+
+echo "=== [2/6] Running native macOS ARM64 Go test suites (-race) ==="
+go test -C "$REPO_DIR/tools/vpn-bridge" -count=1 -race ./...
+go test -C "$REPO_DIR/tools/agent-mcp" -count=1 -race ./...
+
+echo "=== [3/6] Fetching Firefox ESR 153 + XPIs and applying Stratacat patches ==="
+cd "$REPO_DIR"
+./scripts/fetch-upstream.sh
+./scripts/apply-patches.sh
+
+echo "=== [4/6] Building and packaging Stratacat for macOS ARM64 ==="
+STRATACAT_ENABLE_BOOTSTRAP=1 STRATACAT_DISABLE_TESTS=1 ./scripts/build.sh
+(
+  # shellcheck source=common.sh
+  source "$REPO_DIR/scripts/common.sh"
+  enter_source
+  STRATACAT_ENABLE_BOOTSTRAP=1 STRATACAT_DISABLE_TESTS=1 run_mach package
+)
+./scripts/package-macos.sh --arch arm64
+
+DMG="$REPO_DIR/dist/stratacat-1.0-macos-arm64.dmg"
+TARBALL="$REPO_DIR/dist/stratacat-1.0-macos-arm64.tar.gz"
+[[ -f "$DMG" && -f "$TARBALL" ]] || { echo "Expected packaged DMG and tarball in $REPO_DIR/dist" >&2; exit 1; }
+
+echo "=== [5/6] Mounting packaged DMG and running native macOS ARM64 runtime verification ==="
+MNT="$JOB_TOOLS/dmg-mount"
+VERIFY_ROOT="$JOB_TOOLS/verify-app"
+mkdir -p "$MNT" "$VERIFY_ROOT"
+cleanup_dmg() {
+  if mount | grep -Fq " on $MNT "; then
+    hdiutil detach -force "$MNT" >/dev/null 2>&1 || true
+  fi
+}
+trap cleanup_dmg EXIT
+
+hdiutil attach -nobrowse -readonly -mountpoint "$MNT" "$DMG"
+ditto "$MNT/Stratacat.app" "$VERIFY_ROOT/Stratacat.app"
+hdiutil detach "$MNT"
+
+VERIFY_APP="$VERIFY_ROOT/Stratacat.app"
+for bin in \
+  "$VERIFY_APP/Contents/MacOS/stratacat" \
+  "$VERIFY_APP/Contents/MacOS/XUL" \
+  "$VERIFY_APP/Contents/MacOS/stratacat-vpn-bridge" \
+  "$VERIFY_APP/Contents/MacOS/stratacat-agent"; do
+  [[ -f "$bin" ]] || { echo "Missing bundle binary: $bin" >&2; exit 1; }
+  lipo -verify_arch arm64 "$bin"
+done
+codesign --verify --deep --strict --verbose=2 "$VERIFY_APP"
+
+"$STRATACAT_PYTHON" "$REPO_DIR/scripts/verify-native-runtime.py" \
+  "$VERIFY_APP/Contents/MacOS" \
+  "$ARTIFACTS_DIR/macos-arm64-runtime-report.json"
+
+echo "=== [6/6] Exporting verified macOS ARM64 artifacts to $ARTIFACTS_DIR ==="
+cp -f "$DMG" "$TARBALL" "$REPO_DIR/dist/SHA256SUMS" "$ARTIFACTS_DIR/"
+ls -lh "$ARTIFACTS_DIR"

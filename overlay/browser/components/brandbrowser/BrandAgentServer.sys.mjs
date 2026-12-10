@@ -36,10 +36,8 @@ function sha256Hex(bytes) {
 }
 
 function randomToken() {
-  return (
-    Services.uuid.generateUUID().toString().replace(/[{}-]/g, "") +
-    Services.uuid.generateUUID().toString().replace(/[{}-]/g, "")
-  );
+  return Array.from(crypto.getRandomValues(new Uint8Array(32)),
+    byte => byte.toString(16).padStart(2, "0")).join("");
 }
 
 function binaryString(bytes, start, length) {
@@ -403,15 +401,30 @@ export const BrandAgentServer = {
   },
 
   async _verifyDirectory(path, uid, privateOnly) {
-    // GNU stat defaults to lstat. Check every ancestor before creating the
-    // leaf, including the sticky bit of a shared /tmp parent.
-    const stat = await this._readSystemCommand("stat", ["-c", "%u:%f", "--", path]);
-    const [owner, hexMode] = stat.split(":");
-    const mode = Number.parseInt(hexMode, 16);
+    // Both versions of stat default to lstat. Check every ancestor, including
+    // the sticky bit of a shared temporary directory.
+    const darwin = Services.appinfo.OS === "Darwin";
+    const stat = await this._readSystemCommand("stat",
+      darwin ? ["-f", "%u:%Mp%Lp", "--", path] : ["-c", "%u:%f", "--", path]);
+    const [owner, rawMode] = stat.split(":");
+    let mode;
+    let directory;
+    if (darwin) {
+      // BSD stat prints the special bits and the permission bits separately.
+      if (!/^[0-7]{2,4}$/u.test(rawMode)) {
+        throw new Error(`Invalid agent socket directory mode: ${path}`);
+      }
+      mode = (Number.parseInt(rawMode[0], 8) << 9) | Number.parseInt(rawMode.slice(1), 8);
+      const file = new FileUtils.File(path);
+      directory = !file.isSymlink() && file.isDirectory();
+    } else {
+      mode = Number.parseInt(rawMode, 16);
+      directory = (mode & 0o170000) === 0o040000;
+    }
     const privateDirectory = Number(owner) === uid && (mode & 0o7777) === 0o700;
     const safeParent = (Number(owner) === uid || owner === "0") &&
       (!(mode & 0o022) || (owner === "0" && (mode & 0o1000)));
-    if ((mode & 0o170000) !== 0o040000 || !(privateOnly ? privateDirectory : safeParent)) {
+    if (!directory || !(privateOnly ? privateDirectory : safeParent)) {
       throw new Error(`Unsafe agent socket directory: ${path}`);
     }
   },
@@ -431,7 +444,7 @@ export const BrandAgentServer = {
     await this._verifyDirectory(directory, uid, true);
   },
 
-  async _publishDiscovery(layout, startedAt) {
+  async _publishDiscovery(layout, startedAt, endpoint) {
     const discovery = {
       version: 1,
       pid: layout.pid,
@@ -441,6 +454,11 @@ export const BrandAgentServer = {
       auth_token: this.authToken,
       started_at: startedAt,
     };
+    if (endpoint) {
+      discovery.transport = "tcp";
+      discovery.endpoint = endpoint;
+      discovery.profile_dir = PathUtils.profileDir;
+    }
     const temp = await IOUtils.createUniqueFile(
       layout.directory,
       `.${layout.discoveryName}.`,
@@ -460,65 +478,94 @@ export const BrandAgentServer = {
       return;
     }
     await BrandAgentManager.init();
-    const runtimeDir = Services.env.get("XDG_RUNTIME_DIR") || "";
-    const uidText = await this._readSystemCommand("id", ["-u"]);
-    const uid = Number(uidText);
-    if (!/^\d+$/u.test(uidText) || !Number.isSafeInteger(uid)) {
-      throw new Error("Invalid effective uid");
-    }
+    const platform = Services.appinfo.OS;
     const pid = numberOrZero(Services.appinfo.processID);
     const profileHash = this._profileHash();
-    const layout = computeAgentSocketLayout({ runtimeDir, uid, profileHash, pid });
-    await this._ensurePrivateDirectory(layout);
-    try {
-      await IOUtils.remove(layout.socketPath);
-    } catch (ex) {}
+    let layout;
+    if (platform === "WINNT") {
+      const localAppData = Services.env.get("LOCALAPPDATA");
+      if (!PathUtils.isAbsolute(localAppData)) {
+        throw new Error("Invalid LOCALAPPDATA directory");
+      }
+      const directory = PathUtils.join(localAppData, "bb");
+      const discoveryName = `${profileHash.slice(0, 8)}-${pid}.json`;
+      layout = {
+        directory, discoveryName, pid, profileHash, socketPath: "",
+        discoveryPath: PathUtils.join(directory, discoveryName),
+      };
+      await IOUtils.makeDirectory(directory, { createAncestors: false });
+      const file = new FileUtils.File(directory);
+      if (file.isSymlink() || !file.isDirectory()) {
+        throw new Error(`Unsafe agent discovery directory: ${directory}`);
+      }
+    } else {
+      const runtimeDir = Services.env.get("XDG_RUNTIME_DIR") || "";
+      const uidText = await this._readSystemCommand("id", ["-u"]);
+      const uid = Number(uidText);
+      if (!/^\d+$/u.test(uidText) || !Number.isSafeInteger(uid)) {
+        throw new Error("Invalid effective uid");
+      }
+      layout = computeAgentSocketLayout({ runtimeDir, uid, profileHash, pid, platform });
+      await this._ensurePrivateDirectory(layout);
+      await IOUtils.remove(layout.socketPath, { ignoreAbsent: true });
+    }
 
-    this.authToken = randomToken();
     const socket = Cc["@mozilla.org/network/server-socket;1"].createInstance(Ci.nsIServerSocket);
-    const socketFile = new FileUtils.File(layout.socketPath);
-    // The directory is created and chmodded before this bind, closing the
-    // otherwise vulnerable bind-before-chmod window.
-    socket.initWithFilename(socketFile, 0o600, 16);
     this._listening = socket;
-    this._socketFile = layout.socketPath;
+    this._socketFile = layout.socketPath || null;
+    let endpoint;
     try {
-      await this._publishDiscovery(layout, Date.now());
+      this.authToken = randomToken();
+      if (platform === "WINNT") {
+        socket.init(0, true, -1);
+        endpoint = `127.0.0.1:${socket.port}`;
+      } else {
+        // The private directory protects the socket during bind and chmod.
+        socket.initWithFilename(new FileUtils.File(layout.socketPath), 0o600, 16);
+      }
+      await this._publishDiscovery(layout, Date.now(), endpoint);
       socket.asyncListen(this);
     } catch (ex) {
-      await this._stop();
+      try {
+        await this._stop();
+      } catch (cleanupError) {
+        console.error("BrandAgentServer: failed to clean up listener startup", cleanupError);
+      }
       throw ex;
     }
-    console.info(`BrandAgentServer: listening on ${layout.socketPath}`);
+    console.info(`BrandAgentServer: listening on ${endpoint ?? layout.socketPath}`);
   },
 
   async _stop() {
     const socket = this._listening;
     this._listening = null;
-    if (socket) {
-      try {
-        socket.close();
-      } catch (ex) {}
-    }
-    for (const client of Array.from(this._clients)) {
-      client.close();
-    }
-    this._clients.clear();
-    if (socket) {
-      await BrandAgentManager.stopAllSessions();
-    }
-    const socketPath = this._socketFile;
-    const discoveryPath = this._discoveryFile;
-    this._socketFile = null;
-    this._discoveryFile = null;
     this.authToken = "";
-    for (const path of [socketPath, discoveryPath]) {
-      if (!path) {
-        continue;
+    try {
+      if (socket) {
+        try {
+          socket.close();
+        } catch (ex) {}
       }
-      try {
-        await IOUtils.remove(path);
-      } catch (ex) {}
+      for (const client of this._clients) {
+        client.close();
+      }
+      this._clients.clear();
+      if (socket) {
+        await BrandAgentManager.stopAllSessions();
+      }
+    } finally {
+      const paths = [this._socketFile, this._discoveryFile];
+      this._socketFile = null;
+      this._discoveryFile = null;
+      for (const path of paths) {
+        if (path) {
+          try {
+            await IOUtils.remove(path, { ignoreAbsent: true });
+          } catch (ex) {
+            console.error(`BrandAgentServer: failed to remove ${path}`, ex);
+          }
+        }
+      }
     }
   },
 

@@ -9,6 +9,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -263,7 +264,8 @@ func (m *Manager) startLocked(ctx context.Context, req StartTunnelRequest, creat
 			delete(m.tunnels, req.ID)
 			return Tunnel{}, startErr
 		}
-		managed.info.Permanent = errors.Is(startErr, openvpn.ErrPrerequisite)
+		managed.info.Permanent = errors.Is(startErr, openvpn.ErrPrerequisite) ||
+			errors.Is(startErr, openvpn.ErrUnsupportedPlatform)
 		managed.info.State = "failed"
 		managed.info.Error = startErr.Error()
 		managed.info.ReasonCode = reasonCode(startErr)
@@ -328,6 +330,9 @@ func (m *Manager) startOpenVPNLocked(ctx context.Context, req StartTunnelRequest
 	cfg, err := m.parseOpenVPN(req.Config, req.AllowDangerous)
 	if err != nil {
 		return err
+	}
+	if runtime.GOOS != "linux" {
+		return openvpn.ErrUnsupportedPlatform
 	}
 	path := filepath.Join(m.cfg.WorkDir, req.ID+".ovpn")
 	var entropy [42]byte
@@ -540,6 +545,8 @@ func reasonCode(err error) string {
 		return "split_tunnel_rejected"
 	case errors.Is(err, ErrInvalidRequest):
 		return "config_invalid"
+	case errors.Is(err, openvpn.ErrUnsupportedPlatform):
+		return openvpn.ReasonUnsupportedPlatform
 	case errors.Is(err, openvpn.ErrPrerequisite):
 		return "ovpn_privilege_missing"
 	default:

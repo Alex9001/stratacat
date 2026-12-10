@@ -6,12 +6,17 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"syscall"
 )
 
 func defaultDiscoveryDir() string {
-	return filepath.Join("/tmp", "bb-"+strconv.Itoa(os.Getuid()))
+	base := "/tmp"
+	if runtime.GOOS == "darwin" {
+		base = "/private/tmp"
+	}
+	return filepath.Join(base, "bb-"+strconv.Itoa(os.Getuid()))
 }
 
 func openDiscovery(path string) (*os.File, error) {

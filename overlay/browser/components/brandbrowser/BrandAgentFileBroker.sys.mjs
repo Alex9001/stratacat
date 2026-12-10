@@ -242,7 +242,8 @@ export const BrandAgentFileBroker = {
     const root = this.stagingRoot;
     await IOUtils.makeDirectory(root, { permissions: 0o700 });
     const directory = new FileUtils.File(root);
-    if (directory.isSymlink() || !directory.isDirectory() || (directory.permissions & 0o777) !== 0o700) {
+    if (directory.isSymlink() || !directory.isDirectory() ||
+        (Services.appinfo.OS !== "WINNT" && (directory.permissions & 0o777) !== 0o700)) {
       throw new Error("Invalid private staging root");
     }
     for (const path of await IOUtils.getChildren(root)) {
@@ -354,7 +355,7 @@ export const BrandAgentFileBroker = {
       const canonical = file.clone();
       canonical.normalize();
       if (!file.isFile() || file.isSymlink() || canonical.path !== stagedPath ||
-          (file.permissions & 0o777) !== 0o600) {
+          (Services.appinfo.OS !== "WINNT" && (file.permissions & 0o777) !== 0o600)) {
         throw new Error("Invalid staged file");
       }
       return {
@@ -488,11 +489,12 @@ export const BrandAgentFileBroker = {
     if (!Array.isArray(paths) || !paths.length) {
       return false;
     }
+    const windows = Services.appinfo.OS === "WINNT";
     return paths.every((path) => {
-      if (typeof path != "string" || !path.startsWith("/")) {
+      if (typeof path != "string" || !(windows ? PathUtils.isAbsolute(path) : path.startsWith("/"))) {
         return false;
       }
-      if (sessionRoot && !path.startsWith(sessionRoot + "/")) {
+      if (sessionRoot && !path.startsWith(sessionRoot + (windows ? "\\" : "/"))) {
         return false;
       }
       return !/[\r\n\0]/u.test(path);

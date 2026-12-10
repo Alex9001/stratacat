@@ -31,16 +31,106 @@ archive="$build_dir/downloads/$UPSTREAM_TARBALL"
 ublock_xpi="$build_dir/downloads/$UBLOCK_ORIGIN_XPI"
 localcdn_xpi="$build_dir/downloads/$LOCALCDN_XPI"
 
+shell_path() {
+    if command -v cygpath >/dev/null; then
+        cygpath -u -- "${1%$'\r'}"
+    else
+        printf '%s\n' "$1"
+    fi
+}
+
+mach_path() {
+    if [[ -z ${1:-} ]]; then
+        printf '\n'
+    elif command -v cygpath >/dev/null; then
+        cygpath -m -- "${1%$'\r'}"
+    else
+        printf '%s\n' "$1"
+    fi
+}
+
+mozillabuild_python() {
+    if [[ -n ${MOZILLABUILD:-} ]]; then
+        shell_path "${MOZILLABUILD%/}/python3/python.exe"
+    fi
+}
+
+find_mach_python() {
+    local python managed_python configured_python=
+    if [[ -n ${STRATACAT_PYTHON:-} ]]; then
+        configured_python=$(shell_path "$STRATACAT_PYTHON") || return
+    fi
+    for python in "$configured_python" python3.12; do
+        if [[ -n "$python" ]] && is_python_312 "$python"; then
+            printf '%s\n' "$python"
+            return
+        fi
+    done
+    if command -v uv >/dev/null && managed_python=$(uv python find --managed-python 3.12 2>/dev/null); then
+        shell_path "$managed_python"
+        return
+    fi
+    for python in "$(mozillabuild_python)" python3 python; do
+        if [[ -n "$python" ]] && is_python_312 "$python"; then
+            printf '%s\n' "$python"
+            return
+        fi
+    done
+    return 1
+}
+
+is_python_312() {
+    "$1" -c 'import sys; sys.exit(sys.version_info[:2] != (3, 12))' >/dev/null 2>&1
+}
+
+portable_python() {
+    local python
+    for python in python3 python3.12 "$(mozillabuild_python)" python; do
+        if [[ -n "$python" ]] && "$python" -c 'import sys; sys.exit(sys.version_info[0] != 3)' >/dev/null 2>&1; then
+            "$python" "$@"
+            return
+        fi
+    done
+    python=$(find_mach_python) || die "Install Python 3 or set STRATACAT_PYTHON to Python 3.12."
+    "$python" "$@"
+}
+
+sha256_digest() {
+    local result
+    if command -v sha256sum >/dev/null; then
+        result=$(sha256sum -b) || return
+    elif command -v shasum >/dev/null; then
+        result=$(shasum -a 256 -b) || return
+    else
+        result=$(portable_python -c '
+import hashlib
+import sys
+
+digest = hashlib.sha256()
+for block in iter(lambda: sys.stdin.buffer.read(1024 * 1024), b""):
+    digest.update(block)
+print(digest.hexdigest())
+') || return
+    fi
+    result=${result%$'\r'}
+    printf '%s\n' "${result%% *}"
+}
+
+verify_sha256() {
+    local actual
+    actual=$(sha256_digest < "$2") && [[ "$actual" == "$1" ]]
+}
+
 verify_archive() {
-    printf '%s  %s\n' "$UPSTREAM_SHA256" "$1" | sha256sum --check --status
+    verify_sha256 "$UPSTREAM_SHA256" "$1"
 }
 
 verify_ublock_xpi() {
-    printf '%s  %s\n' "$UBLOCK_ORIGIN_SHA256" "$1" | sha256sum --check --status
+    verify_sha256 "$UBLOCK_ORIGIN_SHA256" "$1"
 }
 
 verify_localcdn_xpi() {
-    printf '%s  %s\n' "$LOCALCDN_SHA256" "$1" | sha256sum --check --status
+    verify_sha256 "$LOCALCDN_SHA256" "$1"
 }
 
 ensure_xpi() (
@@ -56,7 +146,8 @@ ensure_xpi() (
     curl --fail --location --silent --show-error --retry 3 --output "$download" "$url" ||
         die "Failed to download $filename"
     "$verify" "$download" || die "SHA-256 mismatch for $filename"
-    mv -fT -- "$download" "$xpi"
+    [[ ! -d "$xpi" ]] || die "Expected a file at $xpi"
+    mv -f -- "$download" "$xpi"
 )
 
 ensure_ublock_xpi() {
@@ -68,15 +159,75 @@ ensure_localcdn_xpi() {
 }
 
 hash_overlay_entries() {
-    local entry
-    find overlay -print0 | LC_ALL=C sort -z | while IFS= read -r -d '' entry; do
-        LC_ALL=C stat --printf '%n\0%F\0%a\0' -- "$entry" || return 1
-        if [[ -L "$entry" ]]; then
-            readlink -z -- "$entry" || return 1
-        elif [[ -f "$entry" ]]; then
-            sha256sum < "$entry" || return 1
+    portable_python - <<'PY'
+import hashlib
+import os
+from pathlib import Path
+import stat
+import sys
+
+def raise_walk_error(error):
+    raise error
+
+root = Path("overlay")
+paths = [root]
+for directory, dirs, files in os.walk(root, onerror=raise_walk_error):
+    paths.extend(Path(directory, name) for name in dirs + files)
+
+# Preserve the existing cache-key format, including bytewise path ordering.
+kinds = {
+    stat.S_IFREG: "regular file",
+    stat.S_IFDIR: "directory",
+    stat.S_IFLNK: "symbolic link",
+    stat.S_IFBLK: "block special file",
+    stat.S_IFCHR: "character special file",
+    stat.S_IFIFO: "fifo",
+    stat.S_IFSOCK: "socket",
+}
+out = sys.stdout.buffer
+for path in sorted(paths, key=lambda entry: os.fsencode(entry.as_posix())):
+    info = path.lstat()
+    mode = info.st_mode
+    kind = kinds[stat.S_IFMT(mode)]
+    if stat.S_ISREG(mode) and not info.st_size:
+        kind = "regular empty file"
+    out.write(os.fsencode(path.as_posix()) + b"\0")
+    out.write(f"{kind}\0{stat.S_IMODE(mode):o}\0".encode("ascii"))
+    if stat.S_ISLNK(mode):
+        out.write(os.fsencode(os.readlink(path)) + b"\0")
+    elif stat.S_ISREG(mode):
+        digest = hashlib.sha256()
+        with path.open("rb") as stream:
+            for block in iter(lambda: stream.read(1024 * 1024), b""):
+                digest.update(block)
+        out.write(digest.hexdigest().encode("ascii") + b"  -\n")
+PY
+}
+
+hash_patch_entries() {
+    local path digest prefix
+    for path in "$@"; do
+        digest=$(sha256_digest < "$path") || return
+        prefix=
+        if [[ "$path" == *$'\n'* || "$path" == *\\* || "$path" == *$'\r'* ]]; then
+            prefix='\'
+            path=${path//\\/\\\\}
+            path=${path//$'\n'/\\n}
+            path=${path//$'\r'/\\r}
         fi
+        printf '%s%s  %s\n' "$prefix" "$digest" "$path"
     done
+}
+
+resolve_path() {
+    local path
+    path=$(portable_python -c '
+from pathlib import Path
+import sys
+
+print(Path(sys.argv[1]).resolve(strict=sys.argv[2] == "existing").as_posix())
+' "$1" "${2:-}") || return
+    shell_path "$path"
 }
 
 select_source() {
@@ -95,38 +246,72 @@ select_source() {
 
     patch_id=$(
         CDPATH= cd -- "$repo_dir" && {
-            sha256sum -- patches/series "${patches[@]#"$repo_dir/"}" || exit 1
+            hash_patch_entries patches/series "${patches[@]#"$repo_dir/"}" || exit 1
             if [[ -e "$overlay_dir" || -L "$overlay_dir" ]]; then
                 [[ -d "$overlay_dir" && ! -L "$overlay_dir" ]] || exit 1
                 hash_overlay_entries
             fi
-        } | sha256sum
+        } | sha256_digest
     ) || die "Could not hash patch and overlay inputs"
-    pinned_root=$(realpath -m -- "$build_dir/$UPSTREAM_EXTRACTED_DIR")
+    pinned_root=$(resolve_path "$build_dir/$UPSTREAM_EXTRACTED_DIR")
     cache_root="$pinned_root"
     upstream_dir=${STRATACAT_UPSTREAM_DIR:-${BRANDBROWSER_UPSTREAM_DIR:-}}
     if [[ -n "$upstream_dir" ]]; then
-        upstream_dir=$(realpath -e -- "$upstream_dir") ||
+        upstream_dir=$(resolve_path "$upstream_dir" existing) ||
             die "Could not resolve upstream override"
-        provenance=$(printf '%s\0' "$upstream_dir" | sha256sum)
-        cache_root="$build_dir/upstream-overrides/${provenance%% *}/$UPSTREAM_EXTRACTED_DIR"
+        provenance=$(printf '%s\0' "$upstream_dir" | sha256_digest)
+        cache_root="$build_dir/upstream-overrides/$provenance/$UPSTREAM_EXTRACTED_DIR"
     fi
     local default_source="$cache_root/${UPSTREAM_SHA256:0:16}-${patch_id:0:16}"
-    source_dir=$(realpath -m -- "${STRATACAT_SRC_DIR:-${BRANDBROWSER_SRC_DIR:-$default_source}}")
+    source_dir=$(resolve_path "${STRATACAT_SRC_DIR:-${BRANDBROWSER_SRC_DIR:-$default_source}}")
     if [[ -n "$upstream_dir" && ( "$source_dir" == "$pinned_root" || "$source_dir" == "$pinned_root/"* ) ]]; then
         die "Upstream overrides cannot use the pinned upstream source cache: $source_dir"
     fi
-    obj_dir=$(realpath -m -- "${STRATACAT_OBJ_DIR:-${BRANDBROWSER_OBJ_DIR:-$source_dir/obj-brand-browser}}")
+    obj_dir=$(resolve_path "${STRATACAT_OBJ_DIR:-${BRANDBROWSER_OBJ_DIR:-$source_dir/obj-brand-browser}}")
+}
+
+hold_directory_lock() {
+    local lock_dir=$1 unused
+    # The owning shell keeps the pipe open, even if it installs its own EXIT trap.
+    IFS= read -r unused || :
+    rmdir -- "$lock_dir"
+}
+
+keep_lock_descriptor() {
+    # Bash 3.2 on macOS requires literal numbers on the left of a redirection.
+    case "$1" in
+        7) exec 7>&6 ;;
+        9) exec 9>&6 ;;
+        *) die "Unsupported lock descriptor $1" ;;
+    esac
+}
+
+acquire_lock() {
+    local lock_path=$1 fd=$2 attempts=0 lock_dir="$1.d"
+    if command -v flock >/dev/null; then
+        keep_lock_descriptor "$fd" 6>"$lock_path"
+        flock -x "$fd" || die "Could not lock $lock_path"
+    elif portable_python -c 'import fcntl' 2>/dev/null; then
+        keep_lock_descriptor "$fd" 6>"$lock_path"
+        portable_python -c 'import fcntl, sys; fcntl.flock(int(sys.argv[1]), fcntl.LOCK_EX)' "$fd" ||
+            die "Could not lock $lock_path"
+    else
+        until mkdir -- "$lock_dir" 2>/dev/null; do
+            (( attempts < 120 )) ||
+                die "Could not lock $lock_dir. Check for an active process before removing it."
+            attempts=$((attempts + 1))
+            sleep 1
+        done
+        keep_lock_descriptor "$fd" 6> >(hold_directory_lock "$lock_dir")
+    fi
 }
 
 enter_source() {
     select_source
     [[ -f "$source_dir/mach" ]] || die "Missing $source_dir/mach. Run scripts/apply-patches.sh first."
-    exec 9>"$source_dir/.mach.lock"
-    flock -x 9
+    acquire_lock "$source_dir/.mach.lock" 9
     mkdir -p -- "$(dirname -- "$obj_dir")"
-    exec 7>"$obj_dir.mach.lock"
-    flock -x 7
+    acquire_lock "$obj_dir.mach.lock" 7
     CDPATH= cd -- "$source_dir"
 }
 
@@ -137,25 +322,25 @@ require_build() {
 
 run_mach() {
     local python
-    local -x PATH="$HOME/.cargo/bin:$PATH"
-    if ! command -v ld.lld >/dev/null && [[ -x /opt/rocm/lib/llvm/bin/ld.lld ]]; then
+    local -x PATH="${HOME:+$HOME/.cargo/bin:}$PATH"
+    if [[ $(uname -s) == Linux && -x /opt/rocm/lib/llvm/bin/ld.lld ]] && ! command -v ld.lld >/dev/null; then
         PATH="/opt/rocm/lib/llvm/bin:$PATH"
     fi
 
-    if command -v python3.12 >/dev/null; then
-        python=$(command -v python3.12)
-    elif command -v uv >/dev/null; then
-        python=$(uv python find --managed-python 3.12) ||
-            die "Python 3.12 is required. Run uv python install 3.12."
-    else
-        die "Install Python 3.12 or install it with uv python install 3.12."
-    fi
-    STRATACAT_REPO_DIR="$repo_dir" BRANDBROWSER_REPO_DIR="$repo_dir" \
-    STRATACAT_SRC_DIR="$source_dir" BRANDBROWSER_SRC_DIR="$source_dir" \
-    STRATACAT_OBJ_DIR="$obj_dir" BRANDBROWSER_OBJ_DIR="$obj_dir" \
-    STRATACAT_UPSTREAM_DIR="$upstream_dir" BRANDBROWSER_UPSTREAM_DIR="$upstream_dir" \
+    python=$(find_mach_python) || die "Install Python 3.12 or run uv python install 3.12."
+    local mach_repo mach_src mach_obj mach_upstream mach_mozconfig mach_ceiling
+    mach_repo=$(mach_path "$repo_dir")
+    mach_src=$(mach_path "$source_dir")
+    mach_obj=$(mach_path "$obj_dir")
+    mach_upstream=$(mach_path "$upstream_dir")
+    mach_mozconfig=$(mach_path "${MOZCONFIG:-$repo_dir/scripts/mozconfig}")
+    mach_ceiling=$(mach_path "$(dirname -- "$source_dir")")
+    STRATACAT_REPO_DIR="$mach_repo" BRANDBROWSER_REPO_DIR="$mach_repo" \
+    STRATACAT_SRC_DIR="$mach_src" BRANDBROWSER_SRC_DIR="$mach_src" \
+    STRATACAT_OBJ_DIR="$mach_obj" BRANDBROWSER_OBJ_DIR="$mach_obj" \
+    STRATACAT_UPSTREAM_DIR="$mach_upstream" BRANDBROWSER_UPSTREAM_DIR="$mach_upstream" \
         MACH_BUILD_PYTHON_NATIVE_PACKAGE_SOURCE=none \
-        MOZCONFIG="${MOZCONFIG:-$repo_dir/scripts/mozconfig}" \
-        GIT_CEILING_DIRECTORIES="$(dirname -- "$source_dir")" \
+        MOZCONFIG="$mach_mozconfig" \
+        GIT_CEILING_DIRECTORIES="$mach_ceiling" \
         "$python" ./mach "$@" 7>&- 9>&-
 }

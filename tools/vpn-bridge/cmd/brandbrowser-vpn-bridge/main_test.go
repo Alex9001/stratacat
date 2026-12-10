@@ -1,12 +1,16 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"encoding/base64"
+	"io"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func cliTestKey(seed byte) string {
@@ -97,6 +101,52 @@ func TestCLIRejectsUnknownCommandAndMissingArgs(t *testing.T) {
 	stderr.Reset()
 	if code := run([]string{"validate"}, &stdout, &stderr); code == 0 {
 		t.Fatal("validate without arguments succeeded")
+	}
+}
+
+func TestServeControlShutsDownOnParentEOF(t *testing.T) {
+	stdin, parent, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stdin.Close()
+	defer parent.Close()
+	output, stdout := io.Pipe()
+	defer output.Close()
+	args := []string{"-parent-eof", "-workdir", t.TempDir(), "-token", "test-parent-eof-token"}
+	done := make(chan error, 1)
+	go func() {
+		err := runServeControl(args, stdin, stdout, io.Discard)
+		stdout.CloseWithError(err)
+		done <- err
+	}()
+	line, err := bufio.NewReader(output).ReadString('\n')
+	if err != nil {
+		t.Fatalf("reading control address: %v", err)
+	}
+	address, ok := strings.CutPrefix(strings.TrimSpace(line), "control address: ")
+	if !ok {
+		t.Fatalf("unexpected control output: %q", line)
+	}
+	conn, err := net.DialTimeout("tcp", address, time.Second)
+	if err != nil {
+		t.Fatalf("control server unavailable while stdin is open: %v", err)
+	}
+	conn.Close()
+	if err := parent.Close(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("parent EOF shutdown failed: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("control server did not shut down after parent EOF")
+	}
+	if conn, err := net.DialTimeout("tcp", address, time.Second); err == nil {
+		conn.Close()
+		t.Fatal("control listener still accepts connections after shutdown")
 	}
 }
 

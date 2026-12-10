@@ -3,6 +3,7 @@ import { BrandCatalog } from "resource:///modules/brandbrowser/BrandCatalog.sys.
 import {
   detectCrossBrandFile,
   resolvePickerDirectory,
+  toNativePath,
 } from "resource:///modules/brandbrowser/core/BrandFileGuardLogic.mjs";
 
 const PREPARE_TOPIC = "brandbrowser-prepare-filepicker";
@@ -24,7 +25,9 @@ function parsePickerData(data) {
 }
 
 function fileForPath(path) {
-  return new FileUtils.File(path);
+  return new FileUtils.File(
+    toNativePath(path, { win32: Services.appinfo.OS === "WINNT" }),
+  );
 }
 
 function ensureDirectorySync(path) {
@@ -35,8 +38,8 @@ function ensureDirectorySync(path) {
     }
     return file;
   }
-  let parentPath = PathUtils.parent(path);
-  if (parentPath && parentPath != path) {
+  let parentPath = PathUtils.parent(file.path);
+  if (parentPath && parentPath != file.path) {
     ensureDirectorySync(parentPath);
   }
   file.create(Ci.nsIFile.DIRECTORY_TYPE, 0o700);

@@ -31,9 +31,9 @@ trap 'rm -rf -- "$stage"' EXIT
 tree="$stage/$UPSTREAM_EXTRACTED_DIR"
 if [[ -n "$upstream_dir" ]]; then
     mkdir -- "$tree"
-    cp -a --reflink=auto -- "$upstream_dir/." "$tree/"
+    cp -a -- "$upstream_dir/." "$tree/"
 else
-    cp --reflink=auto -- "$archive" "$stage/upstream.tar.xz"
+    cp -- "$archive" "$stage/upstream.tar.xz"
     verify_archive "$stage/upstream.tar.xz" || die "SHA-256 mismatch for $archive"
     tar -xJf "$stage/upstream.tar.xz" -C "$stage" --no-same-owner
     [[ -f "$tree/mach" ]] || die "Missing $UPSTREAM_EXTRACTED_DIR/mach in $UPSTREAM_TARBALL"
@@ -49,9 +49,11 @@ fi
 if "$check"; then
     printf '%s\n' 'Patch series applies cleanly.'
 else
-    # Publish the complete tree in one rename. Another run may publish it first.
-    if ! mv -nT -- "$tree" "$source_dir" && [[ ! -f "$source_dir/mach" ]]; then
-        die "Could not publish $source_dir"
+    # Serialize publication so mv always renames to a path that does not exist.
+    acquire_lock "$source_dir.publish.lock" 9
+    if [[ ! -f "$source_dir/mach" ]]; then
+        [[ ! -e "$source_dir" && ! -L "$source_dir" ]] || die "Source path already exists: $source_dir"
+        mv -- "$tree" "$source_dir" || die "Could not publish $source_dir"
     fi
     [[ -f "$source_dir/mach" ]] || die "Missing $source_dir/mach"
     printf '%s\n' "$source_dir"
