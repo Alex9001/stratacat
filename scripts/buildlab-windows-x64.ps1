@@ -84,8 +84,8 @@ $env:MSYS2_PATH_TYPE = 'inherit'
 $Py312 = $null
 $MbPython = Join-Path $MozillaBuildDir 'python3\python.exe'
 if (Test-Path -LiteralPath $MbPython -PathType Leaf) {
-    $ver = (& $MbPython -c 'import sys; print(f"{sys.version_info[0]}.{sys.version_info[1]}")').Trim()
-    if ($ver -eq '3.12') {
+    $ver = ((& $MbPython -c 'import sys; print(sys.version_info[0], sys.version_info[1], sep=chr(46))') | Out-String).Trim()
+    if ($LASTEXITCODE -eq 0 -and $ver -eq '3.12') {
         $Py312 = $MbPython
     }
 }
@@ -99,7 +99,10 @@ if (-not $Py312) {
         throw "Missing uv.exe after extracting $UvZip"
     }
     Invoke-Checked $UvExe @('python', 'install', '3.12')
-    $Py312 = (& $UvExe python find --managed-python 3.12).Trim()
+    $Py312 = ((& $UvExe python find --managed-python 3.12) | Out-String).Trim()
+    if ($LASTEXITCODE -ne 0 -or -not $Py312) {
+        throw 'Failed to resolve uv managed Python 3.12'
+    }
 }
 $env:STRATACAT_PYTHON = ($Py312 -replace '\\', '/')
 
@@ -109,7 +112,7 @@ if (-not $env:VC_PATH) {
     $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
     if (Test-Path -LiteralPath $vswhere -PathType Leaf) {
         $found = & $vswhere -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
-        if ($found) { $vsRoots += $found }
+        if ($LASTEXITCODE -eq 0 -and $found) { $vsRoots += $found }
     }
     if (Test-Path -LiteralPath 'C:\SHADOWFRAG-BuildTools2022' -PathType Container) {
         $vsRoots += 'C:\SHADOWFRAG-BuildTools2022'
@@ -157,19 +160,22 @@ Invoke-Checked $GoExe @('test', '-C', (Join-Path $RepoDir 'tools\agent-mcp'), '-
 
 Write-Host "=== [3/6] Fetching Firefox ESR 153 + XPIs, applying patches, building & mach package ==="
 $RepoPosix = ($RepoDir -replace '\\', '/')
-$BuildScript = @"
-set -euo pipefail
-cd "$RepoPosix"
-./scripts/fetch-upstream.sh
-./scripts/apply-patches.sh
-STRATACAT_ENABLE_BOOTSTRAP=1 STRATACAT_DISABLE_TESTS=1 ./scripts/build.sh
-(
-  source ./scripts/common.sh
-  enter_source
-  STRATACAT_ENABLE_BOOTSTRAP=1 STRATACAT_DISABLE_TESTS=1 run_mach package
+$RunBuildSh = Join-Path $JobTools 'run-build.sh'
+$BuildLines = @(
+    '#!/usr/bin/env bash'
+    'set -euo pipefail'
+    "cd '$RepoPosix'"
+    './scripts/fetch-upstream.sh'
+    './scripts/apply-patches.sh'
+    'STRATACAT_ENABLE_BOOTSTRAP=1 STRATACAT_DISABLE_TESTS=1 ./scripts/build.sh'
+    '('
+    '  source ./scripts/common.sh'
+    '  enter_source'
+    '  STRATACAT_ENABLE_BOOTSTRAP=1 STRATACAT_DISABLE_TESTS=1 run_mach package'
+    ')'
 )
-"@
-Invoke-Checked $BashExe @('-lc', $BuildScript)
+[IO.File]::WriteAllText($RunBuildSh, (($BuildLines -join "`n") + "`n"), [Text.UTF8Encoding]::new($false))
+Invoke-Checked $BashExe @(($RunBuildSh -replace '\\', '/'))
 
 Write-Host "=== [4/6] Packaging Windows x64 ZIP via scripts/package-windows.ps1 ==="
 & (Join-Path $RepoDir 'scripts\package-windows.ps1')
