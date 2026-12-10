@@ -35,7 +35,11 @@ if [[ -n "$upstream_dir" ]]; then
 else
     cp -- "$archive" "$stage/upstream.tar.xz"
     verify_archive "$stage/upstream.tar.xz" || die "SHA-256 mismatch for $archive"
-    tar -xJf "$stage/upstream.tar.xz" -C "$stage" --no-same-owner
+    if [[ $(uname -s) == MINGW* || $(uname -s) == MSYS* || $(uname -s) == CYGWIN* ]] && [[ -x /c/Windows/System32/tar.exe ]]; then
+        /c/Windows/System32/tar.exe -xJf "$(mach_path "$stage/upstream.tar.xz")" -C "$(mach_path "$stage")"
+    else
+        tar -xJf "$stage/upstream.tar.xz" -C "$stage" --no-same-owner
+    fi
     [[ -f "$tree/mach" ]] || die "Missing $UPSTREAM_EXTRACTED_DIR/mach in $UPSTREAM_TARBALL"
 fi
 for patch in "${patches[@]}"; do
