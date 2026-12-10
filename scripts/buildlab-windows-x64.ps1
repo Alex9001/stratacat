@@ -223,6 +223,70 @@ if (-not $env:WINDOWSSDKDIR) {
     }
 }
 
+# Detect MSVCRT redistributable DLLs if present so the portable ZIP is self-contained.
+if (-not $env:WIN32_REDIST_DIR) {
+    foreach ($root in $vsRoots) {
+        $redistRoot = Join-Path $root 'VC\Redist\MSVC'
+        if (Test-Path -LiteralPath $redistRoot -PathType Container) {
+            $crtDir = Get-ChildItem -LiteralPath $redistRoot -Directory | Sort-Object Name -Descending | ForEach-Object {
+                $x64 = Join-Path $_.FullName 'x64'
+                if (Test-Path -LiteralPath $x64 -PathType Container) {
+                    Get-ChildItem -LiteralPath $x64 -Directory -Filter 'Microsoft.VC*.CRT' | Select-Object -First 1
+                }
+            } | Select-Object -First 1
+            if ($crtDir) {
+                $env:WIN32_REDIST_DIR = $crtDir.FullName
+                break
+            }
+        }
+    }
+}
+
+# If host MSVC omits ATL headers/libs, build a job-scoped VC_PATH overlay inside .t\vc
+# combining the host MSVC toolchain with the official Microsoft ATL VSIX packages (1.5 MB).
+if ($env:VC_PATH -and -not (Test-Path -LiteralPath (Join-Path $env:VC_PATH 'atlmfc\include\atlbase.h') -PathType Leaf)) {
+    Write-Host 'Staging job-scoped MSVC + ATL/MFC overlay in .t\vc (zero host mutation)...'
+    $JobVc = Join-Path $JobTools 'vc'
+    foreach ($sub in @('bin\Hostx64\x64', 'include', 'lib\x64')) {
+        $srcSub = Join-Path $env:VC_PATH $sub
+        $dstSub = Join-Path $JobVc $sub
+        New-Item -ItemType Directory -Force -Path $dstSub | Out-Null
+        & robocopy.exe $srcSub $dstSub /E /MT:16 /NFL /NDL /NJH /NJS /NC /NS /NP /R:1 /W:1 | Out-Null
+        if ($LASTEXITCODE -ge 8) {
+            throw "robocopy failed copying $srcSub (exit $LASTEXITCODE)"
+        }
+        $global:LASTEXITCODE = 0
+    }
+    $AtlStage = Join-Path $JobTools 'atl-stage'
+    New-Item -ItemType Directory -Force -Path $AtlStage | Out-Null
+    $atlUrls = @(
+        'https://download.visualstudio.microsoft.com/download/pr/eef0996f-4334-4b1a-a344-4d13e27ac052/64e638a9e62e056a14b16cf66c2d7710291a6d408953065e2a8caf45ab995e42/Microsoft.VC.14.50.18.0.ATL.Headers.base.vsix',
+        'https://download.visualstudio.microsoft.com/download/pr/eef0996f-4334-4b1a-a344-4d13e27ac052/6625a6d9749797d140f64460dc9a846dc702d133e790b2eb636485f0fa8021db/Microsoft.VC.14.50.18.0.ATL.X64.base.vsix'
+    )
+    for ($i = 0; $i -lt $atlUrls.Count; $i++) {
+        $vsix = Join-Path $AtlStage "atl-$i.zip"
+        $out = Join-Path $AtlStage "u-$i"
+        Invoke-Checked 'curl.exe' @('-fsSL', '--retry', '3', '-o', $vsix, $atlUrls[$i])
+        [IO.Compression.ZipFile]::ExtractToDirectory($vsix, $out)
+        $atlmfc = Get-ChildItem -LiteralPath $out -Recurse -Directory -Filter 'atlmfc' | Select-Object -First 1
+        if (-not $atlmfc) {
+            throw "Missing atlmfc directory in ATL package $i"
+        }
+        $dstAtl = Join-Path $JobVc 'atlmfc'
+        New-Item -ItemType Directory -Force -Path $dstAtl | Out-Null
+        & robocopy.exe $atlmfc.FullName $dstAtl /E /MT:16 /NFL /NDL /NJH /NJS /NC /NS /NP /R:1 /W:1 | Out-Null
+        if ($LASTEXITCODE -ge 8) {
+            throw "robocopy failed copying atlmfc from package $i (exit $LASTEXITCODE)"
+        }
+        $global:LASTEXITCODE = 0
+    }
+    if (-not (Test-Path -LiteralPath (Join-Path $JobVc 'atlmfc\include\atlbase.h') -PathType Leaf) -or
+        -not (Test-Path -LiteralPath (Join-Path $JobVc 'atlmfc\lib\x64\atls.lib') -PathType Leaf)) {
+        throw "Incomplete staged ATL overlay in $JobVc"
+    }
+    $env:VC_PATH = $JobVc
+}
+
 $extraPaths = @(
     (Join-Path $JobTools 'go\bin'),
     (Join-Path $JobTools 'cargo\bin'),
