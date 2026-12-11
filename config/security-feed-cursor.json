@@ -1,0 +1,8 @@
+{
+  "schema_version": 1,
+  "tor_browser_last_tag": "base-browser-153.8.0esr-16.0-1-build1",
+  "konform_last_release": "153.8.0.100",
+  "librewolf_last_release": "153.0.4-1",
+  "mullvad_last_release": "16.0.3",
+  "triaged_bugs": []
+}

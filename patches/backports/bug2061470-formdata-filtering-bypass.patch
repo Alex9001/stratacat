@@ -1,0 +1,38 @@
+# Stratacat-Backport-Bug: 2061470
+# Stratacat-Backport-Origin: mozilla-r157
+# Stratacat-Backport-Summary: WebRequest FormData upload filtering bypass fix
+diff --git a/toolkit/components/extensions/webrequest/WebRequestUpload.sys.mjs b/toolkit/components/extensions/webrequest/WebRequestUpload.sys.mjs
+--- a/toolkit/components/extensions/webrequest/WebRequestUpload.sys.mjs
++++ b/toolkit/components/extensions/webrequest/WebRequestUpload.sys.mjs
+@@ -115,22 +115,6 @@
+ 
+     return null;
+   }
+-}
+-
+-/**
+- * Creates a new Object with a corresponding property for every
+- * key-value pair in the given Map.
+- *
+- * @param {Map} map
+- *        The map to convert.
+- * @returns {object}
+- */
+-function mapToObject(map) {
+-  let result = {};
+-  for (let [key, value] of map) {
+-    result[key] = value;
+-  }
+-  return result;
+ }
+ 
+ /**
+@@ -446,7 +430,7 @@
+   try {
+     let formData = parseFormData(stream, channel, lenient);
+     if (formData) {
+-      return mapToObject(formData);
++      return Object.fromEntries(formData);
+     }
+   } catch (e) {
+     Cu.reportError(e);

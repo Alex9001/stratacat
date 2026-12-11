@@ -1,0 +1,112 @@
+# Stratacat-Backport-Bug: 2045809
+# Stratacat-Backport-Origin: mozilla-r154
+# Stratacat-Backport-Summary: ORB cache reuse fix
+diff --git a/netwerk/protocol/http/HttpBaseChannel.h b/netwerk/protocol/http/HttpBaseChannel.h
+--- a/netwerk/protocol/http/HttpBaseChannel.h
++++ b/netwerk/protocol/http/HttpBaseChannel.h
+@@ -719,6 +719,9 @@
+       const OpaqueResponseBlockedTelemetryReason aTelemetryReason);
+   void AllowOpaqueResponseAfterSniff();
+   void SetChannelBlockedByOpaqueResponse();
++  // Called when ORB allows a response after its asynchronous validation.
++  // Subclasses that retained state pending the validation can release it here.
++  virtual void OnOpaqueResponseAllowed() {}
+   bool Http3Allowed() const;
+ 
+   virtual void ExplicitSetUploadStreamLength(uint64_t aContentLength,
+diff --git a/netwerk/protocol/http/OpaqueResponseUtils.cpp b/netwerk/protocol/http/OpaqueResponseUtils.cpp
+--- a/netwerk/protocol/http/OpaqueResponseUtils.cpp
++++ b/netwerk/protocol/http/OpaqueResponseUtils.cpp
+@@ -560,6 +560,7 @@
+             // case.
+             allowed = true;
+             self->AllowResponse();
++            channel->OnOpaqueResponseAllowed();
+             break;
+           case OpaqueResponse::Block:
+             self->BlockResponse(channel, NS_ERROR_FAILURE);
+diff --git a/netwerk/protocol/http/nsHttpChannel.cpp b/netwerk/protocol/http/nsHttpChannel.cpp
+--- a/netwerk/protocol/http/nsHttpChannel.cpp
++++ b/netwerk/protocol/http/nsHttpChannel.cpp
+@@ -6034,7 +6034,13 @@
+   // partial cache entry is complete.
+ 
+   bool doom = false;
+-  if (LoadInitedCacheEntry()) {
++  if (mChannelBlockedByOpaqueResponse && mCachedOpaqueResponseBlockingPref) {
++    // A response blocked by ORB is fully written to the cache before the block
++    // decision is made, so it must be doomed here; otherwise it lingers as a
++    // complete entry that a same-partition request (e.g. a navigation reusing a
++    // prefetch) could consume.
++    doom = true;
++  } else if (LoadInitedCacheEntry()) {
+     MOZ_ASSERT(mResponseHead, "oops");
+     if (NS_FAILED(mStatus) && doomOnFailure && LoadCacheEntryIsWriteOnly() &&
+         (!mResponseHead || !mResponseHead->IsResumable())) {
+@@ -6080,6 +6086,13 @@
+         }
+       }
+     }
++
++    // ORB's JavaScript validation finishes asynchronously, after this point,
++    // so the response may yet be blocked. Keep a reference to the committed
++    // entry so CancelInternal() can doom it if that happens.
++    if (mORB && mORB->IsSniffing()) {
++      mORBValidationCacheEntry = mCacheEntry;
++    }
+   }
+ 
+   mCachedResponseHead = nullptr;
+@@ -6092,6 +6105,15 @@
+   mCacheEntry = nullptr;
+   StoreCacheEntryIsWriteOnly(false);
+   StoreInitedCacheEntry(false);
++}
++
++void nsHttpChannel::OnOpaqueResponseAllowed() {
++  // mORBValidationCacheEntry is only ever touched on the main thread; this
++  // relies on ORB delivering its validation verdict there.
++  MOZ_ASSERT(NS_IsMainThread());
++  // ORB allowed the response, so the entry we kept in case it had to be doomed
++  // (see CloseCacheEntry) can stay in the cache; drop our reference to it.
++  mORBValidationCacheEntry = nullptr;
+ }
+ 
+ // Initialize the cache entry for writing.
+@@ -7320,6 +7342,12 @@
+     mCanceled = true;
+   }
+   mStatus = NS_FAILED(status) ? status : NS_ERROR_ABORT;
++
++  // ORB can finish after CloseCacheEntry committed the response.
++  if (mChannelBlockedByOpaqueResponse && mORBValidationCacheEntry) {
++    mORBValidationCacheEntry->AsyncDoom(nullptr);
++    mORBValidationCacheEntry = nullptr;
++  }
+ 
+   // If we're waiting for LNA permission result and the channel is being
+   // cancelled, we need to call OnPermissionPromptResult with permission denied
+diff --git a/netwerk/protocol/http/nsHttpChannel.h b/netwerk/protocol/http/nsHttpChannel.h
+--- a/netwerk/protocol/http/nsHttpChannel.h
++++ b/netwerk/protocol/http/nsHttpChannel.h
+@@ -220,6 +220,8 @@
+ 
+   enum class SnifferType { Media, Image };
+   void DisableIsOpaqueResponseAllowedAfterSniffCheck(SnifferType aType);
++
++  void OnOpaqueResponseAllowed() override;
+ 
+  public: /* internal necko use only */
+   uint32_t GetRequestTime() const { return mRequestTime; }
+@@ -630,6 +632,11 @@
+   // Needed because calling openAlternativeOutputStream needs a reference
+   // to the cache entry.
+   nsCOMPtr<nsICacheEntry> mAltDataCacheEntry;
++  // Holds the cache entry whose ORB validation is still pending when
++  // CloseCacheEntry() runs. ORB's JavaScript validation completes
++  // asynchronously, after the entry has already been committed, so we keep a
++  // reference here in order to doom the entry if the response ends up blocked.
++  nsCOMPtr<nsICacheEntry> mORBValidationCacheEntry;
+ 
+   nsCOMPtr<nsIURI> mCacheEntryURI;
+   nsCString mCacheIdExtension;

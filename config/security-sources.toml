@@ -1,0 +1,86 @@
+# Stratacat Continuous Security & Hardening Feed Registry
+#
+# Trust model:
+#   - Tier 1 (Auto-PR with cryptographic verification): Official Mozilla Firefox ESR
+#     tarballs (PGP-signed SHA256SUMS.asc against config/mozilla-release.asc) and
+#     Mozilla-signed AMO extensions (uBlock Origin, LocalCDN).
+#   - Tier 2 (Automated Triage Digest + optional Draft PR strictly for official
+#     mozilla-firefox/firefox commits): Mozilla Rapid-Release advisories (MFSA),
+#     Bugzilla, Tor Browser (BaseBrowser), Konform Browser, LibreWolf, Mullvad Browser.
+#   - Third-party patches are NEVER auto-merged or copied verbatim without review.
+
+[mozilla_esr]
+product_details_url = "https://product-details.mozilla.org/1.0/firefox_versions.json"
+releases_base_url = "https://releases.mozilla.org/pub/firefox/releases"
+github_mirror = "mozilla-firefox/firefox"
+pgp_key_file = "config/mozilla-release.asc"
+pgp_fingerprint = "14F26682D0916CDD81E37B6D61B7B526D98F0353"
+stay_on_major = true
+
+[mozilla_advisories]
+repo = "mozilla/foundation-security-advisories"
+branch = "main"
+mirror = "mozilla-firefox/firefox"
+bugzilla_api = "https://bugzilla.mozilla.org/rest/bug"
+min_impact = "high"
+draft_pr_impacts = ["critical", "high"]
+ignore_components = ["Android", "GeckoView", "Focus", "Firefox for iOS", "Thunderbird"]
+
+[amo_addons]
+api_base = "https://addons.mozilla.org/api/v5/addons/addon"
+allowed_download_hosts = ["addons.mozilla.org"]
+
+[amo_addons.ublock_origin]
+slug = "ublock-origin"
+lock_prefix = "UBLOCK_ORIGIN"
+
+[amo_addons.localcdn]
+slug = "localcdn-fork-of-decentraleyes"
+lock_prefix = "LOCALCDN"
+
+[tor_browser]
+gitlab_api = "https://gitlab.torproject.org/api/v4"
+project = "tpo/applications/tor-browser"
+tag_prefix = "base-browser-153."
+ignore_keywords = [
+  "android",
+  "fenix",
+  "geckoview",
+  "tor-launcher",
+  "torbutton",
+  "snowflake",
+  "meek",
+  "conjure",
+  "onion",
+  "l10n",
+  "translations",
+  "bump",
+  "rebrand",
+]
+
+[konform_browser]
+codeberg_api = "https://codeberg.org/api/v1"
+repo = "konform-browser/source"
+watch_dirs = ["patches/moz-backports", "patches/tb", "patches/kon"]
+ignore_patterns = [
+  "*pictureinpicture*",
+  "*pip*",
+  "*sidebar*",
+  "*activitystream*",
+  "*addon-bundling*",
+  "*addon-install-and-update*",
+  "*ml-only-local-chatbot*",
+  "*ml-unlock-ml*",
+  "*ml-model-download*",
+  "*acceptUnsignedLocalDump*",
+  "*aboutwelcome*",
+  "*basebrowser-l10n*",
+  "*tighten-fonts*",
+]
+
+[librewolf]
+codeberg_api = "https://codeberg.org/api/v1"
+repo = "librewolf/source"
+
+[mullvad_browser]
+github_repo = "mullvad/mullvad-browser"

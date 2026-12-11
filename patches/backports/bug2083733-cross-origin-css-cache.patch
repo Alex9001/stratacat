@@ -1,0 +1,24 @@
+# Stratacat-Backport-Bug: 2083733
+# Stratacat-Backport-Origin: mozilla-r160
+# Stratacat-Backport-Summary: Suppress cached Resource Timing entries for cross-origin CSS imports
+diff --git a/layout/style/Loader.cpp b/layout/style/Loader.cpp
+--- a/layout/style/Loader.cpp
++++ b/layout/style/Loader.cpp
+@@ -1548,14 +1548,13 @@
+ 
+ void Loader::AddPerformanceEntryForCachedSheet(SheetLoadData& aLoadData) {
+   MOZ_ASSERT(aLoadData.mURI);
+-
+-  if (!aLoadData.mNetworkMetadata) {
++  if (!mDocument || !aLoadData.mNetworkMetadata) {
+     return;
+   }
+-  if (!mDocument) {
++  if (aLoadData.mParentData &&
++      !aLoadData.mParentData->mSheet->IsOriginClean()) {
+     return;
+   }
+-
+   nsAutoCString name;
+   aLoadData.mURI->GetSpec(name);
+   NS_ConvertUTF8toUTF16 entryName(name);

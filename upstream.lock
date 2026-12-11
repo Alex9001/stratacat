@@ -1,12 +1,12 @@
 # Pinned upstream Mozilla Firefox ESR baseline for Stratacat 1.0 (CYBER FRACTURE)
 UPSTREAM_PRODUCT=firefox
-UPSTREAM_VERSION=153.8.0esr
-UPSTREAM_TAG=FIREFOX_153_8_0esr_RELEASE
-UPSTREAM_COMMIT=7a005ddca7c1
-UPSTREAM_TARBALL=firefox-153.8.0esr.source.tar.xz
-UPSTREAM_URL=https://releases.mozilla.org/pub/firefox/releases/153.8.0esr/source/firefox-153.8.0esr.source.tar.xz
-UPSTREAM_SHA256=824d5e0bbcae30825ee4ec3267d21018b01d33ac2fda50065de8c41153d4ec85
-UPSTREAM_EXTRACTED_DIR=firefox-153.8.0
+UPSTREAM_VERSION=153.9.0esr
+UPSTREAM_TAG=FIREFOX_153_9_0esr_RELEASE
+UPSTREAM_COMMIT=ddb95fa1bb32
+UPSTREAM_TARBALL=firefox-153.9.0esr.source.tar.xz
+UPSTREAM_URL=https://releases.mozilla.org/pub/firefox/releases/153.9.0esr/source/firefox-153.9.0esr.source.tar.xz
+UPSTREAM_SHA256=ddfc6ee6a3c1ee1af70630a09e1273325dfaec3de3ee42dd56e0c5397b04fd56
+UPSTREAM_EXTRACTED_DIR=firefox-153.9.0
 
 UBLOCK_ORIGIN_ID="uBlock0@raymondhill.net"
 UBLOCK_ORIGIN_VERSION="1.77.4"

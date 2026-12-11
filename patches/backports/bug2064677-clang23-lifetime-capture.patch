@@ -1,0 +1,61 @@
+# Stratacat-Backport-Bug: 2064677
+# Stratacat-Backport-Origin: mozilla-r156
+# Stratacat-Backport-Summary: Clang 23 lifetime_capture_by_this build fix
+diff --git a/mfbt/Attributes.h b/mfbt/Attributes.h
+--- a/mfbt/Attributes.h
++++ b/mfbt/Attributes.h
+@@ -484,6 +484,24 @@
+ #  endif
+ #else
+ #  define MOZ_LIFETIME_CAPTURE_BY(x) /* nothing */
++#endif
++
++/**
++ * MOZ_LIFETIME_CAPTURE_BY_THIS is the equivalent of
++ * MOZ_LIFETIME_CAPTURE_BY(this). It needs to be spelled differently because
++ * clang 23 deprecated passing `this` to lifetime_capture_by in favor of the
++ * dedicated lifetime_capture_by_this attribute.
++ */
++#if defined(__clang__) && defined(__has_cpp_attribute)
++#  if __has_cpp_attribute(clang::lifetime_capture_by_this)
++#    define MOZ_LIFETIME_CAPTURE_BY_THIS [[clang::lifetime_capture_by_this]]
++#  elif __has_cpp_attribute(clang::lifetime_capture_by)
++#    define MOZ_LIFETIME_CAPTURE_BY_THIS [[clang::lifetime_capture_by(this)]]
++#  else
++#    define MOZ_LIFETIME_CAPTURE_BY_THIS /* nothing */
++#  endif
++#else
++#  define MOZ_LIFETIME_CAPTURE_BY_THIS /* nothing */
+ #endif
+ 
+ /**
+diff --git a/mfbt/api.yml b/mfbt/api.yml
+--- a/mfbt/api.yml
++++ b/mfbt/api.yml
+@@ -100,6 +100,7 @@
+     - MOZ_GSL_POINTER
+     - MOZ_LIFETIME_BOUND
+     - MOZ_LIFETIME_CAPTURE_BY
++    - MOZ_LIFETIME_CAPTURE_BY_THIS
+     - MOZ_STANDALONE_DEBUG
+     - MOZ_NULL_AFTER_MOVE
+     - MOZ_PUSH_DISABLE_NONTRIVIAL_UNION_WARNINGS
+diff --git a/xpcom/string/nsTDependentString.h b/xpcom/string/nsTDependentString.h
+--- a/xpcom/string/nsTDependentString.h
++++ b/xpcom/string/nsTDependentString.h
+@@ -103,12 +103,12 @@
+    */
+ 
+   using nsTString<T>::Rebind;
+-  void Rebind(const char_type* aData MOZ_LIFETIME_CAPTURE_BY(this)) {
++  void Rebind(const char_type* aData MOZ_LIFETIME_CAPTURE_BY_THIS) {
+     Rebind(aData, char_traits::length(aData));
+   }
+ 
+-  void Rebind(const char_type* aStart MOZ_LIFETIME_CAPTURE_BY(this),
+-              const char_type* aEnd MOZ_LIFETIME_CAPTURE_BY(this));
++  void Rebind(const char_type* aStart MOZ_LIFETIME_CAPTURE_BY_THIS,
++              const char_type* aEnd MOZ_LIFETIME_CAPTURE_BY_THIS);
+   void Rebind(const string_type&, index_type aStartPos);
+ 
+  protected:

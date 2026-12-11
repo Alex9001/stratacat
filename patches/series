@@ -21,3 +21,12 @@
 0021-strip-telemetry-nimbus-ai.patch
 0022-per-brand-referer-spoofing.patch
 0023-tor-and-hardening-ports.patch
+
+# --- Upstream Mozilla Security Backports (auto-pruned on ESR bump) ---
+backports/bug2045809-orb-cache-reuse.patch
+backports/bug2053578-bidi-uaf.patch
+backports/bug2058626-js-regexp-deserialization.patch
+backports/bug2061470-formdata-filtering-bypass.patch
+backports/bug2064677-clang23-lifetime-capture.patch
+backports/bug2076423-bug2081937-worklet-mime-and-scope.patch
+backports/bug2083733-cross-origin-css-cache.patch
