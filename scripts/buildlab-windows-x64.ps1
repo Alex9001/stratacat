@@ -416,7 +416,7 @@ Invoke-Checked $BashExe @(($RunBuildSh -replace '\\', '/'))
 
 Write-Host "=== [4/6] Packaging Windows x64 ZIP via scripts/package-windows.ps1 ==="
 & (Join-Path $RepoDir 'scripts\package-windows.ps1')
-$ZipPath = Join-Path $RepoDir 'dist\stratacat-1.0-windows-x86_64.zip'
+$ZipPath = Join-Path $RepoDir 'dist\stratacat-1.1.0-windows-x86_64.zip'
 if (-not (Test-Path -LiteralPath $ZipPath -PathType Leaf)) {
     throw "Expected packaged ZIP at $ZipPath"
 }

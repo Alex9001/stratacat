@@ -121,7 +121,7 @@ try {
     Install-Xpi 'UBLOCK_ORIGIN' $extensions
     Install-Xpi 'LOCALCDN' $extensions
 
-    $artifact = 'stratacat-1.0-windows-x86_64.zip'
+    $artifact = 'stratacat-1.1.0-windows-x86_64.zip'
     $archive = Join-Path $stage $artifact
     Add-Type -AssemblyName System.IO.Compression, System.IO.Compression.FileSystem
     [IO.Compression.ZipFile]::CreateFromDirectory($app, $archive, [IO.Compression.CompressionLevel]::Optimal, $true)

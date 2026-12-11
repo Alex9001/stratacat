@@ -116,7 +116,7 @@ svg_icon="$branding_dir/content/about-logo.svg"
 install -Dm644 -- "$svg_icon" "$app_dir/icons/hicolor/scalable/apps/stratacat.svg"
 install -m644 -- "$repo_dir/LICENSE" "$repo_dir/THIRD_PARTY_NOTICES.md" "$app_dir/"
 
-artifact="stratacat-1.0-linux-$(uname -m).tar.xz"
+artifact="stratacat-1.1.0-linux-$(uname -m).tar.xz"
 rm -f -- "$app_dir/browser/.purgecaches"
 tar -cJf "$stage/$artifact" -C "$stage/unpacked" -- "${app_dir##*/}"
 (CDPATH= cd -- "$stage" && sha256sum -- "$artifact") > "$stage/SHA256SUMS"

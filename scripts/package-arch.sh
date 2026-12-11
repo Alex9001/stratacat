@@ -11,16 +11,16 @@ usage() {
 Usage: scripts/package-arch.sh [--tarball PATH] [--output-dir DIR] [--version VER]
 
 Build an Arch Linux package with makepkg from a local x86_64 release tarball.
-Defaults: dist/stratacat-1.0-linux-x86_64.tar.xz, dist/, version 1.0.0.
+Defaults: dist/stratacat-1.1.0-linux-x86_64.tar.xz, dist/, version 1.1.0.
 Run as a regular user on an x86_64 host with makepkg installed.
 EOF
 }
 
 repo_dir=$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
-source_name=stratacat-1.0-linux-x86_64.tar.xz
+source_name=stratacat-1.1.0-linux-x86_64.tar.xz
 tarball="$repo_dir/dist/$source_name"
 output_dir="$repo_dir/dist"
-version=1.0.0
+version=1.1.0
 while (( $# )); do
     case "$1" in
         -h|--help) usage; exit 0 ;;

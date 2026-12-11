@@ -11,14 +11,14 @@ usage() {
 Usage: scripts/package-deb.sh [--tarball PATH] [--output-dir DIR] [--version VER]
 
 Build a Debian package from an existing Stratacat Linux release tarball.
-Defaults: dist/stratacat-1.0-linux-<host-arch>.tar.xz, dist/, version 1.0.0.
+Defaults: dist/stratacat-1.1.0-linux-<host-arch>.tar.xz, dist/, version 1.1.0.
 EOF
 }
 
 repo_dir=$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
 tarball=
 output_dir="$repo_dir/dist"
-version=1.0.0
+version=1.1.0
 while (( $# )); do
     case "$1" in
         -h|--help) usage; exit 0 ;;
@@ -43,7 +43,7 @@ case "$host_arch" in
     aarch64) arch=arm64; elf_machine=' b7 00' ;;
     *) die "Unsupported Debian package architecture: $host_arch" ;;
 esac
-tarball=${tarball:-"$repo_dir/dist/stratacat-1.0-linux-$host_arch.tar.xz"}
+tarball=${tarball:-"$repo_dir/dist/stratacat-1.1.0-linux-$host_arch.tar.xz"}
 [[ -f "$tarball" ]] || die "Missing tarball: $tarball"
 case "${tarball##*/}" in
     stratacat-*-linux-*.tar.xz)

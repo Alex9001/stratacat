@@ -11,7 +11,7 @@
   <a href="https://github.com/Alex9001/stratacat/releases/latest"><img src="https://img.shields.io/github/v/release/Alex9001/stratacat?label=Latest%20Release" alt="Latest release"></a>
   <a href="https://github.com/Alex9001/stratacat/releases"><img src="https://img.shields.io/github/downloads/Alex9001/stratacat/total?label=Total%20Downloads" alt="Total downloads"></a>
   <a href="https://github.com/Alex9001/stratacat/blob/main/LICENSE"><img src="https://img.shields.io/badge/license-MPL--2.0-8b5cf6" alt="License MPL-2.0"></a>
-  <a href="https://github.com/Alex9001/stratacat/blob/main/upstream.lock"><img src="https://img.shields.io/badge/base-Firefox%20ESR%20153.8.0-ff7139" alt="Base Firefox ESR 153.8.0"></a>
+  <a href="https://github.com/Alex9001/stratacat/blob/main/upstream.lock"><img src="https://img.shields.io/badge/base-Firefox%20ESR%20153.9.0-ff7139" alt="Base Firefox ESR 153.9.0"></a>
   <a href="https://github.com/Alex9001/stratacat#install"><img src="https://img.shields.io/static/v1?label=platforms&amp;message=Linux%20.deb%20%2F%20Arch%20%2F%20tar.xz%20%7C%20macOS%20%26%20Windows%20build%20scripts&amp;color=475569" alt="Platforms: Linux .deb, Arch and tar.xz. macOS and Windows build scripts."></a>
 </p>
 
@@ -233,4 +233,4 @@ For Windows, macOS, and cross-platform helper builds, use [`scripts/build-buildl
 
 ## License & Credits
 
-Stratacat 1.0 is built by **CYBER FRACTURE** on Mozilla **Firefox ESR 153.8.0**, pinned in [`upstream.lock`](upstream.lock). Stratacat's Firefox-derived code is licensed under [MPL-2.0](LICENSE). See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) and Firefox's `about:license` for third-party terms. [CYBER FRACTURE](https://cyberfracture.com)
+Stratacat 1.1 is built by **CYBER FRACTURE** on Mozilla **Firefox ESR 153.9.0**, pinned in [`upstream.lock`](upstream.lock). Stratacat's Firefox-derived code is licensed under [MPL-2.0](LICENSE). See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) and Firefox's `about:license` for third-party terms. [CYBER FRACTURE](https://cyberfracture.com)

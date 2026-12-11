@@ -62,11 +62,11 @@ build_linux_package() (
 
     mkdir -p -- "$output"
     if [[ "$kind" == deb ]]; then
-        artifact=stratacat_1.0-1_amd64.deb
+        artifact=stratacat_1.1.0-1_amd64.deb
         mkdir -- "$root/DEBIAN"
         cat > "$root/DEBIAN/control" <<'EOF'
 Package: stratacat
-Version: 1.0-1
+Version: 1.1.0-1
 Architecture: amd64
 Maintainer: CYBER FRACTURE <https://cyberfracture.com>
 Section: web
@@ -77,11 +77,11 @@ Description: Stratacat web browser based on Firefox ESR
 EOF
         dpkg-deb --root-owner-group --build "$root" "$stage/$artifact"
     else
-        artifact=stratacat-1.0-1-x86_64.pkg.tar.xz
+        artifact=stratacat-1.1.0-1-x86_64.pkg.tar.xz
         cat > "$root/.PKGINFO" <<EOF
 pkgname = stratacat
 pkgbase = stratacat
-pkgver = 1.0-1
+pkgver = 1.1.0-1
 pkgdesc = Stratacat web browser based on Firefox ESR
 url = https://cyberfracture.com
 builddate = ${SOURCE_DATE_EPOCH:-$(date +%s)}

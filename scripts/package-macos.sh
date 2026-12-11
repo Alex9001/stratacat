@@ -126,7 +126,7 @@ install -m644 -- "$repo_dir/LICENSE" "$repo_dir/THIRD_PARTY_NOTICES.md" "$resour
 stage_xpi "$UBLOCK_ORIGIN_XPI" "$UBLOCK_ORIGIN_URL" "$UBLOCK_ORIGIN_SHA256"
 stage_xpi "$LOCALCDN_XPI" "$LOCALCDN_URL" "$LOCALCDN_SHA256"
 
-base="stratacat-1.0-macos-$arch"
+base="stratacat-1.1.0-macos-$arch"
 artifacts=("$base.tar.gz")
 if (( macos )); then
     # Changes to the bundle require a new signature over its resources.
