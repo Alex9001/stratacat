@@ -323,6 +323,24 @@ CREATE TABLE IF NOT EXISTS brand_privacy (
   updated_at INTEGER NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS brand_dark_defaults (
+  brand_id TEXT PRIMARY KEY REFERENCES brands(id) ON DELETE CASCADE,
+  config_json TEXT NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS brand_dark_sites (
+  brand_id TEXT NOT NULL REFERENCES brands(id) ON DELETE CASCADE,
+  site_key TEXT NOT NULL,
+  mode TEXT NOT NULL,
+  config_json TEXT NOT NULL,
+  updated_at INTEGER NOT NULL,
+  PRIMARY KEY (brand_id, site_key)
+);
+
+CREATE INDEX IF NOT EXISTS brand_dark_sites_brand_idx
+  ON brand_dark_sites (brand_id, updated_at DESC);
+
 CREATE TABLE IF NOT EXISTS brand_bookmark_roots (
   brand_id TEXT PRIMARY KEY REFERENCES brands(id) ON DELETE CASCADE,
   folder_guid TEXT NOT NULL UNIQUE,

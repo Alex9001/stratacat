@@ -252,6 +252,10 @@ class TestElement extends TestEventTarget {
       if (!node) {
         continue;
       }
+      if (node.nodeType === 11) {
+        this.append(...node.children);
+        continue;
+      }
       if (node.parentElement) {
         node.remove();
       }
@@ -430,6 +434,12 @@ class TestDocument extends TestEventTarget {
 
   createXULElement(tagName) {
     return new TestElement(this, tagName);
+  }
+
+  createDocumentFragment() {
+    const fragment = new TestElement(this, "#document-fragment");
+    fragment.nodeType = 11;
+    return fragment;
   }
 
   getElementById(id) {
@@ -711,8 +721,13 @@ function createBrowserWindow({ shareControls = false } = {}) {
 function loadUiFile(url, ui) {
   const file = url.split("/").pop();
   const source = readFileSync(path.join(CONTENT_DIR, file), "utf8");
-  const className = file.match(/^brand-(rail|dialogs|drawer)\.js$/)?.[1];
-  const exportName = { rail: "BrandRail", dialogs: "BrandDialogs", drawer: "BrandDrawer" }[className];
+  const exportNames = {
+    "brand-rail.js": ["BrandRail"],
+    "brand-dialogs.js": ["BrandDialogs"],
+    "brand-drawer.js": ["BrandDrawer"],
+    "brand-darkmode-control.js": ["BrandDarkModeControl", "createDarkModeFields"],
+  }[file];
+  assert.ok(exportNames, "Test harness recognizes " + file);
   const context = vm.createContext({
     ui,
     ChromeUtils: {
@@ -722,7 +737,7 @@ function loadUiFile(url, ui) {
       },
     },
   });
-  vm.runInContext(`${source}\nui.${exportName} = ${exportName};`, context, {
+  vm.runInContext(`${source}\nObject.assign(ui, { ${exportNames.join(", ")} });`, context, {
     filename: path.join(CONTENT_DIR, file),
   });
 }
@@ -984,6 +999,7 @@ function loadGlue(services, modules = {}, globals = {}) {
   return vm.runInNewContext(`${source}\nBrandBrowserGlue;`, {
     Services: services,
     PRESET_IDS,
+    BrandDarkModeService: { init() {}, uninit() {}, attachWindow() {} },
     ...globals,
     ChromeUtils: {
       defineESModuleGetters(target) {
@@ -4080,12 +4096,12 @@ test("neterror parent scopes actions and connected notifications to the failed p
 
 const TOKYO_COORDINATES = "35.6762, 139.6503";
 
-function loadPrivacyCards(globals) {
+function loadPreferencesCards(globals) {
   const file = path.join(CONTENT_DIR, "../BrandPreferences.sys.mjs");
   const source = readFileSync(file, "utf8")
     .replace(/^import\s+[\s\S]*?from\s+"[^"]+";\n/gm, "")
     .replace("export const", "const");
-  return vm.runInNewContext(source + "\n({ privacyCard, profileHardeningCard })", {
+  return vm.runInNewContext(source + "\n({ darkModeCard, privacyCard, profileHardeningCard })", {
     ChromeUtils: { defineESModuleGetters() {} },
     REFERER_MODES: BrandSchema.REFERER_MODES, normalizeRefererOrigin,
     ENDPOINT_KEYS, PRESET_IDS, PRIVACY_PRESETS, ...globals,
@@ -4105,7 +4121,7 @@ test("profile hardening respects preset locks and recovers from an invalid Refer
     setStringPref: (key, value) => values.set(key, value),
     prefIsLocked: key => key === "stratacat.privacy.preset",
   };
-  const { profileHardeningCard } = loadPrivacyCards({
+  const { profileHardeningCard } = loadPreferencesCards({
     Services: { prefs, obs: { notifyObservers() {} } },
     ChromeUtils: { defineESModuleGetters(target) {
       target.BrandBrowserGlue = { getProfileHardeningState: () => ({ presetId: "vault", endpoints: {} }) };
@@ -4151,7 +4167,7 @@ async function mountPrivacyCard(initialPrivacy = {}) {
       return privacy;
     },
   };
-  const { privacyCard: mount } = loadPrivacyCards({
+  const { privacyCard: mount } = loadPreferencesCards({
     BrandCatalog: catalog,
     // Inject the schema helpers, with fixture values for the standalone UI snapshot.
     parseGeoCoordinates: BrandSchema.parseGeoCoordinates ?? (raw =>
@@ -4296,4 +4312,205 @@ test("spoof form retains edits, rejects invalid coordinates and clears saved coo
   assert.equal(input("longitude").value, "0");
   assert.equal(input("accuracy").value, "50");
   assert.equal(status(), null);
+});
+
+const darkModeConfig = {
+  mode: "dynamic", surface: "midnight", bgHex: "#14171f", fgHex: "#e8edf5",
+  brightness: 100, contrast: 100, sepia: 0, grayscale: 0, imageBrightness: 92,
+  autoSkipDark: false,
+};
+
+test("Dark Mode settings expose RFP, inherit the latest profile default, and manage Brand sites", async () => {
+  const doc = new TestDocument();
+  const brand = {
+    uuid: "a", name: "Alpha", userContextId: 10,
+    privacy: { resistFingerprinting: false, allowDynamicTheme: false },
+  };
+  const embedderElement = doc.createXULElement("browser");
+  embedderElement.setAttribute("usercontextid", "10");
+  const host = doc.createElementNS("http://www.w3.org/1999/xhtml", "brand-dark-mode");
+  doc.body.append(host);
+  const privacyWrites = [];
+  const siteWrites = [];
+  const brandDefaults = new Map();
+  const sites = new Map([
+    ["a", [
+      { siteKey: "news.example", config: { ...darkModeConfig, brightness: 75 } },
+      { siteKey: "photos.example", config: darkModeConfig },
+    ]],
+    ["b", [{ siteKey: "news.example", config: darkModeConfig }]],
+  ]);
+  let profileDefault = { ...darkModeConfig, mode: "off" };
+  const { darkModeCard } = loadPreferencesCards({
+    BrandCatalog: {
+      getCachedBrandByContextId: id => id === brand.userContextId ? brand : null,
+      setBrandPrivacy(uuid, patch) {
+        privacyWrites.push({ uuid, patch: { ...patch } });
+        Object.assign(brand.privacy, patch);
+      },
+    },
+    BrandDarkModeService: {
+      getProfileDefault: () => profileDefault,
+      setProfileDefault(config) { profileDefault = config; },
+      getBrandDefault: uuid => brandDefaults.get(uuid),
+      setBrandDefault: (uuid, config) => brandDefaults.set(uuid, config),
+      listBrandSites: async uuid => sites.get(uuid),
+      setSiteConfig({ brandUuid, userContextId, siteKey, config, isPrivate }) {
+        siteWrites.push({ brandUuid, userContextId, siteKey, isPrivate, config: { ...config } });
+        sites.get(brandUuid).find(site => site.siteKey === siteKey).config = config;
+      },
+      clearBrandSites: uuid => sites.set(uuid, []),
+    },
+    DARK_MODES: ["off", "native", "dynamic", "filter"],
+    DARK_SURFACE_PRESETS: {},
+  });
+  const ui = {};
+  loadUiFile("brand-darkmode-control.js", ui);
+  const refresh = darkModeCard(host, { browsingContext: { embedderElement } }, ui.createDarkModeFields);
+
+  const notice = doc.getElementById("brandbrowser-darkmode-rfp-notice");
+  assert.equal(notice.hidden, true);
+  brand.privacy.resistFingerprinting = true;
+  refresh();
+  assert.equal(notice.hidden, false);
+  doc.getElementById("brandbrowser-darkmode-allow-dynamic-theme").click();
+  await flushMicrotasks();
+  assert.deepEqual(privacyWrites, [{ uuid: brand.uuid, patch: { allowDynamicTheme: true } }]);
+  assert.equal(brand.privacy.resistFingerprinting, true);
+  assert.equal(notice.hidden, true);
+
+  const profile = doc.getElementById("brandbrowser-darkmode-profile-fields");
+  const inherit = doc.getElementById("brandbrowser-darkmode-use-profile-default");
+  const fields = doc.getElementById("brandbrowser-darkmode-brand-fields");
+  const modeButton = (root, mode) => findElement(root, node => node.dataset.mode === mode);
+  assert.equal(inherit.checked, true);
+  assert.equal(fields.disabled, true);
+  modeButton(profile, "native").click();
+  // Uncheck inheritance while the profile edit is still queued.
+  inherit.checked = false;
+  inherit.dispatchEvent("change");
+  await flushMicrotasks();
+  assert.equal(profileDefault.mode, "native");
+  assert.equal(brandDefaults.get(brand.uuid).mode, "native");
+  assert.equal(modeButton(fields, "native").getAttribute("aria-pressed"), "true");
+  assert.equal(fields.disabled, false);
+
+  modeButton(fields, "filter").click();
+  await flushMicrotasks();
+  assert.equal(brandDefaults.get(brand.uuid).mode, "filter");
+  assert.equal(profileDefault.mode, "native");
+  inherit.checked = true;
+  inherit.dispatchEvent("change");
+  await flushMicrotasks();
+  assert.equal(brandDefaults.get(brand.uuid), null);
+  assert.equal(fields.disabled, true);
+  assert.equal(modeButton(fields, "native").getAttribute("aria-pressed"), "true");
+
+  const search = findElement(host, node => node.type === "search");
+  const table = findElement(host, node => node.localName === "table");
+  const rows = findElement(table, node => node.localName === "tbody");
+  const hostnames = () => rows.children.map(row => row.firstElementChild.textContent);
+  assert.deepEqual(hostnames(), ["news.example", "photos.example"]);
+  search.value = "missing";
+  search.dispatchEvent("input");
+  assert.equal(table.hidden, true);
+  search.value = " NEWS ";
+  search.dispatchEvent("input");
+  assert.equal(table.hidden, false);
+  assert.deepEqual(hostnames(), ["news.example"]);
+  const mode = findElement(rows, node => node.localName === "select");
+  mode.value = "filter";
+  mode.dispatchEvent("change");
+  await flushMicrotasks();
+  assert.deepEqual(siteWrites, [{
+    brandUuid: brand.uuid, userContextId: brand.userContextId, siteKey: "news.example", isPrivate: false,
+    config: { ...darkModeConfig, brightness: 75, mode: "filter" },
+  }]);
+  assert.equal(findElement(rows, node => node.localName === "select").value, "filter");
+  const clear = findElement(host, node => node.getAttribute("data-l10n-id") === "brand-settings-darkmode-clear-sites");
+  clear.click();
+  await flushMicrotasks();
+  assert.deepEqual(sites.get(brand.uuid), []);
+  assert.equal(sites.get("b")[0].config.mode, "dynamic");
+  assert.deepEqual(hostnames(), []);
+  assert.equal(clear.disabled, true);
+});
+
+test("Dark Mode saves a live edit on navigation and discards a live edit on reset", async () => {
+  const window = createBrowserWindow();
+  const { document } = window;
+  const element = tag => document.createElementNS("http://www.w3.org/1999/xhtml", tag);
+  const actions = element("div");
+  const popupSet = document.createXULElement("popupset");
+  const browser = document.createXULElement("browser");
+  document.body.append(actions, popupSet, browser);
+  const controller = {
+    window,
+    document,
+    element,
+    browser: { selectedBrowser: browser },
+    brandsByUuid: new Map(),
+    run: operation => operation(),
+  };
+  const state = {
+    eligible: true, siteKey: "first.example", config: darkModeConfig,
+    brandUuid: "brand-a", userContextId: 1, hasSiteRule: true, isPrivate: false,
+  };
+  const previews = [];
+  const writes = [];
+  const resets = [];
+  let notify;
+  const service = {
+    onChange(listener) {
+      notify = listener;
+      return () => { notify = null; };
+    },
+    getEffectiveConfigForBrowser: () => state,
+    previewSiteConfig: record => previews.push(record),
+    setSiteConfig: record => writes.push(record),
+    resetSiteConfig: site => resets.push({ ...site }),
+  };
+  const ui = {};
+  loadUiFile("brand-darkmode-control.js", ui);
+  const control = new ui.BrandDarkModeControl(controller, service, {}, actions, popupSet);
+  control.panel.hidePopup = () => control.panel.dispatchEvent("popuphidden");
+
+  control.openPanel();
+  const slider = findElement(control.panel, node => node.name === "brightness");
+  slider.valueAsNumber = 66;
+  slider.dispatchEvent("input");
+  assert.equal(previews[0].config.brightness, 66);
+  assert.equal(writes.length, 0);
+  assert.equal(window.__timeouts.get(control.timer).delay, 250);
+
+  state.siteKey = "second.example";
+  state.config = { ...darkModeConfig, mode: "off" };
+  notify();
+  await flushMicrotasks();
+  assert.equal(browser.hasAttribute("stratacat-forcedark"), false);
+  assert.equal(control.menu.getAttribute("aria-expanded"), "false");
+  assert.equal(window.__timeouts.size, 0);
+  assert.equal(writes.length, 1);
+  assert.equal(writes[0].siteKey, "first.example");
+  assert.equal(writes[0].config.brightness, 66);
+
+  control.openPanel();
+  slider.valueAsNumber = 82;
+  slider.dispatchEvent("input");
+  assert.equal(previews.at(-1).config.brightness, 82);
+  const timer = control.timer;
+  control.reset.click();
+  await flushMicrotasks();
+  assert.equal(window.__timeouts.has(timer), false);
+  assert.equal(control.pending, null);
+  assert.equal(control.draft, null);
+  assert.equal(writes.length, 1);
+  assert.deepEqual(resets, [{
+    userContextId: 1, brandUuid: "brand-a", siteKey: "second.example", isPrivate: false,
+  }]);
+
+  control.destroy();
+  assert.equal(notify, null);
+  assert.equal(control.box.isConnected, false);
+  assert.equal(control.panel.isConnected, false);
 });

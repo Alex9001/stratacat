@@ -161,7 +161,7 @@ export const BrandDeletionService = {
       }
 
       await BrandTunnelManager.stopTunnel(uuid, { reason: "brand-deletion" });
-      await this.wipeContainerData(brand);
+      await this.wipeContainerData(brand, { retiring: true });
 
       if (userContextId) {
         await this._retireContextualIdentity(userContextId);
@@ -192,7 +192,7 @@ export const BrandDeletionService = {
     }
   },
 
-  async wipeContainerData(brand) {
+  async wipeContainerData(brand, { retiring = false, wipeScope } = {}) {
     const { uuid, userContextId } = brand;
     if (!uuid || !Number.isInteger(userContextId) || userContextId < 6) {
       throw new Error("Cannot wipe an invalid Brand container");
@@ -226,6 +226,7 @@ export const BrandDeletionService = {
     await this._scrubSessionStoreClosedTabs(userContextId);
     BrandRouter.clearClosedTabs(uuid);
     await BrandActivityStore.deleteBrandActivity(uuid);
+    await BrandCatalog.clearBrandDarkSites(brand.uuid, { retiring, wipeScope });
     Services.obs.notifyObservers(null, "net:cancel-all-connections");
     Services.obs.notifyObservers(null, "net:prune-all-connections");
   },

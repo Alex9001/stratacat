@@ -55,3 +55,126 @@
 .brandbrowser-referer-editor [hidden] {
   display: none !important;
 }
+
+brand-dark-mode {
+  --darkmode-accent: AccentColor;
+  --darkmode-border: var(--border-color, GrayText);
+
+  display: grid;
+  gap: 12px;
+  margin-block: 16px;
+  accent-color: var(--darkmode-accent);
+}
+
+brand-dark-mode :is(h2, h3, p) {
+  margin: 0;
+}
+
+brand-dark-mode > section {
+  display: grid;
+  gap: 8px;
+  padding-block: 12px;
+  border-block-start: 1px solid var(--darkmode-border);
+}
+
+#brandbrowser-darkmode-rfp-notice {
+  border: 1px solid var(--darkmode-border);
+  border-inline-start: 3px solid var(--darkmode-accent);
+  padding: 12px;
+  background: color-mix(in srgb, var(--darkmode-accent) 10%, transparent);
+}
+
+#brandbrowser-darkmode-rfp-notice button {
+  justify-self: start;
+}
+
+brand-dark-mode :is(button, input, select, fieldset, section),
+brand-dark-mode input::-moz-color-swatch,
+brand-dark-mode input::-moz-range-track,
+brand-dark-mode input::-moz-range-thumb,
+brand-dark-mode input::-moz-range-progress {
+  border-radius: 0px;
+}
+
+brand-dark-mode fieldset {
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+brand-dark-mode .brand-darkmode-options,
+brand-dark-mode .brand-darkmode-site-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-block: 6px;
+}
+
+brand-dark-mode .brand-darkmode-options > span {
+  flex-basis: 100%;
+  font-weight: 600;
+}
+
+brand-dark-mode button[data-surface] {
+  background: var(--swatch-bg);
+  color: var(--swatch-fg);
+  border: 1px solid var(--swatch-fg);
+}
+
+brand-dark-mode button[aria-pressed="true"] {
+  border-color: var(--darkmode-accent);
+  box-shadow: inset 0 -2px var(--darkmode-accent);
+}
+
+brand-dark-mode button[data-mode][aria-pressed="true"] {
+  background: color-mix(in srgb, var(--darkmode-accent) 18%, transparent);
+}
+
+brand-dark-mode label {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+brand-dark-mode .brand-darkmode-slider {
+  display: grid;
+  grid-template-columns: minmax(0, 25rem) 5ch;
+  gap: 8px;
+  align-items: center;
+  margin-block: 6px;
+}
+
+brand-dark-mode .brand-darkmode-slider label {
+  display: grid;
+  grid-template-columns: 9em minmax(0, 1fr);
+}
+
+brand-dark-mode .brand-darkmode-slider input {
+  min-inline-size: 0;
+  inline-size: 100%;
+  margin: 0;
+}
+
+brand-dark-mode .brand-darkmode-slider > span {
+  text-align: end;
+  font-variant-numeric: tabular-nums;
+}
+
+brand-dark-mode table {
+  inline-size: 100%;
+  border-collapse: collapse;
+  text-align: start;
+}
+
+brand-dark-mode :is(th, td) {
+  padding: 4px 8px;
+  border-block-end: 1px solid var(--darkmode-border);
+  text-align: start;
+  overflow-wrap: anywhere;
+}
+
+brand-dark-mode[hidden],
+brand-dark-mode [hidden] {
+  display: none !important;
+}

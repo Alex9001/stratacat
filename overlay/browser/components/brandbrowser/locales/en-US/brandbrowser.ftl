@@ -436,3 +436,60 @@ brand-settings-save-endpoint = Save
 brand-settings-reset-endpoint = Use default
 brand-settings-endpoint-saved = Address saved
 brand-settings-invalid-endpoint = Enter a valid service URL. Use HTTPS, WSS for push, or HTTP or HTTPS for network checks.
+
+## Built-in Dark Mode
+
+brandbrowser-darkmode-toggle =
+    .aria-label = Toggle Dark Mode for this site
+    .title = Toggle Dark Mode (Alt+Shift+D)
+brandbrowser-darkmode-menu =
+    .aria-label = Dark Mode controls for this site
+    .title = Dark Mode controls
+brandbrowser-darkmode-enable-site = Enable Dark Mode for this site
+brandbrowser-darkmode-mode = Mode
+brandbrowser-darkmode-mode-dynamic = Dynamic
+brandbrowser-darkmode-mode-filter = Filter
+brandbrowser-darkmode-mode-native = Native
+brandbrowser-darkmode-mode-off = Off
+brandbrowser-darkmode-surface = Surface tone
+brandbrowser-darkmode-surface-midnight = Midnight
+brandbrowser-darkmode-surface-obsidian = Obsidian
+brandbrowser-darkmode-surface-amoled = AMOLED
+brandbrowser-darkmode-surface-slate = Slate
+brandbrowser-darkmode-surface-warm = Warm
+brandbrowser-darkmode-custom = Custom colors
+brandbrowser-darkmode-background = Background
+brandbrowser-darkmode-foreground = Text
+brandbrowser-darkmode-brightness = Brightness
+brandbrowser-darkmode-contrast = Contrast
+brandbrowser-darkmode-sepia = Sepia
+brandbrowser-darkmode-grayscale = Grayscale
+brandbrowser-darkmode-image-brightness = Image Brightness
+# $value is a ratio. For example, 1 represents 100%.
+brandbrowser-darkmode-percent = { NUMBER($value, style: "percent") }
+brandbrowser-darkmode-auto-skip = Auto-skip already-dark sites
+brandbrowser-darkmode-reset-site = Reset site
+brandbrowser-darkmode-settings = Settings…
+
+brand-settings-darkmode-heading = Built-in Dark Mode
+brand-settings-darkmode-description = Website appearance tells sites which color scheme you prefer. Built-in Dark Mode lets you choose how pages look and remember settings for individual sites.
+brand-settings-darkmode-rfp-notice = Fingerprinting protection makes websites see a light color scheme by default for this Profile. Built-in Dark Mode can still set a dark color scheme on the sites you enable. Allow dynamic theme to let other sites follow your Website appearance preference.
+brand-settings-darkmode-allow-dynamic-theme = Allow dynamic theme
+brand-settings-darkmode-profile-default = Global Default
+# $brand is the user-assigned Brand name.
+brand-settings-darkmode-brand-default = Default for { $brand }
+brand-settings-darkmode-use-profile-default = Use Global Default
+brand-settings-darkmode-remembered-sites = Remembered Sites
+brand-settings-darkmode-search-sites =
+    .aria-label = Search remembered sites
+    .placeholder = Search sites
+brand-settings-darkmode-clear-sites = Clear All
+brand-settings-darkmode-no-sites = No matching remembered sites.
+brand-settings-darkmode-column-site = Site
+brand-settings-darkmode-column-mode = Mode
+brand-settings-darkmode-column-actions = Actions
+# $site is a hostname.
+brand-settings-darkmode-site-mode =
+    .aria-label = Dark Mode for { $site }
+brand-settings-darkmode-delete-site = Reset site
+brand-settings-darkmode-save-error = Dark Mode settings could not be updated. Try again.

@@ -8,6 +8,7 @@ import {
 } from "resource:///modules/brandbrowser/BrandCatalog.sys.mjs";
 import { BrandBookmarks } from "resource:///modules/brandbrowser/BrandBookmarks.sys.mjs";
 import { BrandActivityStore } from "resource:///modules/brandbrowser/BrandActivityStore.sys.mjs";
+import { BrandDarkModeService } from "resource:///modules/brandbrowser/BrandDarkModeService.sys.mjs";
 import { BrandDeletionService } from "resource:///modules/brandbrowser/BrandDeletionService.sys.mjs";
 import { BrandFileGuard } from "resource:///modules/brandbrowser/BrandFileGuard.sys.mjs";
 import { BrandRouter } from "resource:///modules/brandbrowser/BrandRouter.sys.mjs";
@@ -110,6 +111,27 @@ export const BrandBrowserGlue = {
     } catch (error) {
       console.error("BrandBrowserGlue: BrandNetError registration failed", error);
     }
+    try {
+      ChromeUtils.registerWindowActor("BrandDarkMode", {
+        parent: {
+          esModuleURI: "resource:///modules/brandbrowser/actors/BrandDarkModeParent.sys.mjs",
+        },
+        child: {
+          esModuleURI: "resource:///modules/brandbrowser/actors/BrandDarkModeChild.sys.mjs",
+          events: {
+            DOMDocElementInserted: { capture: true },
+            DOMContentLoaded: {},
+            pageshow: {},
+          },
+        },
+        matches: ["http://*/*", "https://*/*", "file://*/*"],
+        allFrames: true,
+        includeChrome: false,
+      });
+      this._darkModeRegistered = true;
+    } catch (error) {
+      console.error("BrandBrowserGlue: BrandDarkMode registration failed", error);
+    }
     BrandCatalog.primeRetiredContexts();
     BrandFileGuard.init();
     Services.obs.addObserver(this, beforeShowTopic);
@@ -129,7 +151,10 @@ export const BrandBrowserGlue = {
       }
     };
     BrandBookmarks.armBrowserPlacesWait();
-    await attempt("BrandCatalog", () => BrandCatalog.init());
+    await Promise.all([
+      attempt("BrandCatalog", () => BrandCatalog.init()),
+      attempt("BrandDarkModeService", () => BrandDarkModeService.init()),
+    ]);
     await attempt("BrandBookmarks", () => BrandBookmarks.init());
     await attempt("BrandRouter", () => BrandRouter.init());
     await attempt("BrandDeletionService", () => BrandDeletionService.init());
@@ -394,6 +419,7 @@ export const BrandBrowserGlue = {
     }
   },
   onWindowBeforeShow(win) {
+    BrandDarkModeService.attachWindow(win);
     lazy.hydrateChromeBeforeShow(win);
   },
   onWindowDelayedStartup(win) {
@@ -411,6 +437,7 @@ export const BrandBrowserGlue = {
             return null;
           }
           BrandRouter.attachWindow(win);
+          BrandDarkModeService.attachWindow(win);
           BrandActivityStore.attachWindow(win);
           BrandTabUnloader.attachWindow(win);
           const controller = await lazy.BrandWindowController.attach(win, BrandBackendAdapter);
@@ -444,6 +471,15 @@ export const BrandBrowserGlue = {
     return (this._shutdownPromise ??= this._shutdown());
   },
   async _shutdown() {
+    BrandDarkModeService.uninit();
+    if (this._darkModeRegistered) {
+      try {
+        ChromeUtils.unregisterWindowActor("BrandDarkMode");
+      } catch (error) {
+        console.error("BrandBrowserGlue: BrandDarkMode unregistration failed", error);
+      }
+      this._darkModeRegistered = false;
+    }
     if (this._netErrorRegistered) {
       try {
         ChromeUtils.unregisterWindowActor("BrandNetError");

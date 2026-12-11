@@ -3,6 +3,8 @@
  * You can obtain one at http://mozilla.org/MPL/2.0/. */
 
 import { BrandCatalog } from "resource:///modules/brandbrowser/BrandCatalog.sys.mjs";
+import { BrandDarkModeService } from "resource:///modules/brandbrowser/BrandDarkModeService.sys.mjs";
+import { DARK_MODES, DARK_SURFACE_PRESETS } from "resource:///modules/brandbrowser/core/BrandDarkModeSchema.mjs";
 import { BrandRouter } from "resource:///modules/brandbrowser/BrandRouter.sys.mjs";
 import {
   REFERER_MODES,
@@ -713,6 +715,205 @@ function imageSearchCard(host) {
   render().catch(report);
 }
 
+function darkModeCard(host, win, createFields) {
+  const { ownerDocument: doc } = host;
+  const service = BrandDarkModeService;
+  const notice = append(host, "section");
+  notice.id = "brandbrowser-darkmode-rfp-notice";
+  notice.hidden = true;
+  const explanation = append(notice, "p", "darkmode-rfp-notice");
+  explanation.id = "brandbrowser-darkmode-rfp-explanation";
+  const allow = append(notice, "button", "darkmode-allow-dynamic-theme");
+  allow.id = "brandbrowser-darkmode-allow-dynamic-theme";
+  allow.type = "button";
+  allow.setAttribute("aria-describedby", explanation.id);
+
+  append(host, "h2", "darkmode-heading");
+  append(host, "p", "darkmode-description");
+  const profile = append(host, "section");
+  append(profile, "h3", "darkmode-profile-default");
+  const profileFields = append(profile, "div");
+  profileFields.id = "brandbrowser-darkmode-profile-fields";
+  const renderProfile = createFields(profileFields, DARK_SURFACE_PRESETS, (patch, live) => {
+    if (!live) {
+      save(() => service.setProfileDefault({ ...service.getProfileDefault(), ...patch }));
+    }
+  });
+
+  const brandSection = append(host, "section");
+  brandSection.hidden = true;
+  const brandTitle = append(brandSection, "h3");
+  brandTitle.id = "brandbrowser-darkmode-brand-heading";
+  const inheritLabel = append(brandSection, "label");
+  const inherit = append(inheritLabel, "input");
+  inherit.id = "brandbrowser-darkmode-use-profile-default";
+  inherit.type = "checkbox";
+  append(inheritLabel, "span", "darkmode-use-profile-default");
+  const brandFields = append(brandSection, "fieldset");
+  brandFields.id = "brandbrowser-darkmode-brand-fields";
+  brandFields.setAttribute("aria-labelledby", brandTitle.id);
+  const renderBrand = createFields(brandFields, DARK_SURFACE_PRESETS, (patch, live) => {
+    const uuid = brand?.uuid;
+    if (!live && uuid) {
+      save(() => {
+        const config = service.getBrandDefault(uuid);
+        if (config) {
+          return service.setBrandDefault(uuid, { ...config, ...patch });
+        }
+        return undefined;
+      });
+    }
+  });
+
+  const sitesSection = append(host, "section");
+  sitesSection.hidden = true;
+  append(sitesSection, "h3", "darkmode-remembered-sites");
+  const actions = append(sitesSection, "div");
+  actions.className = "brand-darkmode-site-actions";
+  const search = append(actions, "input", "darkmode-search-sites");
+  search.type = "search";
+  const clear = append(actions, "button", "darkmode-clear-sites");
+  clear.type = "button";
+  const empty = append(sitesSection, "p", "darkmode-no-sites");
+  const table = append(sitesSection, "table");
+  const headings = append(append(table, "thead"), "tr");
+  for (const key of ["site", "mode", "actions"]) {
+    append(headings, "th", "darkmode-column-" + key).scope = "col";
+  }
+  const rows = append(table, "tbody");
+  const status = append(host, "p");
+  status.setAttribute("role", "status");
+
+  let brand;
+  let sites = [];
+  let listRequest = 0;
+  let saveTask = Promise.resolve();
+
+  function save(operation) {
+    status.hidden = true;
+    saveTask = saveTask.then(operation).then(() => {
+      status.hidden = true;
+      refresh();
+    }).catch(() => {
+      status.hidden = false;
+      refresh();
+    });
+    return saveTask;
+  }
+
+  function renderSites() {
+    const query = search.value.trim().toLowerCase();
+    const matched = sites.filter(({ siteKey }) => siteKey.toLowerCase().includes(query));
+    clear.disabled = !sites.length;
+    empty.hidden = Boolean(matched.length);
+    table.hidden = !matched.length;
+    const uuid = brand?.uuid;
+    const fragment = doc.createDocumentFragment();
+    for (const { siteKey, config } of matched) {
+      const row = append(fragment, "tr");
+      const site = {
+        brandUuid: uuid,
+        userContextId: brand.userContextId,
+        siteKey,
+        isPrivate: false,
+      };
+      const heading = append(row, "th");
+      heading.textContent = siteKey;
+      heading.scope = "row";
+      const mode = append(append(row, "td"), "select");
+      localize(mode, "darkmode-site-mode", { site: siteKey });
+      for (const value of DARK_MODES) {
+        const option = append(mode, "option");
+        doc.l10n.setAttributes(option, "brandbrowser-darkmode-mode-" + value);
+        option.value = value;
+      }
+      mode.value = config.mode;
+      mode.addEventListener("change", () => {
+        const value = mode.value;
+        save(() => service.setSiteConfig({ ...site, config: { ...config, mode: value } }));
+      });
+      const reset = append(append(row, "td"), "button", "darkmode-delete-site");
+      reset.type = "button";
+      reset.addEventListener("click", () => save(() => service.resetSiteConfig(site)));
+    }
+    rows.replaceChildren(fragment);
+  }
+
+  function refresh() {
+    const nextBrand = activeBrand(win);
+    if (nextBrand?.uuid !== brand?.uuid) {
+      sites = [];
+      search.value = "";
+      rows.replaceChildren();
+      renderSites();
+    }
+    brand = nextBrand;
+    const accent = brand?.accent;
+    if (/^#[\da-f]{6}$/i.test(accent)) {
+      host.style.setProperty("--darkmode-accent", accent);
+    } else {
+      host.style.removeProperty("--darkmode-accent");
+    }
+    const privacy = brand?.privacy;
+    notice.hidden = !privacy?.resistFingerprinting || Boolean(privacy.allowDynamicTheme);
+    brandSection.hidden = sitesSection.hidden = !brand;
+    const profileConfig = service.getProfileDefault();
+    renderProfile(profileConfig);
+
+    const request = ++listRequest;
+    if (!brand) {
+      return;
+    }
+    localize(brandTitle, "darkmode-brand-default", { brand: brand.name });
+    const config = service.getBrandDefault(brand.uuid);
+    inherit.checked = !config;
+    brandFields.disabled = !config;
+    renderBrand(config ?? profileConfig);
+    const { uuid } = brand;
+    Promise.resolve().then(() => service.listBrandSites(uuid)).then(result => {
+      if (request === listRequest && host.isConnected) {
+        sites = result;
+        renderSites();
+      }
+    }).catch(() => {
+      if (request === listRequest && host.isConnected) {
+        status.hidden = false;
+      }
+    });
+  }
+
+  allow.addEventListener("click", async () => {
+    const uuid = brand?.uuid;
+    if (uuid) {
+      allow.disabled = true;
+      try {
+        await save(() => BrandCatalog.setBrandPrivacy(uuid, { allowDynamicTheme: true }));
+      } finally {
+        allow.disabled = false;
+      }
+    }
+  });
+  inherit.addEventListener("change", () => {
+    const uuid = brand?.uuid;
+    const useProfileDefault = inherit.checked;
+    if (uuid) {
+      save(() => service.setBrandDefault(uuid, useProfileDefault ? null : service.getProfileDefault()));
+    }
+  });
+  search.addEventListener("input", renderSites);
+  clear.addEventListener("click", () => {
+    const uuid = brand?.uuid;
+    if (uuid) {
+      save(() => service.clearBrandSites(uuid));
+    }
+  });
+
+  status.hidden = true;
+  localize(status, "darkmode-save-error");
+  refresh();
+  return refresh;
+}
+
 export const BrandPreferences = {
   init(window, document) {
     if (document.getElementById("brandbrowser-settings-brand-bar")) {
@@ -723,10 +924,16 @@ export const BrandPreferences = {
     sheet.rel = "stylesheet";
     sheet.href = "chrome://browser/content/brandbrowser/brand-preferences.css";
     (document.head ?? document.documentElement).append(sheet);
+    const darkModeUI = {};
+    Services.scriptloader.loadSubScript(
+      "chrome://browser/content/brandbrowser/brand-darkmode-control.js", darkModeUI,
+    );
     const refreshBar = contextBar(window, document);
+    const refreshDarkMode = () => document.querySelector("brand-dark-mode")?.refresh?.();
     const refresh = () => {
       refreshBar(activeBrand(window));
       document.querySelector("brand-website-privacy")?.refresh?.();
+      refreshDarkMode();
     };
 
     // The redesigned pane manager creates these controls with their groups.
@@ -741,6 +948,8 @@ export const BrandPreferences = {
         };
       }],
       ["brand-image-search", "paneSearch", imageSearchCard],
+      ["brand-dark-mode", "paneAppearance", host =>
+        darkModeCard(host, window, darkModeUI.createDarkModeFields)],
     ]) {
       window.customElements.define(tag, class extends window.HTMLElement {
         connectedCallback() {
@@ -752,16 +961,22 @@ export const BrandPreferences = {
         }
       });
       if (!Services.prefs.getBoolPref("browser.settings-redesign.enabled", false)) {
+        const legacyCategory = category === "paneAppearance" &&
+          !document.getElementById("paneAppearance") &&
+          !document.getElementById("template-paneAppearance") &&
+          !document.getElementById("category-appearance") ? "paneGeneral" : category;
         const legacy = document.createElementNS("http://www.w3.org/1999/xhtml", tag);
-        const container = document.getElementById(category);
+        const container = document.getElementById(legacyCategory);
         if (container?.matches("vbox, section, div")) {
           container.prepend(legacy);
           continue;
         }
-        legacy.setAttribute("data-category", category);
+        legacy.setAttribute("data-category", legacyCategory);
         legacy.hidden = true;
         const main = document.getElementById("mainPrefPane");
-        const anchor = main.querySelector(`[data-category="${category}"], #template-${category}, #${category}`);
+        const anchor = main.querySelector(
+          `[data-category="${legacyCategory}"], #template-${legacyCategory}, #${legacyCategory}`,
+        );
         main.insertBefore(legacy, anchor?.closest("#mainPrefPane > *") ?? null);
       }
     }
@@ -772,6 +987,7 @@ export const BrandPreferences = {
           }
         })
       : () => {};
+    const unsubscribeDarkMode = BrandDarkModeService.onChange(refreshDarkMode);
     Services.obs.addObserver(refresh, "brandbrowser-privacy-changed");
     Services.obs.addObserver(refresh, "stratacat-profile-hardening-changed");
     document.addEventListener("visibilitychange", () => {
@@ -781,6 +997,7 @@ export const BrandPreferences = {
     });
     window.addEventListener("unload", () => {
       unsubscribe();
+      unsubscribeDarkMode();
       Services.obs.removeObserver(refresh, "brandbrowser-privacy-changed");
       Services.obs.removeObserver(refresh, "stratacat-profile-hardening-changed");
     }, { once: true });

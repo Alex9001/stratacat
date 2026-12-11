@@ -1,0 +1,61 @@
+diff --git a/dom/base/Document.cpp b/dom/base/Document.cpp
+--- a/dom/base/Document.cpp
++++ b/dom/base/Document.cpp
+@@ -20929,18 +20929,29 @@
+ ColorScheme Document::DefaultColorScheme() const {
+   return LookAndFeel::ColorSchemeForStyle(*this, {GetColorSchemeBits()});
+ }
+ 
+ ColorScheme Document::PreferredColorScheme(IgnoreRFP aIgnoreRFP) const {
++  if (BrowsingContext* bc = GetBrowsingContext()) {
++    if (bc->IsContent()) {
++      auto explicitOverride = bc->Top()->PrefersColorSchemeOverride();
++      if (explicitOverride != dom::PrefersColorSchemeOverride::None) {
++        return explicitOverride == dom::PrefersColorSchemeOverride::Dark
++                   ? ColorScheme::Dark
++                   : ColorScheme::Light;
++      }
++    }
++  }
++
+   if (ShouldResistFingerprinting(RFPTarget::CSSPrefersColorScheme) &&
+       aIgnoreRFP == IgnoreRFP::No) {
+     return ColorScheme::Light;
+   }
+ 
+   if (nsPresContext* pc = GetPresContext()) {
+     if (auto scheme = pc->GetOverriddenOrEmbedderColorScheme()) {
+       return *scheme;
+     }
+   }
+ 
+   return PreferenceSheet::PrefsFor(*this).mColorScheme;
+ }
+diff --git a/browser/components/preferences/config/appearance.mjs b/browser/components/preferences/config/appearance.mjs
+--- a/browser/components/preferences/config/appearance.mjs
++++ b/browser/components/preferences/config/appearance.mjs
+@@ -95,7 +95,12 @@
+ Preferences.addSetting({ id: "relatedSettingsBoxGroup" });
++Preferences.addSetting({ id: "brandDarkMode" });
+ 
+ SettingGroupManager.registerGroups({
++  brandDarkMode: {
++    card: "never",
++    items: [{ id: "brandDarkMode", control: "brand-dark-mode" }],
++  },
+   appearance: {
+     l10nId: "appearance-group2",
+     iconSrc: "chrome://global/skin/icons/defaultFavicon.svg",
+     headingLevel: 2,
+diff --git a/browser/components/preferences/preferences.js b/browser/components/preferences/preferences.js
+--- a/browser/components/preferences/preferences.js
++++ b/browser/components/preferences/preferences.js
+@@ -245,7 +245,7 @@ const CONFIG_PANES = Object.freeze({
+   appearance: {
+     l10nId: "preferences-appearance-header",
+-    groupIds: ["appearance", "browserTheme", "relatedSettings"],
++    groupIds: ["appearance", "brandDarkMode", "browserTheme", "relatedSettings"],
+     module: "chrome://browser/content/preferences/config/appearance.mjs",
+     iconSrc: "chrome://global/skin/icons/eye.svg",
+     visible: () => srdSectionPrefs.all,
+   },

@@ -10,6 +10,7 @@ EXTRA_JS_MODULES.brandbrowser += [
     "BrandBookmarks.sys.mjs",
     "BrandBrowserGlue.sys.mjs",
     "BrandCatalog.sys.mjs",
+    "BrandDarkModeService.sys.mjs",
     "BrandDeletionService.sys.mjs",
     "BrandFileGuard.sys.mjs",
     "BrandImageSearch.sys.mjs",
@@ -23,6 +24,9 @@ EXTRA_JS_MODULES.brandbrowser += [
 
 EXTRA_JS_MODULES.brandbrowser.core += [
     "core/BrandAgentProtocol.mjs",
+    "core/BrandDarkColorMath.mjs",
+    "core/BrandDarkCssEngine.mjs",
+    "core/BrandDarkModeSchema.mjs",
     "core/BrandEndpointPolicy.mjs",
     "core/BrandFileGuardLogic.mjs",
     "core/BrandInvariantLocks.mjs",
@@ -36,6 +40,8 @@ EXTRA_JS_MODULES.brandbrowser.core += [
 EXTRA_JS_MODULES.brandbrowser.actors += [
     "actors/BrandAgentChild.sys.mjs",
     "actors/BrandAgentParent.sys.mjs",
+    "actors/BrandDarkModeChild.sys.mjs",
+    "actors/BrandDarkModeParent.sys.mjs",
     "actors/BrandNetErrorChild.sys.mjs",
     "actors/BrandNetErrorParent.sys.mjs",
 ]

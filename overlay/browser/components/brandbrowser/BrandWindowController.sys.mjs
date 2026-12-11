@@ -5,6 +5,8 @@
 import { BrowserWindowTracker } from "resource:///modules/BrowserWindowTracker.sys.mjs";
 import { SessionStore } from "resource:///modules/sessionstore/SessionStore.sys.mjs";
 import { PrivateBrowsingUtils } from "resource://gre/modules/PrivateBrowsingUtils.sys.mjs";
+import { BrandDarkModeService } from "resource:///modules/brandbrowser/BrandDarkModeService.sys.mjs";
+import { DARK_SURFACE_PRESETS } from "resource:///modules/brandbrowser/core/BrandDarkModeSchema.mjs";
 
 const HTML = "http://www.w3.org/1999/xhtml";
 const ACTIVE_BRAND_KEY = "brandbrowser-active-brand";
@@ -194,12 +196,21 @@ export class BrandWindowController {
     this.curtain.setAttribute("aria-hidden", "true");
 
     const ui = {};
-    for (const file of ["brand-rail.js", "brand-dialogs.js", "brand-drawer.js"]) {
+    for (const file of [
+      "brand-rail.js", "brand-dialogs.js", "brand-drawer.js", "brand-darkmode-control.js",
+    ]) {
       Services.scriptloader.loadSubScript(this.contentBase + file, ui);
     }
     this.rail = new ui.BrandRail(this, railRoot);
     this.dialogs = new ui.BrandDialogs(this);
     this.drawer = new ui.BrandDrawer(this, this.contentBox);
+    const pageActions = document.getElementById("page-action-buttons");
+    const popupSet = document.getElementById("mainPopupSet");
+    if (pageActions && popupSet) {
+      this.darkMode = new ui.BrandDarkModeControl(
+        this, BrandDarkModeService, DARK_SURFACE_PRESETS, pageActions, popupSet,
+      );
+    }
     this.mountAgentShareControls();
     this.mountImageSearchMenu();
 
@@ -218,6 +229,9 @@ export class BrandWindowController {
       onLocationChange: (targetBrowser, webProgress, request, location) => {
         if (!webProgress?.isTopLevel || !location?.spec || this.destroyed) {
           return;
+        }
+        if (targetBrowser === this.browser.selectedBrowser) {
+          this.darkMode?.refresh();
         }
         const tab = this.browser.getTabForBrowser?.(targetBrowser);
         if (!tab || tab.closing || Number(tab.getAttribute("usercontextid")) > 0) {
@@ -809,6 +823,7 @@ export class BrandWindowController {
     const tab = event.target;
     switch (event.type) {
       case "TabSelect":
+        this.darkMode?.refresh();
         this.updateTabAgentState(tab);
         this.updateAgentShareControls();
         this.syncUserContextIndicator();
@@ -906,7 +921,10 @@ export class BrandWindowController {
     const key = event.key.toLowerCase();
     const accel = event.ctrlKey || event.metaKey;
     let action;
-    if (accel && event.altKey && !event.shiftKey && key === "k") {
+    if (!accel && event.altKey && event.shiftKey && key === "d" &&
+        this.darkMode && !this.darkMode.toggle.disabled) {
+      action = () => this.darkMode.toggleSite();
+    } else if (accel && event.altKey && !event.shiftKey && key === "k") {
       action = () => this.dialogs.openQuickSwitcher();
     } else if (accel && !event.altKey && !event.shiftKey && key === "e") {
       // Firefox binds its alternate search shortcut to Ctrl+J on Linux.
@@ -1033,6 +1051,7 @@ export class BrandWindowController {
     }
     this.updateTitle();
     this.rail.render();
+    this.darkMode?.refresh();
     this.syncUserContextIndicator();
     this.scheduleUserContextSync();
   }
@@ -1481,6 +1500,7 @@ export class BrandWindowController {
     this.resetUserContextIndicator();
     this.window.cancelAnimationFrame(this.curtainFrame ?? 0);
     this.window.cancelAnimationFrame(this.statusFrame ?? 0);
+    this.darkMode?.destroy();
     this.dialogs?.destroy();
     this.rail?.destroy();
     this.drawer?.destroy();

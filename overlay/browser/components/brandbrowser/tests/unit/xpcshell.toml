@@ -5,6 +5,7 @@ stratacat-appdir = "browser"
 
 ["test_backend_adapter.js"]
 ["test_catalog_lifecycle.js"]
+["test_dark_mode_persistence.js"]
 ["test_deletion_tombstone.js"]
 ["test_route_policy_failclosed.js"]
 ["test_startup_recovery.js"]

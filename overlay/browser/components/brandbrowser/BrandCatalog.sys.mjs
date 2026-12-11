@@ -23,9 +23,26 @@ import {
   allocateNextUserContextId,
 } from "resource:///modules/brandbrowser/core/BrandSchema.mjs";
 import { normalizeAllowedOrigins } from "resource:///modules/brandbrowser/core/BrandAgentProtocol.mjs";
+import {
+  canonicalizeSiteKey,
+  normalizeDarkConfig,
+} from "resource:///modules/brandbrowser/core/BrandDarkModeSchema.mjs";
 import { isRoutedBrand, ROUTE_TYPES } from "resource:///modules/brandbrowser/core/BrandRoutePolicy.mjs";
 
 const WIPED_CONTAINER = Symbol("wiped container");
+export const DARK_RULES_CHANGED = "stratacat-dark-mode-rules-changed";
+
+function darkConfigFromRow(row) {
+  return normalizeDarkConfig(JSON.parse(row.getResultByName("config_json")));
+}
+
+function darkSiteFromRow(row) {
+  return {
+    siteKey: row.getResultByName("site_key"),
+    config: darkConfigFromRow(row),
+    updatedAt: row.getResultByName("updated_at"),
+  };
+}
 
 export class VpnProvenanceError extends Error {
   constructor(brandUuid, policyRevision, action) {
@@ -435,6 +452,8 @@ export const BrandCatalog = {
   _queue: Promise.resolve(),
   _brandCache: new Map(),
   _privacyByBrand: new Map(),
+  _darkSiteWipe: null,
+  _darkSiteWipeEpochs: new Map(),
   _retiredContextIds: new Set(),
   _recovery: null,
   _listeners: new Set(),
@@ -744,6 +763,145 @@ export const BrandCatalog = {
     return result;
   },
 
+  getBrandDarkDefault(uuid) {
+    return this._run(async () => {
+      const [row] = await this._db.execute(
+        "SELECT config_json FROM brand_dark_defaults WHERE brand_id=:uuid",
+        { uuid },
+      );
+      return row ? darkConfigFromRow(row) : null;
+    });
+  },
+
+  setBrandDarkDefault(uuid, configOrNull) {
+    return this._run(async () => {
+      const brand = await this.assertBrandWritable(uuid);
+      const config = configOrNull === null ? null : normalizeDarkConfig(configOrNull);
+      if (config) {
+        await this._db.execute(
+          `INSERT INTO brand_dark_defaults(brand_id,config_json,updated_at) VALUES(:uuid,:json,:time)
+           ON CONFLICT(brand_id) DO UPDATE SET config_json=excluded.config_json,updated_at=excluded.updated_at`,
+          { uuid: brand.uuid, json: JSON.stringify(config), time: Date.now() },
+        );
+      } else {
+        await this._db.execute("DELETE FROM brand_dark_defaults WHERE brand_id=:uuid", {
+          uuid: brand.uuid,
+        });
+      }
+      Services.obs.notifyObservers(null, DARK_RULES_CHANGED);
+      return config;
+    });
+  },
+
+  listBrandDarkSites(uuid) {
+    return this._run(async () => {
+      const rows = await this._db.execute(
+        `SELECT site_key,config_json,updated_at FROM brand_dark_sites
+         WHERE brand_id=:uuid ORDER BY updated_at DESC,site_key`,
+        { uuid },
+      );
+      return rows.map(darkSiteFromRow);
+    });
+  },
+
+  getBrandDarkSite(uuid, siteKey) {
+    return this._run(async () => {
+      const [row] = await this._db.execute(
+        "SELECT config_json FROM brand_dark_sites WHERE brand_id=:uuid AND site_key=:siteKey",
+        { uuid, siteKey: canonicalizeSiteKey(siteKey) },
+      );
+      return row ? darkConfigFromRow(row) : null;
+    });
+  },
+
+  setBrandDarkSite(uuid, siteKey, config) {
+    const cachedUuid = (this.getCachedBrand(uuid) ?? this.getCachedBrandByContextId(uuid))?.uuid ?? uuid;
+    const wipeEpoch = this._darkSiteWipeEpochs.get(cachedUuid);
+    return this._run(async () => {
+      const brand = await this.assertBrandWritable(uuid);
+      if (wipeEpoch !== this._darkSiteWipeEpochs.get(brand.uuid)) {
+        throw new Error("Brand data was wiped before the site rule could be saved");
+      }
+      siteKey = canonicalizeSiteKey(siteKey);
+      if (!siteKey) {
+        throw new TypeError("Invalid dark-mode site");
+      }
+      config = normalizeDarkConfig(config);
+      await this._db.execute(
+        `INSERT INTO brand_dark_sites(brand_id,site_key,mode,config_json,updated_at)
+         VALUES(:uuid,:siteKey,:mode,:json,:time)
+         ON CONFLICT(brand_id,site_key) DO UPDATE SET
+           mode=excluded.mode,config_json=excluded.config_json,updated_at=excluded.updated_at`,
+        { uuid: brand.uuid, siteKey, mode: config.mode, json: JSON.stringify(config), time: Date.now() },
+      );
+      Services.obs.notifyObservers(null, DARK_RULES_CHANGED);
+      return config;
+    });
+  },
+
+  deleteBrandDarkSite(uuid, siteKey) {
+    return this._run(async () => {
+      const brand = await this.assertBrandWritable(uuid);
+      await this._db.execute(
+        "DELETE FROM brand_dark_sites WHERE brand_id=:uuid AND site_key=:siteKey",
+        { uuid: brand.uuid, siteKey: canonicalizeSiteKey(siteKey) },
+      );
+      Services.obs.notifyObservers(null, DARK_RULES_CHANGED);
+    });
+  },
+
+  clearBrandDarkSites(uuid, { retiring = false, wipeScope } = {}) {
+    const inQueuedWipe = wipeScope && wipeScope === this._darkSiteWipe && wipeScope.uuid === uuid;
+    const clear = async () => {
+      const brand = await this.assertBrandWritable(uuid, { retiring });
+      await this._db.execute("DELETE FROM brand_dark_sites WHERE brand_id=:uuid", {
+        uuid: brand.uuid,
+      });
+      if (inQueuedWipe) {
+        // Edits already queued for the old route must not restore wiped hosts.
+        this._darkSiteWipeEpochs.set(brand.uuid, wipeScope);
+      }
+      Services.obs.notifyObservers(null, DARK_RULES_CHANGED, String(brand.userContextId));
+    };
+    // Route downgrade already holds the queue across the wipe and route save.
+    if (inQueuedWipe) {
+      return clear();
+    }
+    return this._run(clear);
+  },
+
+  getAllDarkRulesForSync() {
+    return this._run(async () => {
+      const brandDefaults = new Map();
+      const siteRules = new Map();
+      const rows = await this._db.execute(`
+        SELECT b.user_context_id,d.config_json,NULL AS site_key
+        FROM brand_dark_defaults d JOIN brands b ON b.id=d.brand_id
+        WHERE b.state NOT IN ('deleting','deleted')
+        UNION ALL
+        SELECT b.user_context_id,s.config_json,s.site_key
+        FROM brand_dark_sites s JOIN brands b ON b.id=s.brand_id
+        WHERE b.state NOT IN ('deleting','deleted')`);
+      for (const row of rows) {
+        const userContextId = row.getResultByName("user_context_id");
+        if (this.isContextIdRetiredCached(userContextId)) {
+          continue;
+        }
+        const config = darkConfigFromRow(row);
+        const siteKey = row.getResultByName("site_key");
+        if (siteKey === null) {
+          brandDefaults.set(userContextId, config);
+        } else {
+          if (!siteRules.has(userContextId)) {
+            siteRules.set(userContextId, new Map());
+          }
+          siteRules.get(userContextId).set(siteKey, config);
+        }
+      }
+      return { brandDefaults, siteRules };
+    });
+  },
+
   getCachedBrandPrivacy(uuid) {
     return this.getCachedBrand(uuid)
       ? this._privacyByBrand.get(uuid) ?? DEFAULT_BRAND_PRIVACY
@@ -847,11 +1005,11 @@ export const BrandCatalog = {
       this.isContextIdRetiredCached(brand?.userContextId ?? id)
     );
   },
-  async assertBrandWritable(uuid) {
+  async assertBrandWritable(uuid, { retiring = false } = {}) {
     await this.init();
     const brand =
       this.getCachedBrand(uuid) ?? this.getCachedBrandByContextId(uuid);
-    if (!brand || this.isDeletionPendingCached(uuid)) {
+    if (!brand || (this.isDeletionPendingCached(uuid) && !(retiring && brand.deletionState))) {
       throw new Error("Unknown or retired profile");
     }
     return brand;
@@ -902,11 +1060,13 @@ export const BrandCatalog = {
       const route = await persistRoute(nextRoute);
       const { userContextId } = brand;
       lazy.BrandRouter.blockContext(userContextId, "vpn-wipe");
+      const wipeScope = (this._darkSiteWipe = { uuid });
       try {
         await lazy.BrandTunnelManager.stopTunnel(uuid);
-        await lazy.BrandDeletionService.wipeContainerData(brand);
+        await lazy.BrandDeletionService.wipeContainerData(brand, { wipeScope });
         return await this._save({ route }, uuid, WIPED_CONTAINER);
       } finally {
+        this._darkSiteWipe = null;
         lazy.BrandRouter.unblockContext(userContextId, "vpn-wipe");
         // Resume the previously committed route if stopping or scrubbing failed.
         this.notifyListeners("brands");
@@ -1323,6 +1483,7 @@ export const BrandCatalog = {
         );
       });
       this._retiredContextIds.add(brand.userContextId);
+      Services.obs.notifyObservers(null, DARK_RULES_CHANGED, String(brand.userContextId));
       await this._refresh();
       this.notifyListeners("brands");
     });
@@ -1420,6 +1581,11 @@ export const BrandCatalog = {
         );
       });
       this._privacyByBrand.delete(uuid);
+      this._darkSiteWipeEpochs.delete(uuid);
+      const userContextId = brand?.userContextId ?? snapshot?.userContextId;
+      if (userContextId) {
+        Services.obs.notifyObservers(null, DARK_RULES_CHANGED, String(userContextId));
+      }
       await this._refresh();
       this.notifyListeners("brands");
     });
@@ -1562,6 +1728,7 @@ export const BrandCatalog = {
     this._initPromise = null;
     this._brandCache.clear();
     this._privacyByBrand.clear();
+    this._darkSiteWipeEpochs.clear();
     this._retiredContextIds.clear();
     this._recovery = null;
     try {

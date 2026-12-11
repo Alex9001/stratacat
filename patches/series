@@ -21,6 +21,7 @@
 0021-strip-telemetry-nimbus-ai.patch
 0022-per-brand-referer-spoofing.patch
 0023-tor-and-hardening-ports.patch
+0024-per-site-color-scheme-override-and-rfp.patch
 
 # --- Upstream Mozilla Security Backports (auto-pruned on ESR bump) ---
 backports/bug2045809-orb-cache-reuse.patch
