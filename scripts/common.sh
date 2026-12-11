@@ -185,7 +185,7 @@ ensure_xpi() (
     mkdir -p -- "$(dirname -- "$xpi")"
     download=$(mktemp "$xpi.part.XXXXXXXX")
     trap 'rm -f -- "$download"' EXIT
-    curl --fail --location --silent --show-error --retry 3 --output "$download" "$url" ||
+    curl --http1.1 --fail --location --silent --show-error --retry 5 --retry-delay 3 --retry-all-errors --output "$download" "$url" ||
         die "Failed to download $filename"
     "$verify" "$download" || die "SHA-256 mismatch for $filename"
     [[ ! -d "$xpi" ]] || die "Expected a file at $xpi"
