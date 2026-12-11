@@ -1,8 +1,57 @@
+:root {
+  --card-padding: 1.25rem;
+  --card-padding-inline: 1.25rem;
+  --card-padding-block: 1.25rem;
+  --card-heading-padding-inline: 1.25rem;
+  --box-padding: var(--space-medium) var(--space-large);
+}
+
+.pane-container {
+  padding-block-end: var(--space-xxlarge, 2rem);
+}
+
+#brandbrowser-settings-brand-bar {
+  padding: var(--space-medium) var(--space-large);
+}
+
+#brandbrowser-privacy-card,
+#brandbrowser-image-search-card {
+  padding: var(--card-padding-block) var(--card-padding-inline);
+}
+
+#brandbrowser-privacy-card fieldset > fieldset {
+  margin-block-start: var(--space-small);
+}
+
+#brandbrowser-privacy-card fieldset > fieldset > legend {
+  padding: 0;
+  margin-block-end: var(--space-xxsmall);
+  font-weight: var(--font-weight-semibold, 600);
+}
+
+#brandbrowser-privacy-card > fieldset > :last-child {
+  margin-block-end: 0;
+}
+
+.brandbrowser-geo-spoof-panel {
+  padding: var(--space-medium) var(--space-large);
+}
+
 #brandbrowser-profile-hardening {
-  padding: 1rem;
-  margin-block-end: 1rem;
+  padding: var(--card-padding-block) var(--card-padding-inline);
+  margin-block-end: var(--space-medium, 1rem);
+  background: var(--background-color-box);
   border: 1px solid var(--border-color, GrayText);
-  border-radius: 8px;
+  border-radius: 0;
+}
+#brandbrowser-profile-hardening > h2 {
+  margin-block: 0 var(--space-medium, 0.75rem);
+}
+#brandbrowser-profile-hardening > :first-child {
+  margin-block-start: 0;
+}
+#brandbrowser-profile-hardening > :last-child {
+  margin-block-end: 0;
 }
 #brandbrowser-profile-hardening .brandbrowser-preset-grid {
   display: grid;
@@ -72,15 +121,19 @@ brand-dark-mode :is(h2, h3, p) {
 
 brand-dark-mode > section {
   display: grid;
-  gap: 8px;
-  padding-block: 12px;
+  gap: 10px;
+  padding-block: var(--card-padding-block, 1.25rem);
   border-block-start: 1px solid var(--darkmode-border);
+}
+
+brand-dark-mode > section:last-of-type {
+  padding-block-end: var(--space-small, 0.5rem);
 }
 
 #brandbrowser-darkmode-rfp-notice {
   border: 1px solid var(--darkmode-border);
   border-inline-start: 3px solid var(--darkmode-accent);
-  padding: 12px;
+  padding: var(--card-padding-block, 1.25rem) var(--card-padding-inline, 1.25rem);
   background: color-mix(in srgb, var(--darkmode-accent) 10%, transparent);
 }
 

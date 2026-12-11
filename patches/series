@@ -23,6 +23,7 @@
 0023-tor-and-hardening-ports.patch
 0024-per-site-color-scheme-override-and-rfp.patch
 0025-stealth-paint-dark-mode.patch
+0026-settings-padding-and-home-pane.patch
 
 # --- Upstream Mozilla Security Backports (auto-pruned on ESR bump) ---
 backports/bug2045809-orb-cache-reuse.patch

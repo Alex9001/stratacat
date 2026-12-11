@@ -1,0 +1,90 @@
+diff --git a/browser/components/preferences/config/home-startup.mjs b/browser/components/preferences/config/home-startup.mjs
+--- a/browser/components/preferences/config/home-startup.mjs
++++ b/browser/components/preferences/config/home-startup.mjs
+@@ -86,6 +86,23 @@
+     startupHome: window.createStartupConfig(),
+   });
+ 
++  try {
++    SettingGroupManager.get("homepage");
++  } catch {
++    try {
++      const { Management } = ChromeUtils.importESModule(
++        "resource://gre/modules/Extension.sys.mjs"
++      );
++      Management.asyncLoadSettingsModules();
++      const { AboutPreferences } = ChromeUtils.importESModule(
++        "resource://newtab/lib/AboutPreferences.sys.mjs"
++      );
++      new AboutPreferences().observe(window);
++    } catch (ex) {
++      console.error("Failed to register homepage setting groups", ex);
++    }
++  }
++
+   document.addEventListener(
+     "paneshown",
+     event => {
+diff --git a/browser/extensions/newtab/lib/AboutPreferences.sys.mjs b/browser/extensions/newtab/lib/AboutPreferences.sys.mjs
+--- a/browser/extensions/newtab/lib/AboutPreferences.sys.mjs
++++ b/browser/extensions/newtab/lib/AboutPreferences.sys.mjs
+@@ -1195,7 +1195,7 @@
+     // toggle reacts to pref changes without a page refresh; the trainhopConfig
+     // half is a snapshot (Nimbus sets it at load, it doesn't change live). The
+     // dep id matches the registry trainhopEnabledKey by convention.
+-    const widgetPrefs = this.store.getState()?.Prefs?.values ?? {};
++    const widgetPrefs = this.store?.getState()?.Prefs?.values ?? {};
+     const widgetToggleVisible = registryId => {
+       const widget = WIDGET_REGISTRY.find(w => w.id === registryId);
+       // Resolve via the shared registry helper, but feed the LIVE system-pref
+diff --git a/browser/themes/shared/preferences/preferences.css b/browser/themes/shared/preferences/preferences.css
+--- a/browser/themes/shared/preferences/preferences.css
++++ b/browser/themes/shared/preferences/preferences.css
+@@ -18,8 +18,11 @@
+   }
+   --select-max-width: 20rem;
+ 
+-  --card-padding-inline: var(--space-medium);
+-  --card-padding-block: var(--space-small);
++  --card-padding: 1.25rem;
++  --card-padding-inline: 1.25rem;
++  --card-padding-block: 1.25rem;
++  --card-heading-padding-inline: 1.25rem;
++  --box-padding: var(--space-medium) var(--space-large);
+ 
+   @media -moz-pref("browser.settings-redesign.enabled") {
+     --background-color-canvas: light-dark(var(--color-gray-0), var(--color-gray-90));
+@@ -120,6 +123,7 @@
+   min-width: 0;
+   /* Used to prevent cutting off the borders of the setting-controls */
+   margin-inline-start: 1px;
++  padding-block-end: var(--space-xxlarge);
+ }
+ 
+ #mainPrefPane {
+@@ -1710,7 +1714,7 @@
+   background: var(--background-color-box);
+   border: 1px solid var(--border-color);
+   border-radius: 0;
+-  padding: var(--space-small) var(--space-medium);
++  padding: var(--card-padding-block) var(--card-padding-inline);
+ }
+ 
+ #brandbrowser-settings-brand-bar,
+@@ -1727,6 +1731,7 @@
+ 
+ #brandbrowser-settings-brand-bar {
+   margin-block-start: var(--space-small);
++  padding: var(--space-medium) var(--space-large);
+ }
+ 
+ #brandbrowser-settings-brand-bar select {
+@@ -1851,7 +1856,7 @@
+ .brandbrowser-geo-spoof-panel {
+   margin-inline-start: var(--space-xlarge);
+   border: 1px solid var(--border-color);
+-  padding: var(--space-small);
++  padding: var(--space-medium) var(--space-large);
+ }
+ 
+ .brandbrowser-geo-spoof-grid {
