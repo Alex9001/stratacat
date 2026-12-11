@@ -372,7 +372,24 @@ try {
 if ($StagedVcBin) {
     $env:PATH = ($StagedVcBin + ';' + $env:PATH)
 }
-$env:PATH = ($env:PATH + ';' + (Join-Path $MozillaBuildDir 'bin') + ';' + (Join-Path $MozillaBuildDir 'msys2\usr\bin'))
+$env:PATH = ($env:PATH + ';' + (Join-Path $MozillaBuildDir 'bin') + ';' + (Join-Path $MozillaBuildDir 'mozmake') + ';' + (Join-Path $MozillaBuildDir 'msys2\mingw64\bin') + ';' + (Join-Path $MozillaBuildDir 'msys2\usr\bin'))
+$MakeExe = $null
+foreach ($makeName in @('mozmake.exe', 'mingw32-make.exe', 'gmake.exe', 'make.exe')) {
+    $hit = Get-ChildItem -LiteralPath $MozillaBuildDir -Recurse -Filter $makeName -File -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($hit) {
+        $MakeExe = $hit.FullName
+        break
+    }
+}
+if (-not $MakeExe) {
+    $MakeExe = (Get-Command mozmake, mingw32-make, gmake, make -ErrorAction SilentlyContinue | Select-Object -First 1).Source
+}
+if (-not $MakeExe) {
+    throw "Could not locate mozmake.exe / gmake.exe under $MozillaBuildDir or host PATH"
+}
+$env:PATH = ((Split-Path -Parent $MakeExe) + ';' + $env:PATH)
+$env:GMAKE = ($MakeExe -replace '\\', '/')
+$env:MAKE = $env:GMAKE
 $CbindgenExe = Join-Path $JobTools 'cargo\bin\cbindgen.exe'
 if (-not (Test-Path -LiteralPath $CbindgenExe -PathType Leaf)) {
     throw "Missing cbindgen.exe at $CbindgenExe"
@@ -386,6 +403,7 @@ Write-Host "Rust:     $(rustc --version)"
 Write-Host "Cargo:    $(cargo --version)"
 Write-Host "Node:     $(& $NodeExe --version)"
 Write-Host "NASM:     $(& $NasmExe -v)"
+Write-Host "GMAKE:    $env:GMAKE"
 Write-Host "cbindgen: $(& $CbindgenExe --version)"
 Write-Host "clang-cl: $((& clang-cl --version | Select-Object -First 1))"
 Write-Host "VC_PATH=$env:VC_PATH"
