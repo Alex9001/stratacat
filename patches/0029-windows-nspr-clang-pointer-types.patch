@@ -1,0 +1,45 @@
+--- a/nsprpub/pr/src/md/windows/w95sock.c
++++ b/nsprpub/pr/src/md/windows/w95sock.c
+@@ -95,13 +95,13 @@
+ }
+ 
+ PRInt32 _MD_SocketAvailable(PRFileDesc* fd) {
+-  PRInt32 result;
++  u_long result;
+ 
+   if (ioctlsocket(fd->secret->md.osfd, FIONREAD, &result) < 0) {
+     PR_SetError(PR_BAD_DESCRIPTOR_ERROR, WSAGetLastError());
+     return -1;
+   }
+-  return result;
++  return (PRInt32)result;
+ }
+ 
+ PROsfd _MD_Accept(PRFileDesc* fd, PRNetAddr* raddr, PRUint32* rlen,
+@@ -302,7 +302,7 @@
+ static PRStatus PR_CALLBACK _pr_set_connectex(void) {
+   _pr_win_connectex = NULL;
+   SOCKET sock;
+-  PRInt32 dwBytes;
++  DWORD dwBytes;
+   int rc;
+ 
+   /* Dummy socket needed for WSAIoctl */
+--- a/nsprpub/pr/src/md/windows/ntio.c
++++ b/nsprpub/pr/src/md/windows/ntio.c
+@@ -2378,13 +2378,13 @@
+ }
+ 
+ PRInt32 _PR_MD_SOCKETAVAILABLE(PRFileDesc* fd) {
+-  PRInt32 result;
++  u_long result;
+ 
+   if (ioctlsocket(fd->secret->md.osfd, FIONREAD, &result) < 0) {
+     PR_SetError(PR_BAD_DESCRIPTOR_ERROR, WSAGetLastError());
+     return -1;
+   }
+-  return result;
++  return (PRInt32)result;
+ }
+ 
+ PRInt32 _PR_MD_PIPEAVAILABLE(PRFileDesc* fd) {

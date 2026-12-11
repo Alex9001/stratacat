@@ -17,3 +17,4 @@ ac_add_options --target=x86_64-pc-windows-msvc
 
 mk_add_options "MOZ_OBJDIR=${STRATACAT_OBJ_DIR:-@TOPSRCDIR@/obj-stratacat-windows-x86_64}"
 export MOZ_APP_REMOTINGNAME=stratacat
+export CFLAGS="${CFLAGS:-} -Wno-error=incompatible-pointer-types"
