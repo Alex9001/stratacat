@@ -76,7 +76,7 @@ if (-not (Test-Path -LiteralPath $GoExe -PathType Leaf)) {
 $SevenZr = Join-Path $JobTools '7zr.exe'
 $SevenZInstaller = Join-Path $JobTools '7z2301-x64.exe'
 $SevenZDir = Join-Path $JobTools '7zip'
-$MozillaBuildInstaller = Join-Path $JobTools 'MozillaBuildSetup-Latest.exe'
+$MozillaBuildInstaller = Join-Path $JobTools 'MozillaBuildSetup-4.1.exe'
 $MozillaBuildDir = Join-Path $JobTools 'mbld'
 
 Invoke-Checked 'curl.exe' @('-fsSL', '--retry', '3', '-o', $SevenZr, 'https://www.7-zip.org/a/7zr.exe')
@@ -87,7 +87,7 @@ if (-not (Test-Path -LiteralPath $SevenZ -PathType Leaf)) {
     throw "Missing extracted 7z.exe at $SevenZ"
 }
 
-Invoke-Checked 'curl.exe' @('-fsSL', '--retry', '3', '-o', $MozillaBuildInstaller, 'https://ftp.mozilla.org/pub/mozilla/libraries/win32/MozillaBuildSetup-Latest.exe')
+Invoke-Checked 'curl.exe' @('-fsSL', '--retry', '3', '-o', $MozillaBuildInstaller, 'https://ftp.mozilla.org/pub/mozilla/libraries/win32/MozillaBuildSetup-4.1.exe')
 Invoke-Checked $SevenZ @('x', '-y', "-o$MozillaBuildDir", $MozillaBuildInstaller)
 
 $VersionFile = Join-Path $MozillaBuildDir 'VERSION'
@@ -382,7 +382,10 @@ foreach ($makeName in @('mozmake.exe', 'mingw32-make.exe', 'gmake.exe', 'make.ex
     }
 }
 if (-not $MakeExe) {
-    $MakeExe = (Get-Command mozmake, mingw32-make, gmake, make -ErrorAction SilentlyContinue | Select-Object -First 1).Source
+    $cmd = Get-Command mozmake, mingw32-make, gmake, make -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($cmd) {
+        $MakeExe = $cmd.Source
+    }
 }
 if (-not $MakeExe) {
     throw "Could not locate mozmake.exe / gmake.exe under $MozillaBuildDir or host PATH"
