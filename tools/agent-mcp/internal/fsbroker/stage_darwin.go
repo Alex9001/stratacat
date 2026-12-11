@@ -9,8 +9,9 @@ import (
 	"syscall"
 )
 
-// O_NOFOLLOW_ANY makes XNU check every path component during lookup.
-const darwinNoFollow = 0x20000000 | syscall.O_NOFOLLOW
+// O_NOFOLLOW_ANY makes XNU reject symlinks in every path component (including
+// the final component); combining it with O_NOFOLLOW causes XNU to return EINVAL.
+const darwinNoFollow = 0x20000000
 
 func StageFileWithLimit(rootDir, path, destDir string, maxSize int64) (*StagedAsset, error) {
 	root, dest, err := stagingDirectories(rootDir, path, destDir, maxSize)
