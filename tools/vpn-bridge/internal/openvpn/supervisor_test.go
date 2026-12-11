@@ -31,6 +31,57 @@ type gateLog struct{ bytes.Buffer }
 
 func (*gateLog) Close() error { return nil }
 
+func TestBuildNetnsPlanDefaultNamespace(t *testing.T) {
+	names := make(map[string]bool)
+	for _, path := range []string{"vpn.profile.1.ovpn", "vpn.profile.2.ovpn"} {
+		plan, err := BuildNetnsPlan(path, NetnsOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !validNamespace(plan.Namespace) || names[plan.Namespace] {
+			t.Fatalf("invalid or duplicate default namespace %q", plan.Namespace)
+		}
+		names[plan.Namespace] = true
+	}
+}
+
+func TestSupervisorNamespaceOwnershipAfterExit(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	plan, err := BuildNetnsPlan("client.ovpn", NetnsOptions{Namespace: "owned", HostInterface: "eth0"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	runner := &recordingRunner{block: make(chan struct{}), failAt: len(plan.Setup) + 1}
+	s, err := NewSupervisor(plan, SupervisorOptions{Runner: runner, SkipPreflight: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer s.Stop(ctx)
+	if !s.OwnsNamespace("owned") || s.OwnsNamespace("other") {
+		t.Fatal("running supervisor should own its namespace only")
+	}
+	done := s.Done()
+	close(runner.block)
+	select {
+	case <-done:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	if !s.OwnsNamespace("owned") {
+		t.Fatal("failed rollback released namespace")
+	}
+	if err := s.Stop(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if s.OwnsNamespace("owned") {
+		t.Fatal("successful rollback retained namespace")
+	}
+}
+
 func TestSupervisorReverify(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		r := &managementRunner{state: make(chan func(bool), 1), reconnect: make(chan struct{}, 4)}

@@ -366,8 +366,8 @@ func (m *Manager) startOpenVPNLocked(ctx context.Context, req StartTunnelRequest
 	if deviceType != "" {
 		proxyConfig.Device = deviceType + proxyConfig.Device[3:]
 	}
-	if req.Namespace == "" && req.HostInterface != "" {
-		req.Namespace = fmt.Sprintf("bbvpn-%x", entropy[:6])
+	if req.Namespace == "" {
+		req.Namespace = openvpn.DefaultNamespace(req.ID)
 	}
 	childPath := filepath.Join(m.dir.realPath, filepath.Base(path))
 	opts := openvpn.NetnsOptions{
@@ -382,6 +382,13 @@ func (m *Manager) startOpenVPNLocked(ctx context.Context, req StartTunnelRequest
 	plan, err := openvpn.BuildNetnsPlan(childPath, opts)
 	if err != nil {
 		return fmt.Errorf("%w: %w", ErrInvalidRequest, err)
+	}
+	// Start and stop hold m.mu. The supervisor reserves the namespace from
+	// launch through rollback, including any cleanup that needs a retry.
+	for _, other := range m.tunnels {
+		if other.openvpnSup != nil && other.openvpnSup.OwnsNamespace(plan.Namespace) {
+			return fmt.Errorf("%w: OpenVPN network namespace is already in use", ErrInvalidRequest)
+		}
 	}
 	pre, err := openvpn.NewSupervisor(plan, openvpn.SupervisorOptions{})
 	if err != nil {

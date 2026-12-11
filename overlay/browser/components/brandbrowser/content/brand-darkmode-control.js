@@ -363,14 +363,16 @@ var BrandDarkModeControl = class {
     }
     const base = this.draft?.target === target ? this.draft.config : state.config;
     const config = { ...base, ...patch };
-    this.draft = this.pending = { target, config };
+    const previewRevision = this.service.previewSiteConfigWithRevision({
+      browser: target.browser, siteKey: target.siteKey, config,
+    })?.revision;
+    this.draft = this.pending = { target, config, previewRevision };
     this.renderPrivacyStatus(state.rfpActive, config.mode);
     this.enabled.checked = config.mode !== "off";
     this.reset.disabled = false;
     this.renderFields(config);
     this.controller.window.clearTimeout(this.timer);
     if (live) {
-      this.service.previewSiteConfig({ browser: target.browser, siteKey: target.siteKey, config });
       this.timer = this.controller.window.setTimeout(() => this.flush(), 250);
     } else {
       this.flush();
@@ -386,7 +388,7 @@ var BrandDarkModeControl = class {
     }
     const { browser, ...site } = draft.target;
     const saving = this.save(
-      () => this.service.setSiteConfig({ ...site, config: draft.config }),
+      () => this.service.setSiteConfig({ ...site, config: draft.config, previewRevision: draft.previewRevision }),
       () => {
         if (this.draft === draft) {
           this.draft = null;

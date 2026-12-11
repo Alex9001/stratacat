@@ -87,7 +87,7 @@ var BrandDrawer = class {
   }
 
   open() {
-    if (this.isOpen) {
+    if (this.isOpen || this.controller.singleProfileMode) {
       return false;
     }
     this.isOpen = true;
@@ -243,6 +243,9 @@ var BrandDrawer = class {
   }
 
   openAgentWatch(brandUuid) {
+    if (this.controller.singleProfileMode) {
+      return;
+    }
     const brand = this.controller.brandsByUuid.get(brandUuid);
     if (!brand) {
       return;

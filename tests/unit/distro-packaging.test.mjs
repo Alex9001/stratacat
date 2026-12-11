@@ -10,7 +10,7 @@ import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
 
 const root = fileURLToPath(new URL('../../', import.meta.url));
-const scripts = ['package-deb.sh', 'package-arch.sh'].map(file => join(root, 'scripts', file));
+const scripts = ['package-deb.sh', 'package-arch.sh', 'package-alpine.sh'].map(file => join(root, 'scripts', file));
 const binaries = ['stratacat', 'stratacat-agent', 'stratacat-vpn-bridge'];
 const icons = [16, 22, 24, 32, 48, 64, 128, 256].map(size => `${size}x${size}/apps/stratacat.png`);
 icons.push('scalable/apps/stratacat.svg');
@@ -29,7 +29,7 @@ test('Arch PKGBUILD and .SRCINFO describe the same Stratacat release', () => {
   const archDir = join(root, 'packaging/arch');
   const fields = {
     pkgdesc: ['Multi-profile privacy browser with per-profile fail-closed VPN and background AI agent'],
-    pkgver: ['1.0.0'],
+    pkgver: ['1.1.0'],
     pkgrel: ['1'],
     url: ['https://cyberfracture.com'],
     arch: ['x86_64'],
@@ -39,7 +39,7 @@ test('Arch PKGBUILD and .SRCINFO describe the same Stratacat release', () => {
     provides: ['stratacat'],
     conflicts: ['stratacat-bin'],
     options: ['!strip', '!debug'],
-    source: ['https://github.com/Alex9001/stratacat/releases/download/v1.0.0/stratacat-1.0-linux-x86_64.tar.xz'],
+    source: ['https://github.com/Alex9001/stratacat/releases/download/v1.1.0/stratacat-1.1.0-linux-x86_64.tar.xz'],
     sha256sums: null,
     pkgname: ['stratacat'],
   };
@@ -62,6 +62,34 @@ test('Arch PKGBUILD and .SRCINFO describe the same Stratacat release', () => {
   assert.deepEqual(srcinfo, ['pkgbase = stratacat', ...expected]);
 });
 
+test('release mozconfigs choose one test policy and scope ThinLTO linker jobs to Linux', () => {
+  const linux = 'linux-x86_64';
+  const alpine = 'alpine-x86_64';
+  for (const target of [linux, alpine, 'macos-arm64', 'macos-x86_64', 'windows-x86_64']) {
+    for (const disabled of [false, true]) {
+      const options = run('sh', ['-ec', [
+        'ac_add_options() { echo "$1"; }',
+        'mk_add_options() { :; }',
+        '. "$STRATACAT_REPO_DIR/scripts/mozconfig"',
+        'echo "$LDFLAGS"',
+      ].join('\n')], {
+        env: {
+          ...process.env, STRATACAT_REPO_DIR: root, STRATACAT_DISABLE_TESTS: disabled ? '1' : '0',
+          STRATACAT_MOZCONFIG: join(root, 'config', `mozconfig.${target}`),
+          STRATACAT_LTO: 'thin', STRATACAT_SCCACHE: '1', STRATACAT_THINLTO_JOBS: '3', LDFLAGS: '-existing',
+        },
+      }).trim().split('\n');
+      const expectedTests = disabled || target === alpine ? ['--disable-tests'] : target === linux ? ['--enable-tests'] : [];
+      assert.deepEqual(options.filter(option => /^--(enable|disable)-tests$/.test(option)), expectedTests);
+      assert.ok(options.includes('--enable-lto=thin') && options.includes('--with-ccache=sccache'));
+      if (target === 'windows-x86_64') {
+        assert.ok(!options.some(option => option.startsWith('--enable-linker=')));
+      }
+      assert.equal(options.at(-1), [linux, alpine].includes(target) ? '-existing -Wl,--thinlto-jobs=3' : '-existing');
+    }
+  }
+});
+
 function fixture(t, host) {
   const dir = mkdtempSync(join(tmpdir(), 'stratacat distro-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
@@ -80,10 +108,53 @@ function fixture(t, host) {
   for (const doc of documents) {
     writeFileSync(join(app, doc), doc.repeat(200));
   }
-  const tarball = join(dir, `stratacat-1.0-linux-${host}.tar.xz`);
+  const tarball = join(dir, `stratacat-1.1.0-linux-${host}.tar.xz`);
   run('tar', ['-cJf', tarball, '-C', dir, 'stratacat']);
   return { dir, tarball };
 }
+
+test('Alpine packaging validates musl and publishes the verified APK path', t => {
+  const { dir, tarball } = fixture(t, 'musl-x86_64');
+  const bin = join(dir, 'bin');
+  const output = join(dir, 'package output');
+  mkdirSync(bin);
+  const stub = (name, script) => writeFileSync(join(bin, name), '#!/bin/sh\nset -eu\n' + script, { mode: 0o755 });
+  stub('patchelf', `test "$1" = --print-interpreter && test -x "$2" || exit 1
+echo "$FIXTURE_LOADER"
+`);
+  stub('fakeroot', 'export FIXTURE_FAKEROOT=1\nexec "$@"\n');
+  stub('apk', `case "$1" in
+    version) test "$2" = --check && test "$3" = 1.2.0 || exit 1; echo "valid version" ;;
+    mkpkg)
+      test "$FIXTURE_FAKEROOT" = "$EXPECT_FAKEROOT"
+      test "$2" = --files && test "$4" = --output || exit 1
+      tar -cf "$5" -C "$3" .
+      ;;
+    verify) test "$2" = --allow-untrusted && tar -tf "$3" > /dev/null && echo verified > "$VERIFY_LOG" ;;
+    *) exit 1 ;;
+esac
+`);
+  const env = {
+    ...process.env, PATH: bin + ':' + process.env.PATH, FIXTURE_LOADER: '/lib/ld-musl-x86_64.so.1',
+    FIXTURE_FAKEROOT: '0', EXPECT_FAKEROOT: process.geteuid() === 0 ? '0' : '1', VERIFY_LOG: join(dir, 'verified'),
+  };
+  const args = ['--tarball', tarball, '--output-dir', output, '--version', '1.2.0'];
+  const artifact = join(output, 'stratacat-1.2.0-r0.apk');
+  assert.equal(run(scripts[2], args, { env }), artifact + '\n');
+  assert.equal(readFileSync(env.VERIFY_LOG, 'utf8'), 'verified\n');
+  const desktop = run('tar', ['-xOf', artifact, './usr/share/applications/stratacat.desktop']);
+  assert.match(desktop, /^Exec=\/usr\/bin\/stratacat %u$/m);
+
+  rmSync(artifact);
+  const invalid = spawnSync(scripts[2], args, { env: { ...env, FIXTURE_LOADER: '/lib64/ld-linux-x86-64.so.2' } });
+  assert.equal(invalid.status, 1);
+  assert.deepEqual(readdirSync(output), []);
+  mkdirSync(artifact);
+  const conflict = spawnSync(scripts[2], args, { env, encoding: 'utf8' });
+  assert.equal(conflict.status, 1);
+  assert.match(conflict.stderr, /Expected a file/);
+  assert.deepEqual(readdirSync(artifact), []);
+});
 
 function fallbackEnv(dir) {
   const bin = join(dir, 'bin');

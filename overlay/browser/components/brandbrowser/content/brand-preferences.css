@@ -15,7 +15,8 @@
 }
 
 @media -moz-pref('stratacat.singleProfileMode') {
-  #brandbrowser-settings-brand-bar {
+  #brandbrowser-settings-brand-bar:not(:has(> [role="status"]:not(:empty))),
+  #brandbrowser-settings-brand-bar > :not([role="status"]) {
     display: none !important;
   }
 }

@@ -85,8 +85,9 @@ STRATACAT_DISABLE_TESTS=1 ./scripts/build.sh
 )
 ./scripts/package-macos.sh --arch arm64
 
-DMG="$REPO_DIR/dist/stratacat-1.1.0-macos-arm64.dmg"
-TARBALL="$REPO_DIR/dist/stratacat-1.1.0-macos-arm64.tar.gz"
+source "$REPO_DIR/scripts/common.sh"
+DMG="$REPO_DIR/dist/stratacat-$stratacat_version-macos-arm64.dmg"
+TARBALL="$REPO_DIR/dist/stratacat-$stratacat_version-macos-arm64.tar.gz"
 [[ -f "$DMG" && -f "$TARBALL" ]] || { echo "Expected packaged DMG and tarball in $REPO_DIR/dist" >&2; exit 1; }
 
 echo "=== [5/6] Mounting packaged DMG and running native macOS ARM64 runtime verification ==="
@@ -120,5 +121,7 @@ codesign --verify --deep --strict --verbose=2 "$VERIFY_APP"
   "$ARTIFACTS_DIR/macos-arm64-runtime-report.json"
 
 echo "=== [6/6] Exporting verified macOS ARM64 artifacts to $ARTIFACTS_DIR ==="
-cp -f "$DMG" "$TARBALL" "$REPO_DIR/dist/SHA256SUMS" "$ARTIFACTS_DIR/"
+if [[ ! "$REPO_DIR/dist" -ef "$ARTIFACTS_DIR" ]]; then
+  cp -f "$DMG" "$TARBALL" "$REPO_DIR/dist/SHA256SUMS" "$ARTIFACTS_DIR/"
+fi
 ls -lh "$ARTIFACTS_DIR"

@@ -107,8 +107,8 @@ install_helper() {
     else
         [[ -f "$repo_dir/tools/$module/go.mod" ]] || die "Missing tools/$module/go.mod. Restore the helper source or pass --helpers-dir."
         command -v go >/dev/null || die "Install Go or pass --helpers-dir."
-        GOOS=darwin GOARCH="$goarch" CGO_ENABLED=0 \
-            go build -C "$repo_dir/tools/$module" -trimpath -o "$binary" "./cmd/$command_name"
+        GOOS=darwin GOARCH="$goarch" GOAMD64=v1 CGO_ENABLED=0 \
+            go build -C "$repo_dir/tools/$module" -trimpath -buildvcs=false -ldflags='-s -w' -o "$binary" "./cmd/$command_name"
     fi
     if (( macos )); then
         lipo -verify_arch "$arch" "$binary" || die "$name does not contain a $arch executable."
@@ -126,7 +126,7 @@ install -m644 -- "$repo_dir/LICENSE" "$repo_dir/THIRD_PARTY_NOTICES.md" "$resour
 stage_xpi "$UBLOCK_ORIGIN_XPI" "$UBLOCK_ORIGIN_URL" "$UBLOCK_ORIGIN_SHA256"
 stage_xpi "$LOCALCDN_XPI" "$LOCALCDN_URL" "$LOCALCDN_SHA256"
 
-base="stratacat-1.1.0-macos-$arch"
+base="stratacat-$stratacat_version-macos-$arch"
 artifacts=("$base.tar.gz")
 if (( macos )); then
     # Changes to the bundle require a new signature over its resources.

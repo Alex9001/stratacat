@@ -6,7 +6,11 @@ import {
   clearInterval,
 } from "resource://gre/modules/Timer.sys.mjs";
 import { isRoutedBrand, resolveRoutePolicy, routeStatus } from "resource:///modules/brandbrowser/core/BrandRoutePolicy.mjs";
-import { BrandCatalog } from "resource:///modules/brandbrowser/BrandCatalog.sys.mjs";
+import {
+  BrandCatalog,
+  sha256Hex,
+  TUNNEL_CONFIG_LIMITS,
+} from "resource:///modules/brandbrowser/BrandCatalog.sys.mjs";
 
 const lazy = {};
 ChromeUtils.defineESModuleGetters(lazy, {
@@ -228,16 +232,21 @@ class PermanentTunnelError extends Error {
   }
 }
 
+class ConfigIntegrityError extends PermanentTunnelError {}
+
 async function readConfig(route) {
   if (!/^[a-f0-9]{64}$/.test(route.configId)) {
     throw new PermanentTunnelError("Missing tunnel config");
   }
   const extension = route.type === "wireguard" ? ".conf" : ".ovpn";
   const path = PathUtils.join(PathUtils.profileDir, "routes", route.configId + extension);
-  const limit = route.type === "wireguard" ? 128 * 1024 : 1024 * 1024;
+  const limit = TUNNEL_CONFIG_LIMITS[route.type];
   const bytes = await IOUtils.read(path, { maxBytes: limit + 1 });
   if (bytes.length > limit) {
-    throw new PermanentTunnelError("Tunnel configuration exceeds the size limit");
+    throw new ConfigIntegrityError("Tunnel configuration exceeds the size limit");
+  }
+  if (sha256Hex(bytes) !== route.configId) {
+    throw new ConfigIntegrityError("Tunnel configuration digest does not match its ID");
   }
   try {
     return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
@@ -612,13 +621,14 @@ export const BrandTunnelManager = {
           (error.name === "NotFoundError" ? "config_invalid" : "tunnel_unavailable");
         entry.lastError = error.message;
         if (error instanceof PermanentTunnelError || error.name === "NotFoundError") {
-          entry.permanentError = error.message;
-          console.error("BrandTunnelManager:", entry.permanentError);
+          entry.permanentError = error;
+          console.error("BrandTunnelManager:", error.message);
         }
         entry.status = "blocked";
         entry.proxy = null;
       }
-      if (wasConnected && entry.status !== "connected") {
+      if ((wasConnected && entry.status !== "connected") ||
+          entry.permanentError instanceof ConfigIntegrityError) {
         cancelContext(brand.userContextId);
       }
       if (routedRoutes.get(brand.userContextId) === entry.key) {
@@ -659,9 +669,10 @@ export const BrandTunnelManager = {
       return resolveRoutePolicy(route, isRoutedBrand(route) ? { mandatory: route.failClosed !== false } : {});
     }
     const entry = tunnels.get(brand.uuid);
-    const status = !transitioning.has(brand.userContextId) && entry?.key === routeKey(route)
-      ? entry.status : "pending";
-    return resolveRoutePolicy({ ...route, status }, { mandatory: route.failClosed !== false });
+    const current = entry?.key === routeKey(route) ? entry : null;
+    const status = !transitioning.has(brand.userContextId) ? current?.status ?? "pending" : "pending";
+    const mandatory = route.failClosed !== false || current?.permanentError instanceof ConfigIntegrityError;
+    return resolveRoutePolicy({ ...route, status }, { mandatory });
   },
 
   getTunnelStatus(uuid) {

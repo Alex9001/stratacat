@@ -1,0 +1,156 @@
+--- a/caps/BrandPrivacyPolicy.cpp
++++ b/caps/BrandPrivacyPolicy.cpp
+@@ -557,12 +557,18 @@
+   if (flags) {
+     return flags->geoSpoofEnabled ? flags->geoSpoofHasCoords : flags->geoEnabled;
+   }
++  if (aUserContextId >= kMinBrandContextId) {
++    return false;
++  }
+   return StaticPrefs::geo_enabled() && !sNativeGeoDisabled;
+ }
+ 
+ bool BrandPrivacyPolicy::IsGeoNetworkEnabled(uint32_t aUserContextId) {
+   auto flags = GetFlags(aUserContextId);
+-  return !flags || (!flags->geoSpoofEnabled && flags->geoUseNetwork);
++  if (flags) {
++    return !flags->geoSpoofEnabled && flags->geoUseNetwork;
++  }
++  return aUserContextId < kMinBrandContextId;
+ }
+ 
+ bool BrandPrivacyPolicy::IsGeoSpoofEnabled(uint32_t aUserContextId) {
+--- a/services/settings/Utils.sys.mjs
++++ b/services/settings/Utils.sys.mjs
+@@ -80,6 +80,24 @@
+   return url;
+ }
+ 
++function isAllowedRemoteProtocol(url) {
++  return url?.protocol === "https:" ||
++    (Cu.isInAutomation && url?.protocol === "http:" &&
++     ["localhost", "127.0.0.1"].includes(url.hostname));
++}
++
++function isAllowedFetchURL(value) {
++  const url = URL.parse(typeof value === "string" ? value : String(value ?? ""));
++  if (!url?.hostname || url.username || url.password) {
++    return false;
++  }
++  const host = url.hostname.toLowerCase().replace(/\.+$/, "");
++  if (!host || host === "invalid" || host.endsWith(".invalid")) {
++    return false;
++  }
++  return isAllowedRemoteProtocol(url);
++}
++
+ const _cdnURLs = {};
+ 
+ export var Utils = {
+@@ -92,10 +110,7 @@
+         Services.policies?.isAllowed("remoteSettings") === false) {
+       return false;
+     }
+-    const url = parseEndpoint(Utils.SERVER_URL);
+-    return url?.protocol === "https:" ||
+-      (Cu.isInAutomation && url?.protocol === "http:" &&
+-       ["localhost", "127.0.0.1"].includes(url.hostname));
++    return isAllowedRemoteProtocol(parseEndpoint(Utils.SERVER_URL));
+   },
+ 
+   isCollectionNetworkAllowed(bucket, collection) {
+@@ -243,6 +258,9 @@
+     if (!Utils.isNetworkEnabled()) {
+       throw new Error("Remote Settings network is disabled");
+     }
++    if (!isAllowedFetchURL(input)) {
++      throw new Error("Invalid Remote Settings request URL");
++    }
+     return new Promise(function (resolve, reject) {
+       const request = new ServiceRequest();
+       function fallbackOrReject(err) {
+@@ -268,6 +286,10 @@
+       request.onabort = () =>
+         fallbackOrReject(new DOMException("Aborted", "AbortError"));
+       request.onload = () => {
++        if (request.responseURL && !isAllowedFetchURL(request.responseURL)) {
++          reject(new Error("Invalid Remote Settings redirect URL"));
++          return;
++        }
+         // Parse raw response headers into `Headers` object.
+         const headers = new Headers();
+         const rawHeaders = request.getAllResponseHeaders();
+@@ -346,9 +368,12 @@
+           attachments: { base_url },
+         },
+       } = serverInfo;
++      const url = parseEndpoint(base_url);
++      if (!isAllowedRemoteProtocol(url)) {
++        throw new Error("Invalid Remote Settings attachment endpoint");
++      }
+       // Make sure the URL always has a trailing slash.
+-      _cdnURLs[server] =
+-        base_url + (base_url.endsWith("/") ? "" : "/");
++      _cdnURLs[server] = url.href.endsWith("/") ? url.href : url.href + "/";
+     }
+     return _cdnURLs[server];
+   },
+--- a/services/settings/Attachments.sys.mjs
++++ b/services/settings/Attachments.sys.mjs
+@@ -521,7 +521,29 @@
+       throw new Downloader.ServerInfoError(error);
+     }
+ 
+-    const remoteFileUrl = baseURL + location;
++    if (
++      typeof location !== "string" ||
++      !location ||
++      location.startsWith("/") ||
++      location.startsWith("\\")
++    ) {
++      throw new Downloader.ServerInfoError(
++        new Error("Invalid Remote Settings attachment location")
++      );
++    }
++    const parsedBase = URL.parse(baseURL);
++    const resolvedUrl = URL.parse(location, baseURL);
++    if (
++      !parsedBase ||
++      !resolvedUrl ||
++      resolvedUrl.origin !== parsedBase.origin ||
++      !resolvedUrl.pathname.startsWith(parsedBase.pathname)
++    ) {
++      throw new Downloader.ServerInfoError(
++        new Error("Invalid Remote Settings attachment location")
++      );
++    }
++    const remoteFileUrl = resolvedUrl.href;
+ 
+     const { retries = 3 } = options;
+     let retried = 0;
+--- a/browser/components/preferences/config/home-startup.mjs
++++ b/browser/components/preferences/config/home-startup.mjs
+@@ -86,9 +86,13 @@
+     startupHome: window.createStartupConfig(),
+   });
+ 
++  let hasHomeGroups = false;
+   try {
+     SettingGroupManager.get("homepage");
+-  } catch {
++    SettingGroupManager.get("customHomepage");
++    hasHomeGroups = true;
++  } catch {}
++  if (!hasHomeGroups) {
+     try {
+       const { Management } = ChromeUtils.importESModule(
+         "resource://gre/modules/Extension.sys.mjs"
+@@ -98,6 +102,8 @@
+         "resource://newtab/lib/AboutPreferences.sys.mjs"
+       );
+       new AboutPreferences().observe(window);
++      SettingGroupManager.get("homepage");
++      SettingGroupManager.get("customHomepage");
+     } catch (ex) {
+       console.error("Failed to register homepage setting groups", ex);
+     }

@@ -9,11 +9,12 @@ die() {
 
 usage() {
     cat <<'EOF'
-Usage: scripts/build-buildlab.sh <status|deb|arch|windows|macos|helpers|all>
+Usage: scripts/build-buildlab.sh <status|deb|arch|alpine|windows|macos|helpers|all>
 
   status    Show external reachability, host diagnostics, and builder status.
   deb       Build a Debian package on the Linux builder.
   arch      Build an Arch Linux package on the Linux builder.
+  alpine    Build and verify the musl tarball and APK on alpine-x64.
   windows   Build the x86_64 ZIP on external Windows or its KVM fallback.
   macos     Build Apple Silicon packages externally and Intel packages on KVM.
   helpers   Cross-build both Go helpers for Linux, Windows, and both Mac architectures.
@@ -31,75 +32,46 @@ build_helpers() {
     local os=$1 cpu=$2 output=$3 extension=
     [[ "$os" != windows ]] || extension=.exe
     mkdir -p -- "$output"
-    export GOOS="$os" GOARCH="$cpu" CGO_ENABLED=0
-    go build -C "$repo_dir/tools/vpn-bridge" -trimpath -o "$output/stratacat-vpn-bridge$extension" ./cmd/brandbrowser-vpn-bridge
-    go build -C "$repo_dir/tools/agent-mcp" -trimpath -o "$output/stratacat-agent$extension" ./cmd/brandbrowser-agent
+    export GOOS="$os" GOARCH="$cpu" GOAMD64=v1 CGO_ENABLED=0
+    go build -C "$repo_dir/tools/vpn-bridge" -trimpath -buildvcs=false -ldflags='-s -w' -o "$output/stratacat-vpn-bridge$extension" ./cmd/brandbrowser-vpn-bridge
+    go build -C "$repo_dir/tools/agent-mcp" -trimpath -buildvcs=false -ldflags='-s -w' -o "$output/stratacat-agent$extension" ./cmd/brandbrowser-agent
 }
 
 build_linux_package() (
-    local kind=$1 output=$2 tarball app root artifact
+    local kind=$1 output=$2 tarball packager artifact available limit usage
+    case "$kind" in
+        deb) packager=scripts/package-deb.sh ;;
+        arch)
+            command -v makepkg >/dev/null && (( EUID != 0 )) ||
+                die "Arch packaging requires makepkg and a non-root user. Build the Linux tarball with scripts/build-buildlab.sh deb, then run scripts/package-arch.sh --tarball PATH on an Arch host as a non-root user."
+            packager=scripts/package-arch.sh
+            ;;
+    esac
+    export STRATACAT_DISABLE_TESTS=1
+    # Reserve at least 16 GiB for the linker, including the guest memory limit.
+    available=$(awk '/^MemAvailable:/ { print $2 }' /proc/meminfo)
+    if [[ -r /sys/fs/cgroup/memory.max && -r /sys/fs/cgroup/memory.current ]]; then
+        read -r limit < /sys/fs/cgroup/memory.max
+        read -r usage < /sys/fs/cgroup/memory.current
+        if [[ $limit != max ]] && (( (limit - usage) / 1024 < available )); then
+            available=$(( (limit - usage) / 1024 ))
+        fi
+    fi
+    if (( available >= 16 * 1024 * 1024 )); then
+        export STRATACAT_LTO=${STRATACAT_LTO-thin}
+    fi
     bash scripts/fetch-upstream.sh
     bash scripts/apply-patches.sh
     bash scripts/build.sh
     tarball=$(bash scripts/package.sh | tail -n 1)
     [[ -f "$tarball" ]] || die "The Linux packager did not produce a tarball."
-    stage=$(mktemp -d "$repo_dir/build/.linux-package.XXXXXXXX")
-    trap 'rm -rf -- "$stage"' EXIT
-    root="$stage/root"
-    mkdir -p -- "$stage/unpacked" "$root/opt" "$root/usr/bin"
-    tar -xJf "$tarball" -C "$stage/unpacked"
-    app=("$stage/unpacked"/*)
-    [[ ${#app[@]} == 1 && -x "${app[0]}/stratacat" ]] || die "Expected one Stratacat application in $tarball."
-    mv -- "${app[0]}" "$root/opt/stratacat"
-    ln -s /opt/stratacat/stratacat "$root/usr/bin/stratacat"
-    if [[ -f "$root/opt/stratacat/stratacat.desktop" ]]; then
-        install -Dm644 "$root/opt/stratacat/stratacat.desktop" "$root/usr/share/applications/stratacat.desktop"
+    artifact=$(bash "$packager" --tarball "$tarball" --output-dir "$output" | tail -n 1)
+    if [[ ! "${tarball%/*}" -ef "$output" ]]; then
+        cp -- "$tarball" "$output/"
     fi
-    if [[ -d "$root/opt/stratacat/icons/hicolor" ]]; then
-        mkdir -p -- "$root/usr/share/icons"
-        cp -a -- "$root/opt/stratacat/icons/hicolor" "$root/usr/share/icons/"
-    fi
-
-    mkdir -p -- "$output"
-    if [[ "$kind" == deb ]]; then
-        artifact=stratacat_1.1.0-1_amd64.deb
-        mkdir -- "$root/DEBIAN"
-        cat > "$root/DEBIAN/control" <<'EOF'
-Package: stratacat
-Version: 1.1.0-1
-Architecture: amd64
-Maintainer: CYBER FRACTURE <https://cyberfracture.com>
-Section: web
-Priority: optional
-Depends: libgtk-3-0t64 | libgtk-3-0, libasound2t64 | libasound2, libpulse0, libdbus-glib-1-2, libnss3, libx11-xcb1
-Homepage: https://cyberfracture.com
-Description: Stratacat web browser based on Firefox ESR
-EOF
-        dpkg-deb --root-owner-group --build "$root" "$stage/$artifact"
-    else
-        artifact=stratacat-1.1.0-1-x86_64.pkg.tar.xz
-        cat > "$root/.PKGINFO" <<EOF
-pkgname = stratacat
-pkgbase = stratacat
-pkgver = 1.1.0-1
-pkgdesc = Stratacat web browser based on Firefox ESR
-url = https://cyberfracture.com
-builddate = ${SOURCE_DATE_EPOCH:-$(date +%s)}
-packager = CYBER FRACTURE
-size = $(du -sb "$root" | cut -f1)
-arch = x86_64
-license = MPL-2.0
-depend = gtk3
-depend = alsa-lib
-depend = libpulse
-depend = dbus-glib
-depend = nss
-depend = libx11
-EOF
-        tar --owner=0 --group=0 --numeric-owner -cJf "$stage/$artifact" -C "$root" .PKGINFO opt usr
-    fi
-    (CDPATH= cd -- "$stage" && sha256sum "$artifact") > "$stage/SHA256SUMS"
-    mv -- "$stage/$artifact" "$stage/SHA256SUMS" "$output/"
+    # shellcheck source=common.sh
+    source "$repo_dir/scripts/common.sh"
+    update_linux_checksums "$output" "${tarball##*/}" "${artifact##*/}"
 )
 
 build_native_browser() (
@@ -133,11 +105,14 @@ build_native_browser() (
     done < "$patch_dir/series"
     cp -R -- "$overlay_dir/." "$source_tree/"
 
-    export MOZCONFIG="$repo_dir/config/mozconfig.$platform"
+    export MOZCONFIG STRATACAT_REPO_DIR STRATACAT_MOZCONFIG
+    MOZCONFIG=$(mach_path "$repo_dir/scripts/mozconfig")
+    STRATACAT_REPO_DIR=$(mach_path "$repo_dir")
+    STRATACAT_MOZCONFIG=$(mach_path "$repo_dir/config/mozconfig.$platform")
+    export STRATACAT_DISABLE_TESTS=1
     export STRATACAT_OBJ_DIR="$stage/obj"
     python=${STRATACAT_MACH_PYTHON:-python3}
     if [[ "$platform" == windows-* ]]; then
-        MOZCONFIG=$(cygpath -am "$MOZCONFIG")
         STRATACAT_OBJ_DIR=$(cygpath -am "$STRATACAT_OBJ_DIR")
         if [[ -z ${STRATACAT_MACH_PYTHON:-} ]] && ! command -v "$python" >/dev/null; then
             python=python
@@ -179,7 +154,7 @@ guest() {
 case "${1:-}" in
     _guest) (( $# == 2 )) || die "Missing guest task."; guest "$2"; exit ;;
     -h|--help) usage; exit 0 ;;
-    status|deb|arch|windows|macos|helpers|all) (( $# == 1 )) || { usage >&2; exit 2; } ;;
+    status|deb|arch|alpine|windows|macos|helpers|all) (( $# == 1 )) || { usage >&2; exit 2; } ;;
     *) usage >&2; exit 2 ;;
 esac
 
@@ -295,6 +270,7 @@ run_macos() {
 run_target() {
     case "$1" in
         deb|arch|helpers) run_job linux-x64 -- bash scripts/build-buildlab.sh _guest "$1" ;;
+        alpine) run_job alpine-x64 -- sh -ec 'command -v bash >/dev/null || apk add --no-cache bash; exec bash scripts/buildlab-alpine-x64.sh' ;;
         windows) run_windows ;;
         macos) run_macos ;;
     esac
@@ -302,7 +278,7 @@ run_target() {
 
 if [[ "$1" == all ]]; then
     result=0
-    for task in deb arch windows macos helpers; do
+    for task in deb arch alpine windows macos helpers; do
         run_target "$task" || result=1
     done
     exit "$result"

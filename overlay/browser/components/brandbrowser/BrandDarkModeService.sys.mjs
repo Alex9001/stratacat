@@ -57,6 +57,7 @@ function isFileURI(uri) {
 export const BrandDarkModeService = {
   _session: null,
   _revision: 0,
+  _previewRevision: 0,
   _privateEpoch: 0,
   _catalogDefaults: new Map(),
   _catalogSites: new Map(),
@@ -278,8 +279,9 @@ export const BrandDarkModeService = {
     return this.getEffectiveConfigForBrowser(browser);
   },
 
-  async setSiteConfig({ userContextId, brandUuid, siteKey, config, isPrivate = false }) {
+  async setSiteConfig({ userContextId, brandUuid, siteKey, config, isPrivate = false, previewRevision }) {
     const privateEpoch = this._privateEpoch;
+    const revision = previewRevision ?? this._previewRevision;
     await this.init();
     const target = this._siteTarget(userContextId, brandUuid, siteKey, isPrivate);
     const normalized = normalizeDarkConfig(
@@ -295,9 +297,17 @@ export const BrandDarkModeService = {
       }
       this._privateSites.get(target.userContextId).set(target.siteKey, normalized);
     } else {
-      await BrandCatalog.setBrandDarkSite(target.brandUuid, target.siteKey, normalized);
+      try {
+        await BrandCatalog.setBrandDarkSite(target.brandUuid, target.siteKey, normalized);
+      } catch (error) {
+        if (previewRevision != null &&
+            this._clearSitePreviews(target, value => value === previewRevision)) {
+          this._applyToOpenTabs();
+        }
+        throw error;
+      }
     }
-    this._clearSitePreviews(target);
+    this._clearSitePreviews(target, value => value <= revision);
     if (isPrivate) {
       this._applyToOpenTabs();
     } else {
@@ -306,12 +316,17 @@ export const BrandDarkModeService = {
     return normalized;
   },
 
-  previewSiteConfig({ browser, siteKey, config }) {
+  previewSiteConfig(options) {
+    return this.previewSiteConfigWithRevision(options)?.config;
+  },
+
+  previewSiteConfigWithRevision({ browser, siteKey, config }) {
     const target = this.getEffectiveConfigForBrowser(browser);
     if (!this._session || !target.eligible || canonicalizeSiteKey(siteKey) !== target.siteKey) {
       return;
     }
     const normalized = normalizeDarkConfig(config, target.config);
+    const revision = ++this._previewRevision;
     for (const other of this._browsers()) {
       const bc = other.browsingContext;
       if (!bc || this._navigations.has(bc.id)) {
@@ -319,12 +334,12 @@ export const BrandDarkModeService = {
       }
       const state = this.getEffectiveConfigForBrowser(other);
       if (this._matchesSite(state, target)) {
-        this._previews.set(bc.id, { ...target, config: normalized });
+        this._previews.set(bc.id, { ...target, config: normalized, revision });
         this._updateTab(bc, state, normalized);
       }
     }
     this._publish();
-    return normalized;
+    return { config: normalized, revision };
   },
 
   resetSiteConfig(target) {
@@ -333,6 +348,7 @@ export const BrandDarkModeService = {
 
   async _resetSiteConfig({ userContextId, brandUuid, siteKey, isPrivate = false }, forgetMode = false) {
     const privateEpoch = this._privateEpoch;
+    const revision = this._previewRevision;
     await this.init();
     const target = this._siteTarget(userContextId, brandUuid, siteKey, isPrivate);
     if (isPrivate) {
@@ -346,7 +362,7 @@ export const BrandDarkModeService = {
     if (forgetMode) {
       this._lastActive[Number(isPrivate)].get(target.userContextId)?.delete(target.siteKey);
     }
-    this._clearSitePreviews(target);
+    this._clearSitePreviews(target, value => value <= revision);
     if (isPrivate) {
       this._applyToOpenTabs();
     } else {
@@ -456,12 +472,15 @@ export const BrandDarkModeService = {
       state.userContextId === target.userContextId && state.isPrivate === target.isPrivate;
   },
 
-  _clearSitePreviews(target) {
+  _clearSitePreviews(target, matchesRevision) {
+    let cleared = false;
     for (const [id, preview] of this._previews) {
-      if (this._matchesSite(preview, target)) {
+      if (this._matchesSite(preview, target) && matchesRevision(preview.revision)) {
         this._previews.delete(id);
+        cleared = true;
       }
     }
+    return cleared;
   },
 
   _clearPrivateRules() {

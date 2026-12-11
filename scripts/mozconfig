@@ -13,21 +13,43 @@ if [ -z "$stratacat_config" ]; then
         MINGW*|MSYS*|CYGWIN*|Windows*|WINDOWS*)
             stratacat_target=windows-x86_64
             ;;
-        Linux) stratacat_target=linux-x86_64 ;;
+        Linux)
+            stratacat_platform=$(bash "$stratacat_repo/scripts/common.sh" --linux-platform) || return 1
+            if [ "$stratacat_platform" = alpine ] && [ "$(uname -m)" != x86_64 ]; then
+                printf '%s\n' "Unsupported Alpine architecture. Set STRATACAT_MOZCONFIG." >&2
+                return 1
+            fi
+            stratacat_target=$stratacat_platform-x86_64
+            ;;
         *) printf '%s\n' "Unsupported host. Set STRATACAT_MOZCONFIG." >&2; return 1 ;;
     esac
     stratacat_config="$stratacat_repo/config/mozconfig.$stratacat_target"
 fi
 
 STRATACAT_OBJ_DIR=${STRATACAT_OBJ_DIR:-${BRANDBROWSER_OBJ_DIR:-}}
+stratacat_enable_bootstrap=${STRATACAT_ENABLE_BOOTSTRAP:-0}
 # shellcheck source=../config/mozconfig.linux-x86_64
 . "$stratacat_config" || return 1
-if [ "$stratacat_config" = "$stratacat_repo/config/mozconfig.linux-x86_64" ]; then
-    mk_add_options "MOZ_OBJDIR=${STRATACAT_OBJ_DIR:-@TOPSRCDIR@/obj-brand-browser}"
-fi
-if [ "${STRATACAT_ENABLE_BOOTSTRAP:-0}" = "1" ]; then
+if [ "$stratacat_enable_bootstrap" = 1 ]; then
     ac_add_options --enable-bootstrap
 fi
-if [ "${STRATACAT_DISABLE_TESTS:-0}" = "1" ]; then
-    ac_add_options --disable-tests
+case "${stratacat_config##*/}" in
+    mozconfig.linux-x86_64|mozconfig.alpine-x86_64)
+        mk_add_options "MOZ_OBJDIR=${STRATACAT_OBJ_DIR:-@TOPSRCDIR@/obj-brand-browser}"
+        if [ "${STRATACAT_LTO:-}" = thin ]; then
+            export LDFLAGS="${LDFLAGS:-} -Wl,--thinlto-jobs=${STRATACAT_THINLTO_JOBS:-4}"
+        fi
+        ;;
+esac
+# The standalone Alpine release profile always disables tests.
+case "${stratacat_config##*/}:${STRATACAT_DISABLE_TESTS:-0}" in
+    mozconfig.alpine-x86_64:*) ;;
+    *:1) ac_add_options --disable-tests ;;
+    mozconfig.linux-x86_64:*) ac_add_options --enable-tests ;;
+esac
+if [ "${STRATACAT_LTO:-}" = thin ]; then
+    ac_add_options --enable-lto=thin
+fi
+if [ "${STRATACAT_SCCACHE:-0}" = 1 ]; then
+    ac_add_options --with-ccache=sccache
 fi

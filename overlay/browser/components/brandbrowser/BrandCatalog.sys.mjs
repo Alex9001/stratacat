@@ -106,6 +106,10 @@ const TUNNEL_CONFIG_EXTENSIONS = new Map([
   ["wireguard", ".conf"],
   ["openvpn", ".ovpn"],
 ]);
+export const TUNNEL_CONFIG_LIMITS = Object.freeze({
+  wireguard: 128 * 1024,
+  openvpn: 1024 * 1024,
+});
 const BRAND_FILES_DIRECTORY = "brand-files";
 const DEFAULT_BRAND_NAME = "Default Profile";
 export const BRAND_COLOR_PALETTE = Object.freeze([
@@ -151,7 +155,7 @@ function newBrandUuid() {
     .toLowerCase();
 }
 
-function sha256Hex(bytes) {
+export function sha256Hex(bytes) {
   let hasher = Cc["@mozilla.org/security/hash;1"].createInstance(
     Ci.nsICryptoHash,
   );
@@ -381,12 +385,10 @@ async function storeBlob(directory, extension, bytes) {
   await IOUtils.makeDirectory(dir, { permissions: 0o700 });
   const name = hash + extension;
   const path = PathUtils.join(dir, name);
-  if (!(await IOUtils.exists(path))) {
-    await IOUtils.write(path, bytes, {
-      tmpPath: path + "." + newBrandUuid(),
-      flush: true,
-    });
-  }
+  await IOUtils.write(path, bytes, {
+    tmpPath: path + "." + newBrandUuid(),
+    flush: true,
+  });
   return { hash, path: directory + "/" + name };
 }
 
@@ -400,13 +402,17 @@ async function persistRoute(route) {
     if (!extension || !configFile.leafName.toLowerCase().endsWith(extension)) {
       throw new Error("Tunnel configuration type and extension must match");
     }
-    saved.configId = (
-      await storeBlob(
-        ROUTE_DIRECTORY,
-        extension,
-        await IOUtils.read(configFile.path),
-      )
-    ).hash;
+    const limit = TUNNEL_CONFIG_LIMITS[route.type];
+    const path = configFile.path;
+    if ((await IOUtils.stat(path)).size > limit) {
+      throw new Error("Tunnel configuration exceeds the size limit");
+    }
+    // Bound the read in case the file grows or is replaced after stat.
+    const bytes = await IOUtils.read(path, { maxBytes: limit + 1 });
+    if (bytes.length > limit) {
+      throw new Error("Tunnel configuration exceeds the size limit");
+    }
+    saved.configId = (await storeBlob(ROUTE_DIRECTORY, extension, bytes)).hash;
   }
   // Evaluate consent against exactly the representation that SQLite stores.
   return JSON.parse(JSON.stringify(saved));

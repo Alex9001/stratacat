@@ -80,6 +80,12 @@ function buildFixture(t) {
   // Stub Mach and unrelated asset installs while exercising the XPI installs.
   writeFileSync(join(dir, 'scripts', 'common.sh'), `
 repo_dir=$PWD
+stratacat_version=1.1.0
+linux_platform() { echo "\${FIXTURE_PLATFORM:-linux}"; }
+patchelf() {
+    [[ $# == 3 && $1 == --add-needed && $2 == libscudo.so && -x $3 ]] || exit 1
+    printf '%s' "$2" >> "$3"
+}
 build_dir="$repo_dir/build"
 obj_dir="$build_dir/obj"
 desktop_icon_sizes=(16 22 24 32 48 64 128 256)
@@ -123,6 +129,9 @@ run_mach() {
 }
 `);
   writeFileSync(join(dir, 'bin', 'go'), `#!/bin/bash
+[[ $GOAMD64 == v1 ]] || exit 1
+[[ " $* " == *" -trimpath "* && " $* " == *" -buildvcs=false "* ]] || exit 1
+printf '%s\\n' "$@" | grep -Fxq -- '-ldflags=-s -w' || exit 1
 while [[ "$1" != -o ]]; do shift; done
 printf 'go build %s\\n' "$3"
 cp -- "$BASH" "$2"
@@ -160,6 +169,26 @@ test('common.sh resolves the repository with CDPATH set', () => fixture((dir, en
   assert.equal(result.stdout.trim(), dir);
 }));
 
+test('common.sh --linux-platform recognizes glibc and musl ldd output', () => fixture((dir, env) => {
+  writeFileSync(join(dir, 'bin/ldd'), '#!/bin/sh\ntest "$1" = --version || exit 2\necho "$VERSION" >&2\nexit "$STATUS"\n', { mode: 0o755 });
+  for (const [version, status, platform] of [['ldd (GNU libc)', '0', 'linux'], ['musl libc (x86_64)', '1', 'alpine']]) {
+    const result = bash(dir, { ...env, VERSION: version, STATUS: status }, 'bash scripts/common.sh --linux-platform');
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(result.stdout, platform + '\n');
+  }
+}));
+
+test('update_linux_checksums replaces stale entries and preserves unrelated artifacts', () => fixture((dir, env) => {
+  const sums = join(dir, 'SHA256SUMS');
+  const preserved = digest('other') + '  other.tar.xz\n';
+  writeFileSync(sums, preserved + digest('old') + '  release.apk\n');
+  writeFileSync(join(dir, 'release.apk'), 'apk');
+  writeFileSync(join(dir, 'release.tar.xz'), 'tarball');
+  const result = bash(dir, env, 'source scripts/common.sh; update_linux_checksums . release.apk release.tar.xz');
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(readFileSync(sums, 'utf8'), preserved + digest('apk') + '  release.apk\n' + digest('tarball') + '  release.tar.xz\n');
+}));
+
 test('faster builds mark the Gecko cache for purging and full builds clear the marker', t => {
   const { dir, objDir, marker, run } = buildFixture(t);
   assert.deepEqual(run(['scripts/build.sh', '--faster']), ['build faster']);
@@ -177,6 +206,8 @@ test('packaging checks BuildIDs, installs both XPIs, and excludes the Gecko cach
   const olderId = '20261204010101';
   for (const [name, options] of Object.entries({
     'matching BuildIDs': {},
+    'musl release tarball': { musl: true, hasBin: true },
+    'musl release tarball without stratacat-bin': { musl: true },
     'missing BuildID header': { omitHeader: true, rebuild: true },
     'application.ini mismatch': { staleIni: true, rebuild: true },
     'cache marker': { markCache: true, rebuild: true },
@@ -234,6 +265,7 @@ test('packaging checks BuildIDs, installs both XPIs, and excludes the Gecko cach
       mkdirSync(join(app, 'browser'), { recursive: true });
       writeFileSync(join(app, 'application.ini'), applicationIni);
       writeFileSync(join(app, 'stratacat'), nativeElf, { mode: 0o755 });
+      if (options.hasBin) writeFileSync(join(app, 'stratacat-bin'), nativeElf, { mode: 0o755 });
       writeFileSync(join(app, 'browser', '.purgecaches'), '');
       const inputTarball = join(objDir, 'dist', 'stratacat-fixture.tar.xz');
       execFileSync('tar', ['-cJf', inputTarball, '-C', payload, 'stratacat']);
@@ -255,8 +287,11 @@ test('packaging checks BuildIDs, installs both XPIs, and excludes the Gecko cach
       if (options.buildHelpers) {
         Object.assign(overrides, { STRATACAT_PREBUILT_AGENT: '0', STRATACAT_PREBUILT_VPN_BRIDGE: '0' });
       }
+      if (options.musl) overrides.FIXTURE_PLATFORM = 'alpine';
       const output = run(['scripts/package.sh'], overrides);
       const artifact = output.pop();
+      const arch = execFileSync('uname', ['-m'], { encoding: 'utf8' }).trim();
+      assert.equal(artifact, join(dir, 'dist', `stratacat-1.1.0-linux${options.musl ? '-musl' : ''}-${arch}.tar.xz`));
       if (options.rebuild) {
         const build = output.shift();
         if (options.buildDate) {
@@ -272,6 +307,12 @@ test('packaging checks BuildIDs, installs both XPIs, and excludes the Gecko cach
       const files = execFileSync('tar', ['-tJf', artifact], { encoding: 'utf8' }).trim().split('\n');
       assert.ok(files.includes('stratacat/application.ini'));
       assert.ok(!files.includes('stratacat/browser/.purgecaches'));
+      if (options.musl) {
+        const patched = Buffer.concat([nativeElf, Buffer.from('libscudo.so')]);
+        for (const binary of options.hasBin ? ['stratacat', 'stratacat-bin'] : ['stratacat']) {
+          assert.deepEqual(execFileSync('tar', ['-xJOf', artifact, 'stratacat/' + binary]), patched);
+        }
+      }
       for (const { prefix, content } of extensions) {
         const file = `stratacat/distribution/extensions/${expected[`${prefix}_XPI`]}`;
         assert.equal(execFileSync('tar', ['-xJOf', artifact, file], { encoding: 'utf8' }), content);

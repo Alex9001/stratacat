@@ -415,8 +415,7 @@ $BuildLines = @(
 Invoke-Checked $BashExe @(($RunBuildSh -replace '\\', '/'))
 
 Write-Host "=== [4/6] Packaging Windows x64 ZIP via scripts/package-windows.ps1 ==="
-& (Join-Path $RepoDir 'scripts\package-windows.ps1')
-$ZipPath = Join-Path $RepoDir 'dist\stratacat-1.1.0-windows-x86_64.zip'
+$ZipPath = & (Join-Path $RepoDir 'scripts\package-windows.ps1') | Select-Object -Last 1
 if (-not (Test-Path -LiteralPath $ZipPath -PathType Leaf)) {
     throw "Expected packaged ZIP at $ZipPath"
 }
@@ -442,8 +441,13 @@ if ($stray) {
 }
 
 Write-Host "=== [6/6] Exporting verified Windows x64 artifacts to $ArtifactsDir ==="
-Copy-Item -LiteralPath $ZipPath -Destination $ArtifactsDir -Force
-Copy-Item -LiteralPath (Join-Path $RepoDir 'dist\SHA256SUMS') -Destination $ArtifactsDir -Force
+# samefile also recognizes junctions, symlinks and case differences on Windows.
+$sameDir = & $Py312 -c 'import os, sys; print(int(os.path.samefile(*sys.argv[1:])))' (Split-Path $ZipPath) $ArtifactsDir
+if ($LASTEXITCODE -ne 0) { throw 'Could not resolve the artifact directories.' }
+if ($sameDir -ne '1') {
+    Copy-Item -LiteralPath $ZipPath -Destination $ArtifactsDir -Force
+    Copy-Item -LiteralPath (Join-Path $RepoDir 'dist\SHA256SUMS') -Destination $ArtifactsDir -Force
+}
 Get-ChildItem -LiteralPath $ArtifactsDir | Format-Table Name, Length
 } finally {
     # Clean deep build trees (including >260-char paths) so BuildLab host cleanup always succeeds.

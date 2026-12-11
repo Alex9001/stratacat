@@ -1,0 +1,32 @@
+pkgname=stratacat
+pkgver=1.1.0
+pkgrel=0
+pkgdesc="Multi-profile privacy browser with per-profile VPN routing"
+url="https://cyberfracture.com"
+arch="x86_64"
+license="MPL-2.0"
+depends="musl libstdc++ scudo-malloc gtk+3.0 dbus-glib libxt alsa-lib libpulse nss ffmpeg7-libavcodec ca-certificates font-dejavu"
+makedepends="patchelf"
+options="!check !strip"
+source="$pkgname-$pkgver-linux-musl-$arch.tar.xz"
+builddir="$srcdir/$pkgname"
+ldpath="/opt/stratacat"
+# For standalone abuild, put the local release archive beside this recipe
+# and run abuild checksum to pin that build's payload before packaging.
+
+package() {
+    local app="$pkgdir/opt/stratacat" share="$pkgdir/usr/share" binary
+    test -f "$builddir/application.ini"
+    test "$(patchelf --print-interpreter "$builddir/stratacat")" = /lib/ld-musl-x86_64.so.1
+    install -d "$app" "$pkgdir/usr/bin" "$share/icons"
+    cp -a "$builddir/." "$app/"
+    for binary in stratacat stratacat-agent stratacat-vpn-bridge; do
+        test -x "$app/$binary"
+        ln -s "/opt/stratacat/$binary" "$pkgdir/usr/bin/$binary"
+    done
+    install -Dm644 "$app/stratacat.desktop" "$share/applications/stratacat.desktop"
+    sed -i 's|^Exec=stratacat\([[:blank:]]\)|Exec=/usr/bin/stratacat\1|' "$share/applications/stratacat.desktop"
+    cp -a "$app/icons/hicolor" "$share/icons/"
+    install -Dm644 "$app/LICENSE" "$share/licenses/$pkgname/LICENSE"
+    install -Dm644 "$app/THIRD_PARTY_NOTICES.md" "$share/licenses/$pkgname/THIRD_PARTY_NOTICES.md"
+}

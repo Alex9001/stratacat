@@ -150,6 +150,145 @@ func TestManagerOpenVPNStartupRequiresOperatorAllowlist(t *testing.T) {
 	}
 }
 
+func TestManagerOpenVPNRejectsOwnedNamespace(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("OpenVPN namespaces require Linux")
+	}
+	for _, namespace := range []string{"shared", ""} {
+		name := namespace
+		if name == "" {
+			name = "default"
+		}
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			dir := t.TempDir()
+			m, err := NewManager(ManagerConfig{WorkDir: dir, OpenVPNPath: filepath.Join(dir, "absent")})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = m.Close(ctx) })
+			req := StartTunnelRequest{ID: "vpn.1", Type: "openvpn", Config: validOpenVPNForManager(), Namespace: namespace}
+			owned := namespace
+			if owned == "" {
+				owned = openvpn.DefaultNamespace(req.ID)
+			}
+			sup, err := openvpn.NewSupervisor(&openvpn.LaunchPlan{Namespace: owned}, openvpn.SupervisorOptions{
+				Runner: reconnectRunner{}, SkipPreflight: true,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := sup.Start(ctx); err != nil {
+				t.Fatal(err)
+			}
+			m.tunnels["owner"] = &managedTunnel{openvpnSup: sup}
+
+			// A conflict must be rejected before preflight, which fails here.
+			if _, err := m.StartTunnel(ctx, req); !errors.Is(err, ErrInvalidRequest) {
+				t.Fatalf("namespace conflict = %v, want invalid request", err)
+			}
+			if namespace == "" {
+				other := req
+				other.ID = "vpn.2"
+				info, err := m.StartTunnel(ctx, other)
+				if err != nil || info.ReasonCode != "ovpn_privilege_missing" {
+					t.Fatalf("distinct default did not reach preflight: %+v, %v", info, err)
+				}
+			}
+			if _, err := m.StopTunnel(ctx, "owner"); err != nil {
+				t.Fatal(err)
+			}
+			info, err := m.StartTunnel(ctx, req)
+			if err != nil || info.ReasonCode != "ovpn_privilege_missing" {
+				t.Fatalf("released namespace did not reach preflight: %+v, %v", info, err)
+			}
+			req.ID, req.Namespace = "next", owned
+			info, err = m.StartTunnel(ctx, req)
+			if err != nil || info.ReasonCode != "ovpn_privilege_missing" {
+				t.Fatalf("preflight failure retained namespace: %+v, %v", info, err)
+			}
+		})
+	}
+}
+
+type rollbackRetryRunner struct {
+	exit           chan struct{}
+	cleanupFailure error
+}
+
+func (r *rollbackRetryRunner) Run(_ context.Context, _ string, args ...string) error {
+	if len(args) >= 2 && args[0] == "netns" && args[1] == "del" {
+		err := r.cleanupFailure
+		r.cleanupFailure = nil
+		return err
+	}
+	return nil
+}
+
+func (r *rollbackRetryRunner) RunOpenVPN(ctx context.Context, _ openvpn.Command, _ func(bool), _ <-chan struct{}) error {
+	select {
+	case <-r.exit:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func TestManagerOpenVPNRetainsNamespaceAfterFailedRollback(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("OpenVPN namespaces require Linux")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	dir := t.TempDir()
+	m, err := NewManager(ManagerConfig{WorkDir: dir, OpenVPNPath: filepath.Join(dir, "absent")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = m.Close(context.Background()) })
+
+	req := StartTunnelRequest{ID: "next", Type: "openvpn", Config: validOpenVPNForManager(), Namespace: "shared"}
+	plan, err := openvpn.BuildNetnsPlan(filepath.Join(dir, "owner.ovpn"), openvpn.NetnsOptions{
+		Namespace: req.Namespace, HostInterface: "eth0",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cleanupFailure := errors.New("injected namespace deletion failure")
+	runner := &rollbackRetryRunner{exit: make(chan struct{}), cleanupFailure: cleanupFailure}
+	sup, err := openvpn.NewSupervisor(plan, openvpn.SupervisorOptions{Runner: runner, SkipPreflight: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sup.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	m.tunnels["owner"] = &managedTunnel{openvpnSup: sup, info: Tunnel{ID: "owner"}}
+
+	done := sup.Done()
+	close(runner.exit)
+	select {
+	case <-done:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	status, err := m.TunnelStatus(ctx, "owner")
+	if err != nil || status.State != "failed" || !strings.Contains(status.Error, cleanupFailure.Error()) {
+		t.Fatalf("owner after exit = %+v, %v; want failed rollback", status, err)
+	}
+	if _, err := m.StartTunnel(ctx, req); !errors.Is(err, ErrInvalidRequest) || !strings.Contains(err.Error(), "network namespace is already in use") {
+		t.Fatalf("namespace conflict after exit = %v, want namespace in use", err)
+	}
+	if _, err := m.StopTunnel(ctx, "owner"); err != nil {
+		t.Fatalf("retrying rollback: %v", err)
+	}
+	// The same request can now reserve the namespace and reach preflight.
+	info, err := m.StartTunnel(ctx, req)
+	if err != nil || info.ReasonCode != "ovpn_privilege_missing" {
+		t.Fatalf("released namespace did not reach preflight: %+v, %v", info, err)
+	}
+}
+
 func TestManagerWorkDirPermissions(t *testing.T) {
 	root := t.TempDir()
 	workdir := filepath.Join(root, "state")

@@ -61,7 +61,7 @@ func BuildNetnsPlan(configPath string, opts NetnsOptions) (*LaunchPlan, error) {
 	}
 	namespace := opts.Namespace
 	if namespace == "" {
-		namespace = "bbvpn"
+		namespace = DefaultNamespace(configPath)
 	}
 	if !validNamespace(namespace) {
 		return nil, errors.New("network namespace name is invalid")
@@ -178,6 +178,12 @@ func BuildNetnsPlan(configPath string, opts NetnsOptions) (*LaunchPlan, error) {
 		plan.OpenVPN.Args = append(plan.OpenVPN.Args, "--dev", opts.Device, "--dev-type", opts.Device[:3], "--redirect-gateway", "def1")
 	}
 	return plan, nil
+}
+
+// DefaultNamespace derives a stable Linux namespace name for a tunnel ID.
+func DefaultNamespace(tunnelID string) string {
+	hash := sha256.Sum256([]byte(tunnelID))
+	return fmt.Sprintf("bbvpn-%x", hash[:9])
 }
 
 func validNamespace(s string) bool {
@@ -512,6 +518,13 @@ func (s *Supervisor) Done() <-chan struct{} {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.done
+}
+
+// OwnsNamespace reports whether this tunnel is active or still needs rollback.
+func (s *Supervisor) OwnsNamespace(namespace string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.plan.Namespace == namespace && (s.done != nil || len(s.cleanup) != 0)
 }
 
 func (s *Supervisor) Status() Status {

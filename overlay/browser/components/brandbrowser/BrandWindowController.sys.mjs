@@ -92,6 +92,11 @@ const BADGES = {
   agentPaused: ["⏸", "badge-agent-paused"],
   agentHandoff: ["!", "badge-agent-handoff"],
 };
+const RAIL_BADGE_PRIORITY = [
+  "fallback", "blocked", "direct_kept_data", "kill_switch_disabled", "agentHandoff",
+  "capture", "upload", "disconnected", "pending", "agentActive", "agentPaused",
+  "audio", "connected",
+];
 
 /**
  * Attach after browser delayed startup with the profile's Stratacat backend.
@@ -212,7 +217,13 @@ export class BrandWindowController {
       Services.scriptloader.loadSubScript(this.contentBase + file, ui);
     }
     this.rail = new ui.BrandRail(this, railRoot);
-    this.dialogs = new ui.BrandDialogs(this);
+    this.dialogs = new class extends ui.BrandDialogs {
+      openQuickSwitcher() {
+        if (!this.controller.singleProfileMode) {
+          super.openQuickSwitcher();
+        }
+      }
+    }(this);
     this.drawer = new ui.BrandDrawer(this, this.contentBox);
     const pageActions = document.getElementById("page-action-buttons");
     const popupSet = document.getElementById("mainPopupSet");
@@ -272,7 +283,8 @@ export class BrandWindowController {
     const saved = this.savedWindowBrand();
     const uuid = [initialBrandUuid, saved, this.brandOfTab(browser.selectedTab)]
       .find(candidate => this.isAvailable(candidate));
-    const targetUuid = uuid ?? this.availableBrands[0]?.uuid ?? null;
+    const inherited = uuid == null && this.singleProfileMode ? this.inheritedWindowBrand() : null;
+    const targetUuid = uuid ?? inherited ?? this.availableBrands[0]?.uuid ?? null;
     const selectedTab = browser.selectedTab;
     const startupPlaceholder = browser.tabs.length === 1 &&
       Number(selectedTab?.getAttribute("usercontextid")) === 0 &&
@@ -389,6 +401,10 @@ export class BrandWindowController {
     }
   }
 
+  get singleProfileModeLocked() {
+    return Boolean(Services.prefs?.prefIsLocked?.(SINGLE_PROFILE_PREF));
+  }
+
   setSingleProfileMode(enabled) {
     try {
       Services.prefs?.setBoolPref?.(SINGLE_PROFILE_PREF, Boolean(enabled));
@@ -406,6 +422,12 @@ export class BrandWindowController {
   onSingleProfileModeChanged() {
     if (this.singleProfileMode) {
       this.drawer?.close?.(false);
+      this.rail?.menu?.hidePopup?.();
+      const dialog = this.dialogs?.dialog;
+      if (dialog?.open &&
+          dialog.firstElementChild?.getAttribute("data-l10n-id") === "brandbrowser-switch-title") {
+        dialog.close();
+      }
     }
     this.updateProfileSidebarMenus();
     this.updateTitle();
@@ -452,7 +474,7 @@ export class BrandWindowController {
 
   updateProfileSidebarMenus() {
     const checked = String(!this.singleProfileMode);
-    const locked = Boolean(Services.prefs?.prefIsLocked?.(SINGLE_PROFILE_PREF));
+    const locked = this.singleProfileModeLocked;
     for (const { item, insertBefore } of this.profileSidebarMenuItems) {
       item.setAttribute("checked", checked);
       item.disabled = locked;
@@ -701,6 +723,20 @@ export class BrandWindowController {
     } catch {
       return null;
     }
+  }
+
+  inheritedWindowBrand() {
+    const candidates = [this.window.opener, ...(BrowserWindowTracker.orderedWindows ?? [])];
+    for (const window of candidates) {
+      if (window?.gBrowser && window !== this.window && !window.closed &&
+          !PrivateBrowsingUtils.isWindowPrivate(window)) {
+        const uuid = controllers.get(window)?.active_brand_uuid;
+        if (this.isAvailable(uuid)) {
+          return uuid;
+        }
+      }
+    }
+    return null;
   }
 
   restoreSessionBrand() {
@@ -1285,14 +1321,28 @@ export class BrandWindowController {
         return;
       }
       const fullName = String(brand.name ?? "").replace(/[\t\n\f\r ]+/g, " ").trim();
-      const mode = this.unprotectedMode(brand);
+      const warning = this.unprotectedMode(brand);
+      const status = this.backend.getBrandStatus?.(brand.uuid);
+      const mode = status?.vpn === "fallback" ? "fallback" : warning;
       if (mode) {
         if (!icons.hasAttribute("data-vpn-unprotected")) {
           icons.setAttribute("data-vpn-unprotected", "true");
         }
-        if (this.vpnTooltip?.name !== fullName || this.vpnTooltip.mode !== mode) {
-          const entry = this.vpnTooltip = { name: fullName, mode };
-          this.document.l10n.formatValue("brandbrowser-urlbar-unprotected", { brand: fullName, mode })
+        if (this.vpnTooltip?.name !== fullName || this.vpnTooltip.mode !== mode ||
+            this.vpnTooltip.warning !== warning) {
+          const entry = this.vpnTooltip = { name: fullName, mode, warning };
+          const { l10n } = this.document;
+          const formatted = mode === "fallback" ?
+            l10n.formatMessages([{
+              id: "brandbrowser-rail-brand-status",
+              args: {
+                brand: fullName, vpn: mode, warning: warning ?? "none",
+                audio: "off", capture: "off", upload: "off", state: "idle",
+                reason: "", reasonState: "none",
+              },
+            }]).then(([message]) => message?.attributes?.find(attr => attr.name === "title")?.value) :
+            l10n.formatValue("brandbrowser-urlbar-unprotected", { brand: fullName, mode });
+          formatted
             .then(value => {
               if (this.vpnTooltip === entry) {
                 entry.value = value;
@@ -1438,6 +1488,7 @@ export class BrandWindowController {
         }
         this.updateAgentShareControls();
         this.rail.updateStatus();
+        this.syncUserContextIndicator();
       });
     }
   }
@@ -1468,7 +1519,7 @@ export class BrandWindowController {
     if (agentType) {
       types.push(agentType);
     }
-    if (brand.route?.type && brand.route.type !== "direct") {
+    if (status.vpn === "fallback" || (brand.route?.type && brand.route.type !== "direct")) {
       const reported = status.vpn;
       types.push(["connected", "blocked", "fallback", "disconnected"].includes(reported) ?
         reported : "pending");
@@ -1492,6 +1543,17 @@ export class BrandWindowController {
       badge.textContent = symbol;
       return badge;
     });
+  }
+
+  railBadges(types, reason) {
+    if (types.length <= 2) {
+      return this.badges(types, reason);
+    }
+    const primary = RAIL_BADGE_PRIORITY.find(type => types.includes(type));
+    const overflow = this.element("span", "brandbrowser-badge is-overflow");
+    overflow.setAttribute("aria-hidden", "true");
+    overflow.textContent = `+${types.length - 1}`;
+    return [...this.badges([primary], reason), overflow];
   }
 
   webURL(value) {

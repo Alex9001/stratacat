@@ -10,6 +10,28 @@ die() {
     exit 1
 }
 
+linux_platform() {
+    local version loader
+    version=$(ldd --version 2>&1) || :
+    case "$version" in
+        *musl*) printf '%s\n' alpine; return ;;
+        *GLIBC*|*"GNU libc"*) printf '%s\n' linux; return ;;
+    esac
+    for loader in /lib/ld-musl-*.so.1; do
+        if [[ -e "$loader" ]]; then
+            printf '%s\n' alpine
+            return
+        fi
+    done
+    printf '%s\n' linux
+}
+
+# Mach sources its mozconfig in a POSIX shell, while this library requires Bash.
+if [[ ${BASH_SOURCE[0]} == "$0" && ${1:-} == --linux-platform ]]; then
+    linux_platform
+    exit
+fi
+
 latest_build_pointer() {
     printf '%s/build/latest-obj-dir\n' "$repo_dir"
 }
@@ -116,6 +138,25 @@ print(digest.hexdigest())
     result=${result%$'\r'}
     printf '%s\n' "${result%% *}"
 }
+
+# Merge BuildLab artifacts into the Linux release manifest under the same lock
+# as package.sh. Each name is relative to the output directory.
+update_linux_checksums() (
+    CDPATH= cd -- "$1"
+    shift
+    exec 8<.
+    flock -x 8
+    local sums
+    sums=$(mktemp .checksums.XXXXXXXX)
+    trap 'rm -f -- "$sums"' EXIT
+    if [[ -f SHA256SUMS ]]; then
+        awk -v names="$*" 'BEGIN { split(names, list); for (i in list) drop[list[i]] = 1 }
+            !($2 in drop)' SHA256SUMS > "$sums"
+    fi
+    sha256sum -- "$@" >> "$sums"
+    chmod 644 "$sums"
+    mv -f -- "$sums" SHA256SUMS
+)
 
 verify_sha256() {
     local actual
@@ -323,7 +364,7 @@ require_build() {
 
 run_mach() {
     local python
-    local -x PATH="${HOME:+$HOME/.cargo/bin:}$PATH"
+    local -x PATH="$PATH${HOME:+:$HOME/.cargo/bin}"
     if [[ $(uname -s) == Linux && -x /opt/rocm/lib/llvm/bin/ld.lld ]] && ! command -v ld.lld >/dev/null; then
         PATH="/opt/rocm/lib/llvm/bin:$PATH"
     fi

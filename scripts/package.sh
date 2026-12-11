@@ -53,7 +53,7 @@ install_helper() {
         cp --preserve=mode -- "$cached" "$binary"
     else
         command -v go >/dev/null || die "Install Go to build $name, or set its prebuilt flag to 1."
-        go build -C "$repo_dir/tools/$module" -trimpath -o "$binary" "./cmd/$command_name"
+        GOAMD64=v1 go build -C "$repo_dir/tools/$module" -trimpath -buildvcs=false -ldflags='-s -w' -o "$binary" "./cmd/$command_name"
     fi
     arch=$(executable_elf_arch "$binary") && [[ "$arch" == "$target_arch" ]] ||
         die "$name must be an executable ELF matching the browser and host architecture."
@@ -61,6 +61,11 @@ install_helper() {
 }
 
 (( $# == 0 )) || die "Usage: scripts/package.sh"
+platform=linux
+if [[ $(linux_platform) == alpine ]]; then
+    command -v patchelf >/dev/null || die "Install patchelf for Alpine musl packaging."
+    platform=linux-musl
+fi
 enter_source
 require_build
 
@@ -116,13 +121,25 @@ svg_icon="$branding_dir/content/about-logo.svg"
 install -Dm644 -- "$svg_icon" "$app_dir/icons/hicolor/scalable/apps/stratacat.svg"
 install -m644 -- "$repo_dir/LICENSE" "$repo_dir/THIRD_PARTY_NOTICES.md" "$app_dir/"
 
-artifact="stratacat-${stratacat_version:-1.1.0}-linux-$(uname -m).tar.xz"
+if [[ $platform == linux-musl ]]; then
+    patchelf --add-needed libscudo.so "$app_dir/stratacat"
+    if [[ -x "$app_dir/stratacat-bin" ]]; then
+        patchelf --add-needed libscudo.so "$app_dir/stratacat-bin"
+    fi
+fi
+artifact="stratacat-$stratacat_version-$platform-$(uname -m).tar.xz"
 rm -f -- "$app_dir/browser/.purgecaches"
 tar -cJf "$stage/$artifact" -C "$stage/unpacked" -- "${app_dir##*/}"
-(CDPATH= cd -- "$stage" && sha256sum -- "$artifact") > "$stage/SHA256SUMS"
 # Publish the checksum first so an interrupted update fails verification.
 exec 8<"$dist_dir"
 flock -x 8
-mv -fT -- "$stage/SHA256SUMS" "$dist_dir/SHA256SUMS"
-mv -fT -- "$stage/$artifact" "$dist_dir/$artifact"
+for target in SHA256SUMS "$artifact"; do
+    [[ ! -d "$dist_dir/$target" ]] || die "Expected a file at $dist_dir/$target"
+done
+if [[ -f "$dist_dir/SHA256SUMS" ]]; then
+    awk -v name="$artifact" '$2 != name' "$dist_dir/SHA256SUMS" > "$stage/SHA256SUMS"
+fi
+(CDPATH= cd -- "$stage" && sha256sum -- "$artifact") >> "$stage/SHA256SUMS"
+mv -f -- "$stage/SHA256SUMS" "$dist_dir/SHA256SUMS"
+mv -f -- "$stage/$artifact" "$dist_dir/$artifact"
 printf '%s\n' "$dist_dir/$artifact"

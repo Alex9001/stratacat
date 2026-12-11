@@ -705,6 +705,10 @@ notification-message,
   font: 700 8px/1 sans-serif;
 }
 
+#brandbrowser-rail .brandbrowser-badge.is-overflow {
+  inline-size: 16px;
+}
+
 .brandbrowser-badge.is-capture,
 .brandbrowser-badge.is-blocked {
   background: #b92844;

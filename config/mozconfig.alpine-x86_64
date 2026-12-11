@@ -1,0 +1,30 @@
+ac_add_options --enable-application=browser
+ac_add_options --with-branding=browser/branding/stratacat
+ac_add_options --with-app-name=stratacat
+ac_add_options --with-app-basename=Stratacat
+
+ac_add_options --enable-release
+ac_add_options --enable-optimize='-O2'
+ac_add_options --disable-cargo-incremental
+ac_add_options --enable-hardening
+ac_add_options --enable-packed-relative-relocs
+ac_add_options --disable-jemalloc
+ac_add_options --disable-tests
+ac_add_options --disable-debug
+ac_add_options --disable-debug-symbols
+if [ "${stratacat_enable_bootstrap:-0}" != 1 ]; then
+    ac_add_options --disable-bootstrap
+fi
+ac_add_options --without-wasm-sandboxed-libraries
+ac_add_options --disable-crashreporter
+ac_add_options --disable-updater
+
+ac_add_options --enable-alsa
+ac_add_options --enable-pulseaudio
+ac_add_options --enable-default-toolkit=cairo-gtk3-wayland
+ac_add_options --disable-elf-hack
+ac_add_options --enable-linker=lld
+
+export MOZ_APP_REMOTINGNAME=stratacat
+export CC=clang
+export CXX=clang++

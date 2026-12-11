@@ -206,7 +206,7 @@ var BrandRail = class {
           continue;
         }
         const warning = controller.unprotectedMode(brand);
-        if (warning) {
+        if (warning || types.includes("fallback")) {
           node.parentElement.setAttribute("data-vpn-unprotected", "true");
         } else {
           node.parentElement.removeAttribute("data-vpn-unprotected");
@@ -222,7 +222,7 @@ var BrandRail = class {
           reason,
           reasonState: reason ? "some" : "none",
         });
-        node.replaceChildren(...controller.badges(types, reason));
+        node.replaceChildren(...controller.railBadges(types, reason));
         this.statusSignatures.set(uuid, signature);
       }
     }
@@ -230,6 +230,9 @@ var BrandRail = class {
 
   openMenu(brand, button, event) {
     const { controller } = this;
+    if (controller.singleProfileMode) {
+      return;
+    }
     const agentState = controller.backend.getBrandStatus?.(brand.uuid)?.agent;
     const agentActions = [];
     if (["active", "paused", "handoff"].includes(agentState)) {
@@ -269,7 +272,8 @@ var BrandRail = class {
     });
     this.menu.replaceChildren(...items);
     controller.document.l10n.translateElements(items).then(() => {
-      if (!button.isConnected || this.menu.firstElementChild !== items[0]) {
+      if (controller.singleProfileMode || !button.isConnected ||
+          this.menu.firstElementChild !== items[0]) {
         return;
       }
       if (event.button === 2) {
@@ -282,6 +286,9 @@ var BrandRail = class {
 
   openRailMenu(event) {
     const { controller } = this;
+    if (controller.singleProfileMode || controller.singleProfileModeLocked) {
+      return;
+    }
     const item = controller.label(
       controller.document.createXULElement("menuitem"),
       "hide-rail-menu",
@@ -289,7 +296,8 @@ var BrandRail = class {
     item.addEventListener("command", () => controller.setSingleProfileMode(true));
     this.menu.replaceChildren(item);
     controller.document.l10n.translateElements([item]).then(() => {
-      if (!this.root.isConnected || this.menu.firstElementChild !== item) {
+      if (controller.singleProfileMode || controller.singleProfileModeLocked ||
+          !this.root.isConnected || this.menu.firstElementChild !== item) {
         return;
       }
       this.menu.openPopupAtScreen(event.screenX, event.screenY, true, event);

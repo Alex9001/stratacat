@@ -11,9 +11,11 @@ import { fileURLToPath } from "node:url";
 import { IMMUTABLE_LOCKS as locks } from "../core/BrandInvariantLocks.mjs";
 import { PRESET_IDS, PRIVACY_PRESETS } from "../core/BrandPrivacyPresets.mjs";
 import { ENDPOINT_KEYS, normalizeRefererOrigin } from "../core/BrandEndpointPolicy.mjs";
-import { STEALTH_UNDER_RFP_PREF } from "../core/BrandDarkModeSchema.mjs";
+import * as DarkModeSchema from "../core/BrandDarkModeSchema.mjs";
+import * as AgentProtocol from "../core/BrandAgentProtocol.mjs";
 import * as BrandSchema from "../core/BrandSchema.mjs";
 
+const { STEALTH_UNDER_RFP_PREF } = DarkModeSchema;
 const CONTENT_DIR = path.dirname(fileURLToPath(import.meta.url));
 const CONTROLLER_PATH = path.resolve(CONTENT_DIR, "../BrandWindowController.sys.mjs");
 const ACTIVE_KEY = "brandbrowser-active-brand";
@@ -425,6 +427,7 @@ class TestDocument extends TestEventTarget {
         element.setAttribute("data-l10n-id", id);
       },
       formatValue: async id => id,
+      formatMessages: async keys => keys.map(() => null),
       translateElements: async () => {},
     };
   }
@@ -2892,6 +2895,46 @@ test("openInNewWindow falls back to BrowserWindowTracker when the window opener 
   assert.deepEqual(opened.gBrowser.tabs.map(contextId), [2]);
 });
 
+test("single-profile startup inherits an opener or recent non-private profile after checking seeds", async t => {
+  const { services, sessionStore, windows } = installTestGlobals();
+  const attach = async (window, expected) => {
+    windows.push(window);
+    const controller = await BrandWindowController.attach(window, createBackend());
+    t.after(() => controller.destroy());
+    assert.equal(controller.active_brand_uuid, expected);
+    assert.deepEqual(window.gBrowser.tabs.map(contextId), [expected === "brand-a" ? 1 : 2]);
+    return controller;
+  };
+  const opener = createBrowserWindow();
+  const recent = createBrowserWindow();
+  const privateWindow = createBrowserWindow();
+  const openerController = await attach(opener, "brand-a");
+  openerController.switchBrand("brand-b");
+  await attach(recent, "brand-a");
+  await attach(privateWindow, "brand-a");
+  PrivateBrowsingUtils.isWindowPrivate = window => window === privateWindow;
+  services.prefs.setBoolPref("stratacat.singleProfileMode", true);
+
+  const opened = createBrowserWindow();
+  opened.opener = opener;
+  BrowserWindowTracker.orderedWindows = [opened, recent, opener];
+  await attach(opened, "brand-b");
+
+  const withoutOpener = createBrowserWindow();
+  BrowserWindowTracker.orderedWindows = [withoutOpener, privateWindow, opener, recent];
+  await attach(withoutOpener, "brand-b");
+
+  const restored = createBrowserWindow();
+  sessionStore.setCustomWindowValue(restored, ACTIVE_KEY, "brand-a");
+  await attach(restored, "brand-a");
+
+  const explicitlySeeded = createBrowserWindow();
+  explicitlySeeded.opener = opener;
+  initialBrands.set(explicitlySeeded, "brand-a");
+  sessionStore.setCustomWindowValue(explicitlySeeded, ACTIVE_KEY, "brand-b");
+  await attach(explicitlySeeded, "brand-a");
+});
+
 test("drawer opens the active brand library, filters history, and reveals downloads", async () => {
   const library = {
     pinnedApps: [{ title: "Alpha Suite", url: "https://suite.example/" }],
@@ -3291,18 +3334,22 @@ test("every rail badge binds both tooltip attributes and the brand describes its
       }
     }
   };
-  const status = { audio: true, capture: true, upload: true, vpn: "connected", agent: "active" };
+  const status = {};
   backend.getBrandStatus = uuid => uuid === "brand-a" ? status : {};
   const node = controller.rail.statusNodes.get("brand-a");
   const uploadText = "Upload in progress — a tab in this profile is actively uploading data";
   const seen = new Set();
-  for (const [vpn, agent] of [
-    ["connected", "active"], ["blocked", "paused"], ["fallback", "idle"],
-    ["disconnected", "handoff"], [null, "idle"],
+  for (const flags of [
+    { audio: true }, { capture: true }, { upload: true },
+    { vpn: "connected", agent: "active" }, { vpn: "blocked", agent: "paused" },
+    { vpn: "fallback" }, { vpn: "disconnected", agent: "handoff" },
   ]) {
-    controller.activeBrand.route.failClosed = vpn !== "fallback";
-    Object.assign(status, { vpn, agent, agentReason: "Confirm sign-in" });
+    for (const key of Object.keys(status)) {
+      delete status[key];
+    }
+    Object.assign(status, { agentReason: "Confirm sign-in", ...flags });
     controller.rail.updateStatus();
+    const { vpn } = flags;
     if (vpn === "blocked" || vpn === "fallback") {
       const badge = node.children.find(child => child.classList.contains(`is-${vpn}`));
       const title = vpn === "blocked" ? "Network access blocked by kill switch" :
@@ -3329,6 +3376,23 @@ test("every rail badge binds both tooltip attributes and the brand describes its
     }
   }
   assert.equal(seen.size, 11);
+
+  Object.assign(status, { audio: true, capture: true, upload: true, vpn: "fallback" });
+  controller.rail.updateStatus();
+  assert.equal(node.children.length, 2);
+  assert.ok(node.children[0].classList.contains("is-fallback"));
+  assert.equal(node.children[1].textContent, "+4");
+  assert.equal(node.children[1].getAttribute("aria-hidden"), "true");
+  for (const attr of ["title", "tooltiptext", "aria-label"]) {
+    const label = node.parentElement.getAttribute(attr);
+    for (const id of ["badge-audio", "badge-capture", "rail-route-fallback"]) {
+      assert.ok(label.includes(badgeTitle(id)));
+    }
+    assert.ok(label.includes("Upload in progress"));
+    assert.ok(label.includes("AI agent needs you: Confirm sign-in"));
+  }
+  const css = readFileSync(new URL("./brandbrowser.css", import.meta.url), "utf8");
+  assert.match(css, /#brandbrowser-rail \.brandbrowser-badge\.is-overflow\s*\{\s*inline-size: 16px;/);
 });
 
 test("rail updates skip unchanged status signatures and refresh changed badge text", async t => {
@@ -4491,7 +4555,7 @@ test("Dark Mode saves a live edit on navigation and discards a live edit on rese
       return () => { notify = null; };
     },
     getEffectiveConfigForBrowser: () => state,
-    previewSiteConfig: record => previews.push(record),
+    previewSiteConfigWithRevision: record => ({ revision: previews.push(record) }),
     setSiteConfig: record => writes.push(record),
     resetSiteConfig: site => resets.push({ ...site }),
   };
@@ -4558,6 +4622,111 @@ test("Dark Mode saves a live edit on navigation and discards a live edit on rese
   assert.equal(control.panel.isConnected, false);
 });
 
+function loadBrandService(name, globals) {
+  const filename = path.join(CONTENT_DIR, "..", name + ".sys.mjs");
+  const source = readFileSync(filename, "utf8")
+    .replace(/^import\s+[\s\S]*?from\s+"[^"]+";\n/gm, "")
+    .replace(/^export\s+/gm, "");
+  return vm.runInNewContext(`${source}\n${name};`, {
+    TextEncoder,
+    ChromeUtils: { generateQI: () => {} },
+    ...globals,
+  }, { filename });
+}
+
+test("a failed Dark Mode save rolls back its preview across tabs and preserves newer edits", async () => {
+  const window = createBrowserWindow();
+  const { document } = window;
+  const element = tag => document.createElementNS("http://www.w3.org/1999/xhtml", tag);
+  const actions = element("div");
+  const popupSet = document.createXULElement("popupset");
+  document.body.append(actions, popupSet);
+  const brand = baseBrands()[0];
+  const siteKey = "preview.example";
+  const browsers = [1, 2].map(id => {
+    const browser = element("browser");
+    const bc = browser.browsingContext = {
+      id, originAttributes: { userContextId: brand.userContextId }, prefersColorSchemeOverride: "none",
+    };
+    bc.top = bc;
+    browser.currentURI = { spec: "https://" + siteKey };
+    return browser;
+  });
+  const saves = [];
+  const sharedData = new Map();
+  sharedData.flush = () => {};
+  const service = loadBrandService("BrandDarkModeService", {
+    ...DarkModeSchema,
+    DARK_RULES_CHANGED: "stratacat-dark-mode-rules-changed",
+    BrandCatalog: {
+      getCachedBrand: () => brand,
+      getCachedBrandByContextId: () => brand,
+      isContextIdRetiredCached: () => false,
+      setBrandDarkSite(uuid, site, config) {
+        const pending = Promise.withResolvers();
+        saves.push({ uuid, site, config, ...pending });
+        return pending.promise;
+      },
+    },
+    Services: {
+      prefs: { getBoolPref: () => false },
+      wm: { getEnumerator: () => [{ gBrowser: { browsers } }] },
+      ppmm: { sharedData },
+    },
+    console,
+  });
+  service._session = { rulesLoaded: true, salt: "preview-test" };
+  service._ready = Promise.resolve();
+  service._catalogSites.set(brand.userContextId, new Map([[siteKey, darkModeConfig]]));
+
+  const errors = [];
+  const ui = {};
+  loadUiFile("brand-darkmode-control.js", ui);
+  const control = new ui.BrandDarkModeControl({
+    window, document, element, brandsByUuid: new Map([[brand.uuid, brand]]),
+    browser: { selectedBrowser: browsers[0] },
+    run: operation => operation().catch(error => errors.push(error)),
+  }, service, {}, actions, popupSet);
+  control.panel.hidePopup = () => control.panel.dispatchEvent("popuphidden");
+  control.openPanel();
+  const slider = findElement(control.panel, node => node.name === "brightness");
+  const assertBrightness = expected => {
+    for (const { browsingContext } of browsers) {
+      assert.equal(service.getStateForBrowsingContext(browsingContext).config.brightness, expected);
+      assert.equal(sharedData.get("Stratacat:DarkMode").activeTabs[browsingContext.id].config.brightness,
+        expected);
+    }
+    assert.equal(Number(slider.value), expected);
+  };
+  const edit = brightness => {
+    slider.valueAsNumber = brightness;
+    slider.dispatchEvent("input");
+    assertBrightness(brightness);
+  };
+
+  edit(64);
+  control.flush();
+  await flushMicrotasks();
+  assert.equal(saves[0].site, siteKey);
+  assert.equal(saves[0].config.brightness, 64);
+
+  edit(82);
+  saves[0].reject(new Error("First save failed"));
+  await control.saveTask;
+  assertBrightness(82);
+
+  control.flush();
+  await flushMicrotasks();
+  assert.equal(saves[1].config.brightness, 82);
+  saves[1].reject(new Error("Second save failed"));
+  await control.saveTask;
+  assertBrightness(darkModeConfig.brightness);
+  assert.equal(service._previews.size, 0);
+  assert.equal(control.draft, null);
+  assert.deepEqual(errors.map(error => error.message), ["First save failed", "Second save failed"]);
+  control.destroy();
+});
+
 test("single-profile mode hides rail chrome, guards brand shortcuts, and syncs toolbar menus", async t => {
   const brandingPath = path.join(CONTENT_DIR, "../../../branding/stratacat/pref/firefox-branding.js");
   const defaults = new Map();
@@ -4572,7 +4741,7 @@ test("single-profile mode hides rail chrome, guards brand shortcuts, and syncs t
   const prefsCss = readFileSync(new URL("./brand-preferences.css", import.meta.url), "utf8");
   assert.match(
     prefsCss,
-    /@media -moz-pref\('stratacat\.singleProfileMode'\)\s*\{[\s\S]*#brandbrowser-settings-brand-bar\s*\{\s*display:\s*none !important;/,
+    /@media -moz-pref\('stratacat\.singleProfileMode'\)\s*\{\s*#brandbrowser-settings-brand-bar:not\(:has\(> \[role="status"\]:not\(:empty\)\)\),\s*#brandbrowser-settings-brand-bar > :not\(\[role="status"\]\)\s*\{\s*display:\s*none !important;/,
   );
 
   const { controller, window, services } = await setupController({
@@ -4606,14 +4775,42 @@ test("single-profile mode hides rail chrome, guards brand shortcuts, and syncs t
 
   await controller.drawer.open();
   assert.equal(controller.drawer.isOpen, true);
+  controller.dialogs.openQuickSwitcher();
+  assert.equal(controller.dialogs.isOpen, true);
+  const menu = controller.rail.menu;
+  let popupOpen = false;
+  menu.openPopupAtScreen = () => { popupOpen = true; };
+  menu.hidePopup = () => {
+    popupOpen = false;
+    menu.dispatchEvent("popuphidden");
+  };
+  const railContext = new TestEvent("contextmenu", {
+    target: controller.rail.list, screenX: 12, screenY: 200,
+  });
+  controller.rail.openRailMenu(railContext);
+  await flushMicrotasks();
+  assert.equal(popupOpen, true);
 
   // Toggle into single-profile mode via toolbar context menu command.
   contextItem.dispatchEvent(new TestEvent("command"));
   assert.equal(services.prefs.getBoolPref("stratacat.singleProfileMode"), true);
   assert.equal(controller.drawer.isOpen, false);
+  assert.equal(controller.dialogs.isOpen, false);
+  assert.equal(popupOpen, false);
   assert.equal(document.title, "Stratacat");
   assert.equal(contextItem.getAttribute("checked"), "false");
   assert.equal(viewItem.getAttribute("checked"), "false");
+
+  assert.equal(controller.drawer.open(), false);
+  controller.drawer.openAgentWatch("brand-a");
+  assert.equal(controller.drawer.isOpen, false);
+  assert.equal(controller.drawer.watchBrandUuid, null);
+  controller.dialogs.openQuickSwitcher();
+  assert.equal(controller.dialogs.isOpen, false);
+  controller.rail.openRailMenu(railContext);
+  await flushMicrotasks();
+  assert.equal(menu.firstElementChild, null);
+  assert.equal(popupOpen, false);
 
   // Brand switcher shortcuts are suppressed while in single-profile mode.
   const switcherKey = new TestEvent("keydown", {
@@ -4638,9 +4835,13 @@ test("single-profile mode hides rail chrome, guards brand shortcuts, and syncs t
   assert.equal(viewItem.getAttribute("checked"), "true");
 
   // Right-clicking empty rail space offers Hide Profile Sidebar.
-  const railContext = new TestEvent("contextmenu", {
-    target: controller.rail.list, screenX: 12, screenY: 200,
-  });
+  const prefIsLocked = services.prefs.prefIsLocked;
+  services.prefs.prefIsLocked = name => name === "stratacat.singleProfileMode";
+  controller.rail.openRailMenu(railContext);
+  await flushMicrotasks();
+  assert.equal(menu.firstElementChild, null);
+  assert.equal(popupOpen, false);
+  services.prefs.prefIsLocked = prefIsLocked;
   controller.rail.root.dispatchEvent(railContext);
   await flushMicrotasks();
   assert.equal(railContext.defaultPrevented, true);
@@ -4653,4 +4854,169 @@ test("single-profile mode hides rail chrome, guards brand shortcuts, and syncs t
   assert.equal(document.getElementById("brandbrowser-toggle-rail-context"), null);
   assert.equal(document.getElementById("brandbrowser-toggle-rail-view"), null);
   assert.equal(services.prefs.observerCount(), 0);
+});
+
+test("single-profile address bar shows live fallback and retains saved unprotected warnings", async t => {
+  const { controller, backend, services, window } = await setupController();
+  t.after(() => controller.destroy());
+  const pref = "stratacat.singleProfileMode";
+  services.prefs.setBoolPref(pref, true);
+  const { document } = window;
+  const icons = document.getElementById("userContext-icons");
+  let vpn = "connected";
+  backend.getBrandStatus = () => ({ vpn });
+  document.l10n.formatMessages = async ([{ id, args }]) => {
+    assert.equal(id, "brandbrowser-rail-brand-status");
+    assert.equal(args.vpn, "fallback");
+    return [{ attributes: [{ name: "title", value: args.brand + " — VPN unavailable" }] }];
+  };
+  document.l10n.formatValue = async (id, args) => {
+    assert.equal(id, "brandbrowser-urlbar-unprotected");
+    return args.brand + " — " + args.mode;
+  };
+  const update = async () => {
+    backend.notify("status");
+    flushAnimationFrames(window);
+    await flushMicrotasks();
+  };
+
+  assert.equal(icons.hasAttribute("data-vpn-unprotected"), false);
+  vpn = "fallback";
+  await update();
+  assert.equal(icons.getAttribute("data-vpn-unprotected"), "true");
+  assert.equal(icons.getAttribute("tooltiptext"), "Alpha — VPN unavailable");
+
+  vpn = "connected";
+  await update();
+  assert.equal(icons.hasAttribute("data-vpn-unprotected"), false);
+  assert.equal(icons.getAttribute("tooltiptext"), "Alpha");
+
+  controller.activeBrand.vpnProvenance = { unprotectedMode: "kill_switch_disabled" };
+  await update();
+  assert.equal(icons.getAttribute("data-vpn-unprotected"), "true");
+  assert.equal(icons.getAttribute("tooltiptext"), "Alpha — kill_switch_disabled");
+});
+
+test("Agent server serializes listener teardown and ignores stale socket callbacks", async () => {
+  const pending = Promise.withResolvers();
+  const stopped = Promise.withResolvers();
+  const events = [];
+  const server = loadBrandService("BrandAgentServer", {
+    BrandAgentManager: {
+      stopAllSessions() {
+        events.push("sessions");
+        return stopped.promise;
+      },
+    },
+    IOUtils: { remove: async path => events.push(path) },
+  });
+  const socket = { close: () => events.push("socket") };
+  server._listening = socket;
+  server.authToken = "test-token";
+  server._socketFile = "socket-path";
+  server._discoveryFile = "discovery-path";
+  server._clients.add({ close: () => events.push("client") });
+  server._syncPromise = pending.promise;
+
+  server.onStopListening({}, 1);
+  pending.resolve();
+  await server._syncPromise;
+  assert.deepEqual(events, []);
+  assert.equal(server.listening, true);
+
+  const queued = Promise.withResolvers();
+  server._syncPromise = queued.promise;
+  server.onStopListening(socket, 1);
+  await flushMicrotasks();
+  assert.deepEqual(events, []);
+  assert.equal(server.listening, true);
+  queued.resolve();
+  await flushMicrotasks();
+  assert.equal(server.listening, false);
+  assert.equal(server.authToken, "");
+  assert.equal(server._clients.size, 0);
+  assert.deepEqual(events, ["socket", "client", "sessions"]);
+  stopped.resolve();
+  await server._syncPromise;
+  assert.equal(server.discoveryPath, null);
+  assert.equal(server.socketPath, null);
+  assert.deepEqual(events, ["socket", "client", "sessions", "socket-path", "discovery-path"]);
+});
+
+test("Agent server caps clients, expires unauthenticated clients, and cleans up failed starts", () => {
+  const timers = new Map();
+  let nextTimer = 0;
+  const errors = [];
+  const server = loadBrandService("BrandAgentServer", {
+    ...AgentProtocol,
+    Cr: { NS_BINDING_ABORTED: 1 },
+    Ci: {},
+    Cc: {
+      "@mozilla.org/binaryinputstream;1": {
+        createInstance: () => ({ setInputStream() {} }),
+      },
+    },
+    console: { error: (...args) => errors.push(args) },
+    Services: {
+      env: { get: () => "1" },
+      tm: { mainThread: {} },
+    },
+    BrandAgentManager: { sessionForToken: token => token === "session-token" ? { id: "test-session" } : null },
+    setTimeout(callback, delay) {
+      assert.equal(delay, 5000);
+      timers.set(++nextTimer, callback);
+      return nextTimer;
+    },
+    clearTimeout: timer => timers.delete(timer),
+  });
+  const makeTransport = (fail = false) => {
+    const input = {
+      QueryInterface() { return this; },
+      asyncWait() {
+        if (fail) {
+          throw new Error("Unexpected input failure");
+        }
+      },
+      close() { this.closed = true; },
+    };
+    const output = { QueryInterface() { return this; }, close() { this.closed = true; } };
+    return {
+      input, output,
+      openInputStream: () => input,
+      openOutputStream: () => output,
+      close() { this.closed = true; },
+    };
+  };
+
+  const socket = server._listening = {};
+  server.authToken = "test-token";
+  for (let index = 0; index < 32; index++) {
+    server.onSocketAccepted(socket, makeTransport());
+  }
+  assert.equal(server._clients.size, 32);
+  assert.equal(timers.size, 32);
+  const excess = makeTransport();
+  server.onSocketAccepted(socket, excess);
+  assert.equal(excess.closed, true);
+  assert.equal(server._clients.size, 32);
+
+  const [bootstrap, session, unauthenticated] = server._clients;
+  assert.equal(bootstrap._authenticate({ token: "test-token" }).ok, true);
+  assert.equal(session._authenticate({ token: "session-token" }).ok, true);
+  assert.equal(timers.size, 30);
+  assert.throws(() => unauthenticated._authenticate({ token: "invalid" }), /Invalid agent authentication/);
+  const expire = timers.get(unauthenticated.authTimer);
+  expire();
+  assert.equal(unauthenticated.closed, true);
+  assert.equal(server._clients.size, 31);
+  assert.equal(timers.size, 29);
+
+  const broken = makeTransport(true);
+  server.onSocketAccepted(socket, broken);
+  assert.equal(broken.closed, true);
+  assert.equal(broken.input.closed, true);
+  assert.equal(broken.output.closed, true);
+  assert.equal(errors.length, 1);
+  assert.equal(server._clients.size, 31);
+  assert.equal(timers.size, 29);
 });

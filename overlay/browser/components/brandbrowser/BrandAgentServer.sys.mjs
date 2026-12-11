@@ -1,5 +1,6 @@
 import { Subprocess } from "resource://gre/modules/Subprocess.sys.mjs";
 import { FileUtils } from "resource://gre/modules/FileUtils.sys.mjs";
+import { clearTimeout, setTimeout } from "resource://gre/modules/Timer.sys.mjs";
 import {
   AGENT_CAPABILITIES,
   AGENT_PROTOCOL_VERSION,
@@ -19,6 +20,8 @@ const LEGACY_ENABLE_ENV = "BRANDBROWSER_ENABLE_AGENT";
 const MAX_LINE_BYTES = 1024 * 1024;
 const MAX_OUTPUT_QUEUE_BYTES = 32 * 1024 * 1024;
 const READ_CHUNK_BYTES = 64 * 1024;
+const MAX_CLIENTS = 32;
+const AUTH_DEADLINE_MS = 5000;
 
 const encoder = new TextEncoder();
 
@@ -78,10 +81,6 @@ class AgentClientConnection {
     this.outputOffset = 0;
     this.writing = false;
     this.waitingForWritable = false;
-    this.input = transport.openInputStream(0, 0, 0).QueryInterface(Ci.nsIAsyncInputStream);
-    this.output = transport.openOutputStream(0, 0, 0).QueryInterface(Ci.nsIAsyncOutputStream);
-    this.binaryInput = Cc["@mozilla.org/binaryinputstream;1"].createInstance(Ci.nsIBinaryInputStream);
-    this.binaryInput.setInputStream(this.input);
     this.inputCallback = {
       onInputStreamReady: (stream) => this.onInputReady(stream),
     };
@@ -94,7 +93,19 @@ class AgentClientConnection {
   }
 
   start() {
+    this.input = this.transport.openInputStream(0, 0, 0).QueryInterface(Ci.nsIAsyncInputStream);
+    this.output = this.transport.openOutputStream(0, 0, 0).QueryInterface(Ci.nsIAsyncOutputStream);
+    this.binaryInput = Cc["@mozilla.org/binaryinputstream;1"].createInstance(Ci.nsIBinaryInputStream);
+    this.binaryInput.setInputStream(this.input);
+    this.authTimer = setTimeout(() => this.close(), AUTH_DEADLINE_MS);
     this._waitInput();
+  }
+
+  _clearAuthTimer() {
+    if (this.authTimer != null) {
+      clearTimeout(this.authTimer);
+      this.authTimer = null;
+    }
   }
 
   _waitInput() {
@@ -225,6 +236,7 @@ class AgentClientConnection {
       this.authScope = "session";
       this.sessionId = session.id;
     }
+    this._clearAuthTimer();
     this.clientName = String(params?.client_name ?? "");
     return {
       ok: true,
@@ -293,11 +305,12 @@ class AgentClientConnection {
       return;
     }
     this.closed = true;
+    this._clearAuthTimer();
     try {
-      this.input.close();
+      this.input?.close();
     } catch (ex) {}
     try {
-      this.output.close();
+      this.output?.close();
     } catch (ex) {}
     try {
       this.transport.close(Cr.NS_BINDING_ABORTED);
@@ -570,21 +583,35 @@ export const BrandAgentServer = {
   },
 
   onSocketAccepted(serverSocket, transport) {
+    let client;
     try {
-      if (serverSocket !== this._listening || !this._enabled()) {
+      if (serverSocket !== this._listening || !this._enabled() ||
+          this._clients.size >= MAX_CLIENTS) {
         transport.close(Cr.NS_BINDING_ABORTED);
         return;
       }
-      const client = new AgentClientConnection(this, transport);
+      client = new AgentClientConnection(this, transport);
       this._clients.add(client);
       client.start();
     } catch (ex) {
       console.error("BrandAgentServer: unable to accept client", ex);
+      if (client) {
+        client.close();
+        return;
+      }
       try {
         transport.close(Cr.NS_BINDING_ABORTED);
       } catch (closeError) {}
     }
   },
 
-  onStopListening() {},
+  onStopListening(socket, status) {
+    this._syncPromise = this._syncPromise.then(async () => {
+      if (socket === this._listening) {
+        await this._stop();
+      }
+    }).catch((ex) => {
+      console.error("BrandAgentServer: listener cleanup failed", status, ex);
+    });
+  },
 };

@@ -72,18 +72,21 @@ function Install-Helper([string]$Name, [string]$Module, [string]$CommandName, [s
     }
     $previousGOOS = $env:GOOS
     $previousGOARCH = $env:GOARCH
+    $previousGOAMD64 = $env:GOAMD64
     $previousCGO = $env:CGO_ENABLED
     try {
         $env:GOOS = 'windows'
         $env:GOARCH = 'amd64'
+        $env:GOAMD64 = 'v1'
         $env:CGO_ENABLED = '0'
-        & $go.Source build -C $source -trimpath -o $output "./cmd/$CommandName"
+        & $go.Source build -C $source -trimpath -buildvcs=false '-ldflags=-s -w' -o $output "./cmd/$CommandName"
         if ($LASTEXITCODE -ne 0) {
             throw "Go build failed for $Name (exit $LASTEXITCODE)."
         }
     } finally {
         $env:GOOS = $previousGOOS
         $env:GOARCH = $previousGOARCH
+        $env:GOAMD64 = $previousGOAMD64
         $env:CGO_ENABLED = $previousCGO
     }
 }
@@ -121,7 +124,9 @@ try {
     Install-Xpi 'UBLOCK_ORIGIN' $extensions
     Install-Xpi 'LOCALCDN' $extensions
 
-    $artifact = 'stratacat-1.1.0-windows-x86_64.zip'
+    $versionMatch = [regex]::Match((Get-Content -Raw -LiteralPath (Join-Path $repo 'scripts/common.sh')), '(?m)^stratacat_version=([0-9.]+)\r?$')
+    if (-not $versionMatch.Success) { throw 'Missing Stratacat release version in scripts/common.sh.' }
+    $artifact = "stratacat-$($versionMatch.Groups[1].Value)-windows-x86_64.zip"
     $archive = Join-Path $stage $artifact
     Add-Type -AssemblyName System.IO.Compression, System.IO.Compression.FileSystem
     [IO.Compression.ZipFile]::CreateFromDirectory($app, $archive, [IO.Compression.CompressionLevel]::Optimal, $true)

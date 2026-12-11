@@ -22,6 +22,9 @@ type Remote struct {
 // PinRemotes resolves only VPN transport endpoints on the host, then replaces
 // the profile names with the exact addresses used in the firewall.
 func PinRemotes(ctx context.Context, cfg *Config, opts NetnsOptions) ([]Remote, error) {
+	if opts.HostInterface == "" && !validNamespace(opts.Namespace) {
+		return nil, errors.New("network namespace name is invalid")
+	}
 	proto := "udp"
 	for _, d := range cfg.Directives {
 		if d.Name == "proto" {
@@ -62,11 +65,7 @@ func PinRemotes(ctx context.Context, cfg *Config, opts NetnsOptions) ([]Remote, 
 			if binary == "" {
 				binary = "ip"
 			}
-			ns := opts.Namespace
-			if ns == "" {
-				ns = "bbvpn"
-			}
-			data, err := childprocess.Command(ctx, binary, "-n", ns, "-j", "route", "get", ip.String()).Output()
+			data, err := childprocess.Command(ctx, binary, "-n", opts.Namespace, "-j", "route", "get", ip.String()).Output()
 			var routes []struct{ Dev string }
 			if err != nil || json.Unmarshal(data, &routes) != nil || len(routes) != 1 || !validInterface(routes[0].Dev) {
 				return nil, errors.New("unable to identify namespace uplink")
