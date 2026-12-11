@@ -533,7 +533,7 @@ if [[ "${1:-}" == "--migrate-legacy" ]]; then
 fi
 
 arch=$(uname -m)
-tarball="$dist_dir/stratacat-1.0-linux-$arch.tar.xz"
+tarball="$dist_dir/stratacat-${stratacat_version:-1.1.0}-linux-$arch.tar.xz"
 browser_bin=
 if [[ -d "$dist_dir" ]]; then
     if command -v flock >/dev/null 2>&1; then

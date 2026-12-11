@@ -2,6 +2,7 @@
 # shellcheck source-path=SCRIPTDIR
 set -euo pipefail
 
+stratacat_version=1.1.0
 desktop_icon_sizes=(16 22 24 32 48 64 128 256)
 
 die() {
