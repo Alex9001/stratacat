@@ -510,9 +510,9 @@ notification-message,
   box-sizing: border-box;
   display: flex;
   flex-direction: column;
-  flex: 0 0 52px;
-  inline-size: 52px;
-  min-inline-size: 52px;
+  flex: 0 0 36px;
+  inline-size: 36px;
+  min-inline-size: 36px;
   min-block-size: 0;
   border-inline-end: 1px solid var(--brandbrowser-border);
   background-color: transparent;
@@ -551,14 +551,14 @@ notification-message,
   min-block-size: 0;
   overflow: hidden auto;
   scrollbar-width: none;
-  padding-block: 7px;
+  padding-block: 4px;
 }
 
 .brandbrowser-rail-actions {
   display: grid;
   justify-items: center;
-  gap: 4px;
-  padding-block: 6px;
+  gap: 2px;
+  padding-block: 4px;
   border-block-start: 1px solid var(--brandbrowser-border);
 }
 
@@ -577,16 +577,17 @@ notification-message,
 }
 
 .brandbrowser-rail-brand {
-  inline-size: calc(100% - 8px);
-  margin-inline: 4px;
-  block-size: 44px;
+  inline-size: calc(100% - 4px);
+  margin-inline: 2px;
+  block-size: 32px;
 }
 
 .brandbrowser-rail-action {
-  inline-size: 34px;
-  block-size: 32px;
+  inline-size: 26px;
+  block-size: 26px;
   font: inherit;
-  font-size: 20px;
+  font-size: 15px;
+  line-height: 1;
   color: var(--toolbarbutton-icon-fill, inherit);
 }
 
@@ -613,9 +614,9 @@ notification-message,
 .brandbrowser-rail-brand[aria-current="true"]::before {
   content: "";
   position: absolute;
-  inset-block: 7px;
+  inset-block: 4px;
   inset-inline-start: 0;
-  inline-size: 3px;
+  inline-size: 2px;
   border-radius: 0;
   background: var(--brandbrowser-accent);
 }
@@ -623,7 +624,7 @@ notification-message,
 .brandbrowser-rail-brand[data-drop]::after {
   content: "";
   position: absolute;
-  inset-inline: 5px;
+  inset-inline: 3px;
   block-size: 2px;
   border-radius: 0;
   background: AccentColor;
@@ -654,6 +655,14 @@ notification-message,
   line-height: 1;
 }
 
+#brandbrowser-rail .brandbrowser-avatar {
+  inline-size: 24px;
+  block-size: 24px;
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+}
+
 .brandbrowser-rail-brand > * {
   pointer-events: none;
 }
@@ -670,7 +679,7 @@ notification-message,
 
 .brandbrowser-rail-status {
   position: absolute;
-  inset-inline-end: 2px;
+  inset-inline-end: 1px;
   inset-block-end: 1px;
   display: flex;
   pointer-events: auto;
@@ -688,6 +697,12 @@ notification-message,
   color: #fff;
   font: 700 9px/1 sans-serif;
   pointer-events: auto;
+}
+
+#brandbrowser-rail .brandbrowser-badge {
+  inline-size: 11px;
+  block-size: 11px;
+  font: 700 8px/1 sans-serif;
 }
 
 .brandbrowser-badge.is-capture,
@@ -745,19 +760,19 @@ notification-message,
 .brandbrowser-rail-group > summary {
   display: block;
   overflow: hidden;
-  margin: 4px 3px 1px;
-  padding: 3px 1px;
+  margin: 3px 2px 1px;
+  padding: 2px 1px;
   color: var(--brandbrowser-muted);
   text-align: center;
   text-overflow: ellipsis;
   white-space: nowrap;
-  font-size: 10px;
-  line-height: 14px;
+  font-size: 9px;
+  line-height: 12px;
 }
 
 .brandbrowser-rail-pinned {
   border-block-end: 1px solid var(--brandbrowser-border);
-  padding-block-end: 3px;
+  padding-block-end: 2px;
 }
 
 .brandbrowser-rail-group > summary {

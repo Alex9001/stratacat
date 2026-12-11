@@ -2360,7 +2360,7 @@ test("Brand Browser chrome uses sidebar theme tokens, tinting, and hidden stock 
   assert.match(css, /:root\[lwtheme\]\s+\.brandbrowser-rail-action\s*\{\s*color:\s*inherit;\s*\}/);
   assert.match(
     css,
-    /\.brandbrowser-rail-action\s*\{\s*inline-size:\s*34px;\s*block-size:\s*32px;\s*font:\s*inherit;\s*font-size:\s*20px;\s*color:\s*var\(--toolbarbutton-icon-fill,\s*inherit\);\s*\}/
+    /\.brandbrowser-rail-action\s*\{\s*inline-size:\s*26px;\s*block-size:\s*26px;\s*font:\s*inherit;\s*font-size:\s*15px;\s*line-height:\s*1;\s*color:\s*var\(--toolbarbutton-icon-fill,\s*inherit\);\s*\}/
   );
   assert.match(
     css,
