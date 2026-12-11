@@ -62,16 +62,54 @@ NODE_DIR="$JOB_TOOLS/node-v22.21.1-darwin-arm64"
 export PATH="$NODE_DIR/bin:$PATH"
 export NODEJS="$NODE_DIR/bin/node"
 
-cargo install --locked cbindgen
-export CBINDGEN="$CARGO_HOME/bin/cbindgen"
-
 "$JOB_TOOLS/bin/uv" python install 3.12
 STRATACAT_PYTHON=$("$JOB_TOOLS/bin/uv" python find --managed-python 3.12)
 export STRATACAT_PYTHON
 
+# Stage Mozilla's pinned macOS ARM64 clang-21 + ld64.lld + libclang toolchain
+# (Apple CLT omits lld and Xcode 21's ld_prime breaks ESR 153's ld64 probe).
+CLANG_TAR="$JOB_TOOLS/clang.tar.zst"
+CLANG_URL="https://firefox-ci-tc.services.mozilla.com/api/queue/v1/task/KoZC94zsRnyGFnUOqI7EJQ/artifacts/public/build/clang.tar.zst"
+CLANG_SHA256="debe5376a64f39d4d07f11b0a79962f53ba410a1ed86a099bc56e950c969a691"
+clang_fetched=0
+for _attempt in $(seq 1 20); do
+  if curl --http1.1 -4 --fail --location --silent --show-error \
+      --connect-timeout 20 --speed-time 30 --speed-limit 10240 \
+      --continue-at - --output "$CLANG_TAR" "$CLANG_URL"; then
+    clang_fetched=1
+    break
+  fi
+  sleep 3
+done
+(( clang_fetched == 1 )) || { echo "Failed to download Mozilla macOS ARM64 clang-21 toolchain" >&2; exit 1; }
+actual_clang_sha=$(shasum -a 256 "$CLANG_TAR" | awk '{print $1}')
+[[ "$actual_clang_sha" == "$CLANG_SHA256" ]] || {
+  echo "SHA-256 mismatch for clang.tar.zst: got $actual_clang_sha expected $CLANG_SHA256" >&2
+  exit 1
+}
+if ! tar -xf "$CLANG_TAR" -C "$JOB_TOOLS" 2>/dev/null; then
+  "$JOB_TOOLS/bin/uv" run --python "$STRATACAT_PYTHON" --with zstandard python3 - "$CLANG_TAR" "$JOB_TOOLS" <<'PY'
+import sys, tarfile, zstandard
+src, dst = sys.argv[1], sys.argv[2]
+with open(src, "rb") as fh, zstandard.ZstdDecompressor().stream_reader(fh) as reader:
+    with tarfile.open(fileobj=reader, mode="r|") as tf:
+        tf.extractall(dst, filter="tar")
+PY
+fi
+rm -f "$CLANG_TAR"
+CLANG_DIR="$JOB_TOOLS/clang"
+[[ -x "$CLANG_DIR/bin/clang" && -x "$CLANG_DIR/bin/ld64.lld" ]] || {
+  echo "Missing extracted clang or ld64.lld under $CLANG_DIR/bin" >&2
+  exit 1
+}
+
+cargo install --locked cbindgen
+export CBINDGEN="$CARGO_HOME/bin/cbindgen"
+
 echo "Host:     $(uname -a)"
 echo "SDK:      $(xcrun --show-sdk-path) ($(xcrun --show-sdk-version))"
-echo "Clang:    $(clang --version | head -n 1)"
+echo "Clang:    $("$CLANG_DIR/bin/clang" --version | head -n 1)"
+echo "LLD:      $("$CLANG_DIR/bin/ld64.lld" --version | head -n 1)"
 echo "Python:   $("$STRATACAT_PYTHON" --version)"
 echo "Go:       $(go version)"
 echo "Rust:     $(rustc --version)"
@@ -89,8 +127,16 @@ cd "$REPO_DIR"
 ./scripts/apply-patches.sh
 
 echo "=== [4/6] Building and packaging Stratacat for macOS ARM64 ==="
-STRATACAT_DISABLE_TESTS=1 ./scripts/build.sh
+PATH="$CLANG_DIR/bin:$PATH" \
+  CC="$CLANG_DIR/bin/clang" \
+  CXX="$CLANG_DIR/bin/clang++" \
+  LIBCLANG_PATH="$CLANG_DIR/lib" \
+  STRATACAT_DISABLE_TESTS=1 ./scripts/build.sh
 (
+  export PATH="$CLANG_DIR/bin:$PATH"
+  export CC="$CLANG_DIR/bin/clang"
+  export CXX="$CLANG_DIR/bin/clang++"
+  export LIBCLANG_PATH="$CLANG_DIR/lib"
   # shellcheck source=common.sh
   source "$REPO_DIR/scripts/common.sh"
   enter_source
