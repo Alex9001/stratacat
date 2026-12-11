@@ -126,6 +126,13 @@ if [[ $platform == linux-musl ]]; then
     if [[ -x "$app_dir/stratacat-bin" ]]; then
         patchelf --add-needed libscudo.so "$app_dir/stratacat-bin"
     fi
+    # musl dlopen requires $ORIGIN RUNPATH on bundled libraries and launchers to locate sibling DSOs.
+    shopt -s nullglob
+    for elf in "$app_dir"/*.so "$app_dir/stratacat" "$app_dir/stratacat-bin" \
+               "$app_dir/plugin-container" "$app_dir/glxtest" "$app_dir/vaapitest"; do
+        [[ -f "$elf" ]] && patchelf --set-rpath '$ORIGIN' "$elf"
+    done
+    shopt -u nullglob
 fi
 artifact="stratacat-$stratacat_version-$platform-$(uname -m).tar.xz"
 rm -f -- "$app_dir/browser/.purgecaches"

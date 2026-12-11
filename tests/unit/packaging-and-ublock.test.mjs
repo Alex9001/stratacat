@@ -83,8 +83,13 @@ repo_dir=$PWD
 stratacat_version=1.1.0
 linux_platform() { echo "\${FIXTURE_PLATFORM:-linux}"; }
 patchelf() {
-    [[ $# == 3 && $1 == --add-needed && $2 == libscudo.so && -x $3 ]] || exit 1
-    printf '%s' "$2" >> "$3"
+    if [[ $# == 3 && $1 == --add-needed && $2 == libscudo.so && -x $3 ]]; then
+        printf '%s' "$2" >> "$3"
+    elif [[ $# == 3 && $1 == --set-rpath && $2 == '$ORIGIN' && -f $3 ]]; then
+        printf '|rpath=%s' "$2" >> "$3"
+    else
+        exit 1
+    fi
 }
 build_dir="$repo_dir/build"
 obj_dir="$build_dir/obj"
