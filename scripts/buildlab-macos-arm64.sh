@@ -8,6 +8,14 @@ JOB_TOOLS="$REPO_DIR/.job-tools"
 ARTIFACTS_DIR="${BUILDLAB_ARTIFACTS:-$REPO_DIR/dist}"
 
 mkdir -p "$JOB_TOOLS/bin" "$JOB_TOOLS/uv-stage" "$ARTIFACTS_DIR"
+MNT="$JOB_TOOLS/dmg-mnt"
+cleanup_job() {
+  if mount | grep -Fq " on $MNT "; then
+    hdiutil detach -force "$MNT" >/dev/null 2>&1 || true
+  fi
+  chmod -R u+w "$JOB_TOOLS" 2>/dev/null || true
+}
+trap cleanup_job EXIT
 
 export MOZBUILD_STATE_PATH="$JOB_TOOLS/mozbuild"
 export RUSTUP_HOME="$JOB_TOOLS/rustup"
@@ -94,12 +102,6 @@ echo "=== [5/6] Mounting packaged DMG and running native macOS ARM64 runtime ver
 MNT="$JOB_TOOLS/dmg-mount"
 VERIFY_ROOT="$JOB_TOOLS/verify-app"
 mkdir -p "$MNT" "$VERIFY_ROOT"
-cleanup_dmg() {
-  if mount | grep -Fq " on $MNT "; then
-    hdiutil detach -force "$MNT" >/dev/null 2>&1 || true
-  fi
-}
-trap cleanup_dmg EXIT
 
 hdiutil attach -nobrowse -readonly -mountpoint "$MNT" "$DMG"
 ditto "$MNT/Stratacat.app" "$VERIFY_ROOT/Stratacat.app"

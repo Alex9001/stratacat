@@ -314,8 +314,22 @@ func listenTestUnixSocket(t *testing.T, path string) *net.UnixListener {
 	return listener
 }
 
+func shortSocketDir(t *testing.T) string {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		return t.TempDir()
+	}
+	// macOS caps sockaddr_un.sun_path at 104 bytes; /var/folders/.../T/Test... can exceed it.
+	dir, err := os.MkdirTemp("/tmp", "sc-ctl-*")
+	if err != nil {
+		return t.TempDir()
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	return dir
+}
+
 func TestControlServerRecoversStaleSocket(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "control.sock")
+	path := filepath.Join(shortSocketDir(t), "control.sock")
 	stale := listenTestUnixSocket(t, path)
 	stale.SetUnlinkOnClose(false)
 	if err := stale.Close(); err != nil {
@@ -348,7 +362,7 @@ func TestControlServerRecoversStaleSocket(t *testing.T) {
 }
 
 func TestRemoveStaleUnixSocketReturnsEarlyWhenProbeCannotSeePath(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "control.sock")
+	path := filepath.Join(shortSocketDir(t), "control.sock")
 	stale := listenTestUnixSocket(t, path)
 	stale.SetUnlinkOnClose(false)
 	if err := stale.Close(); err != nil {
@@ -379,7 +393,7 @@ func TestRemoveStaleUnixSocketReturnsEarlyWhenProbeCannotSeePath(t *testing.T) {
 }
 
 func TestListenUnix0600RefusesActiveSocket(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "control.sock")
+	path := filepath.Join(shortSocketDir(t), "control.sock")
 	listenTestUnixSocket(t, path)
 	original, err := os.Lstat(path)
 	if err != nil {
@@ -445,7 +459,7 @@ func TestControlServerUnixSocketUses0600(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("UNIX control sockets are not used on Windows")
 	}
-	socketPath := filepath.Join(t.TempDir(), "control.sock")
+	socketPath := filepath.Join(shortSocketDir(t), "control.sock")
 	server, err := NewServer(ServerConfig{Token: testToken, UnixSocket: socketPath}, newFakeController())
 	if err != nil {
 		t.Fatal(err)
