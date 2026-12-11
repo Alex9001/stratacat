@@ -1,0 +1,48 @@
+diff --git a/browser/components/preferences/config/tabs-browsing.mjs b/browser/components/preferences/config/tabs-browsing.mjs
+--- a/browser/components/preferences/config/tabs-browsing.mjs
++++ b/browser/components/preferences/config/tabs-browsing.mjs
+@@ -83,6 +83,7 @@
+   // Browser layout
+   { id: "stratacat.tabsOnBottom", type: "bool" },
+   { id: "browser.tabs.inTitlebar", type: "int" },
++  { id: "stratacat.singleProfileMode", type: "bool" },
+   { id: "stratacat.agent.enabled", type: "bool" },
+ ]);
+ 
+@@ -463,6 +464,11 @@
+ });
+ 
+ Preferences.addSetting({
++  id: "browserLayoutSingleProfileMode",
++  pref: "stratacat.singleProfileMode",
++});
++
++Preferences.addSetting({
+   id: "brandBrowserAgentEnabled",
+   pref: "stratacat.agent.enabled",
+ });
+@@ -483,6 +489,10 @@
+         l10nId: "browser-layout-show-titlebar",
+       },
+       {
++        id: "browserLayoutSingleProfileMode",
++        l10nId: "browser-layout-single-profile-mode",
++      },
++      {
+         id: "brandBrowserAgentEnabled",
+         l10nId: "brand-agent",
+       },
+diff --git a/browser/locales/en-US/browser/preferences/preferences.ftl b/browser/locales/en-US/browser/preferences/preferences.ftl
+--- a/browser/locales/en-US/browser/preferences/preferences.ftl
++++ b/browser/locales/en-US/browser/preferences/preferences.ftl
+@@ -374,6 +374,10 @@
+     .label = Show title bar
+     .description = Display the system window title bar above the toolbar.
+ 
++browser-layout-single-profile-mode =
++    .label = Single-profile mode
++    .description = Hide the profile sidebar and profile indicators. Your profiles and data stay intact.
++
+ brand-agent =
+     .label = Enable local AI agent runtime
+     .description = Allow authorized local AI agents (MCP/CLI) to interact with opted-in Brands in the background over a local Unix socket.

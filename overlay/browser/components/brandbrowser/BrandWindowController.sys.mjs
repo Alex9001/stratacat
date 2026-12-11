@@ -12,6 +12,7 @@ const HTML = "http://www.w3.org/1999/xhtml";
 const ACTIVE_BRAND_KEY = "brandbrowser-active-brand";
 const ACTIVE_THEME_PREF = "extensions.activeThemeID";
 const LAST_ACCENT_PREF = "stratacat.lastAccent";
+const SINGLE_PROFILE_PREF = "stratacat.singleProfileMode";
 const HIDDEN = "brand-hidden";
 const EXTENSION_TAB = "brand-extension-tab";
 const AGENT_STATE = "brand-agent-state";
@@ -161,6 +162,7 @@ export class BrandWindowController {
     this.navigatedDefaultTabs = new WeakSet();
     this.abort = new window.AbortController();
     this.createdNodes = [];
+    this.profileSidebarMenuItems = [];
     this.chromeReady = false;
     this.hasExplicitBrandSwitch = false;
     this.activeThemeObserver = {
@@ -172,11 +174,19 @@ export class BrandWindowController {
         }
       },
     };
+    this.singleProfileObserver = {
+      observe: (_subject, topic, data) => {
+        if (!this.destroyed && topic === "nsPref:changed" && data === SINGLE_PROFILE_PREF) {
+          this.onSingleProfileModeChanged();
+        }
+      },
+    };
   }
 
   async init(initialBrandUuid) {
     const { window, document, browser } = this;
     this.observeActiveThemePref();
+    this.observeSingleProfilePref();
     this.listen(window, "unload", () => this.destroy(), { once: true });
     this.listen(window, "SSWindowStateReady", () => this.restoreSessionBrand());
     await Promise.all([this.refreshBrands(), SessionStore.promiseInitialized]);
@@ -212,6 +222,7 @@ export class BrandWindowController {
       );
     }
     this.mountAgentShareControls();
+    this.mountProfileSidebarMenus();
     this.mountImageSearchMenu();
 
     this.titleObserver = new window.MutationObserver(() => this.updateTitle());
@@ -368,6 +379,87 @@ export class BrandWindowController {
       this.agentShareMenuItem = item;
     }
     this.updateAgentShareControls();
+  }
+
+  get singleProfileMode() {
+    try {
+      return Boolean(Services.prefs?.getBoolPref?.(SINGLE_PROFILE_PREF, false));
+    } catch {
+      return false;
+    }
+  }
+
+  setSingleProfileMode(enabled) {
+    try {
+      Services.prefs?.setBoolPref?.(SINGLE_PROFILE_PREF, Boolean(enabled));
+    } catch {
+      // Keep chrome usable if the preference is locked by policy.
+    }
+  }
+
+  observeSingleProfilePref() {
+    try {
+      Services.prefs?.addObserver?.(SINGLE_PROFILE_PREF, this.singleProfileObserver);
+    } catch {}
+  }
+
+  onSingleProfileModeChanged() {
+    if (this.singleProfileMode) {
+      this.drawer?.close?.(false);
+    }
+    this.updateProfileSidebarMenus();
+    this.updateTitle();
+  }
+
+  mountProfileSidebarMenus() {
+    if (typeof this.document.createXULElement !== "function") {
+      return;
+    }
+    const targets = [
+      ["toolbar-context-menu", "brandbrowser-toggle-rail-context", () =>
+        this.document.getElementById("viewToolbarsMenuSeparator")],
+      ["view-menu-popup", "brandbrowser-toggle-rail-view", menu =>
+        Array.from(menu.children ?? []).find(child =>
+          (child.localName ?? child.tagName ?? "").toLowerCase() === "menuseparator")],
+    ];
+    for (const [menuId, itemId, findInsertBefore] of targets) {
+      const menu = this.document.getElementById(menuId);
+      if (!menu) {
+        continue;
+      }
+      const item = this.document.createXULElement("menuitem");
+      item.id = itemId;
+      item.setAttribute("type", "checkbox");
+      item.setAttribute("autocheck", "false");
+      this.label(item, "profile-sidebar-menu");
+      const insertBefore = findInsertBefore(menu);
+      if (insertBefore && insertBefore.parentNode === menu && typeof menu.insertBefore === "function") {
+        menu.insertBefore(item, insertBefore);
+      } else {
+        menu.append(item);
+      }
+      this.createdNodes.push(item);
+      this.profileSidebarMenuItems.push({ menu, item, insertBefore });
+      this.listen(menu, "popupshowing", event => {
+        if (event.target === menu) {
+          this.updateProfileSidebarMenus();
+        }
+      });
+      this.listen(item, "command", () => this.setSingleProfileMode(!this.singleProfileMode));
+    }
+    this.updateProfileSidebarMenus();
+  }
+
+  updateProfileSidebarMenus() {
+    const checked = String(!this.singleProfileMode);
+    const locked = Boolean(Services.prefs?.prefIsLocked?.(SINGLE_PROFILE_PREF));
+    for (const { item, insertBefore } of this.profileSidebarMenuItems) {
+      item.setAttribute("checked", checked);
+      item.disabled = locked;
+      if (insertBefore?.id === "viewToolbarsMenuSeparator") {
+        item.hidden = Boolean(insertBefore.hidden);
+      }
+    }
   }
 
   mountImageSearchMenu() {
@@ -924,7 +1016,7 @@ export class BrandWindowController {
     if (!accel && event.altKey && event.shiftKey && key === "d" &&
         this.darkMode && !this.darkMode.toggle.disabled) {
       action = () => this.darkMode.toggleSite();
-    } else if (accel && event.altKey && !event.shiftKey && key === "k") {
+    } else if (!this.singleProfileMode && accel && event.altKey && !event.shiftKey && key === "k") {
       action = () => this.dialogs.openQuickSwitcher();
     } else if (accel && !event.altKey && !event.shiftKey && key === "e") {
       // Firefox binds its alternate search shortcut to Ctrl+J on Linux.
@@ -934,7 +1026,7 @@ export class BrandWindowController {
       }
     } else if (accel && !event.altKey && key === "t" && this.activeBrand) {
       action = event.shiftKey ? () => this.reopenTab() : () => this.newTab();
-    } else if (event.altKey && !event.ctrlKey && !event.metaKey &&
+    } else if (!this.singleProfileMode && event.altKey && !event.ctrlKey && !event.metaKey &&
                !event.shiftKey && /^[1-9]$/.test(key)) {
       const brand = this.rail.orderedBrands[Number(key) - 1];
       if (brand) {
@@ -1010,7 +1102,7 @@ export class BrandWindowController {
     }
     const name = this.activeBrand?.name.replace(/[\t\n\f\r ]+/g, " ").trim();
     let title = this.baseTitle;
-    if (name) {
+    if (name && !this.singleProfileMode) {
       const base = title?.trimEnd();
       title = base ? `[${name}] - ${base}` : `[${name}]`;
     }
@@ -1489,6 +1581,10 @@ export class BrandWindowController {
     try {
       Services.prefs?.removeObserver?.(ACTIVE_THEME_PREF, this.activeThemeObserver);
     } catch {}
+    try {
+      Services.prefs?.removeObserver?.(SINGLE_PROFILE_PREF, this.singleProfileObserver);
+    } catch {}
+    this.profileSidebarMenuItems = [];
     this.unsubscribe?.();
     this.titleObserver?.disconnect();
     if (this.progressListener) {

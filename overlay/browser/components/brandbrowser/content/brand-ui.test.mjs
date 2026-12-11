@@ -926,6 +926,16 @@ function installTestGlobals() {
         prefValues.set(name, String(value));
         notifyPrefObservers(name);
       },
+      getBoolPref(name, fallback = false) {
+        return prefValues.has(name) ? Boolean(prefValues.get(name)) : fallback;
+      },
+      setBoolPref(name, value) {
+        prefValues.set(name, Boolean(value));
+        notifyPrefObservers(name);
+      },
+      prefIsLocked() {
+        return false;
+      },
       addObserver(name, observer) {
         if (!prefObservers.some(entry => entry.observed === name && entry.observer === observer)) {
           prefObservers.push({ observed: name, observer });
@@ -1075,9 +1085,10 @@ function flushAnimationFrames(window, limit = 20) {
   return frames;
 }
 
-async function setupController({ brands, library, shareControls = false, backendOverrides } = {}) {
+async function setupController({ brands, library, shareControls = false, backendOverrides, beforeAttach } = {}) {
   const mocks = installTestGlobals();
   const window = createBrowserWindow({ shareControls });
+  beforeAttach?.(window.document);
   mocks.windows.push(window);
   const backend = Object.assign(createBackend(brands, library), backendOverrides);
   const controller = new BrandWindowController(window, backend);
@@ -2068,7 +2079,7 @@ test("active brand tint tracks brand switches and theme preference changes", asy
   assert.equal(root.hasAttribute("brandbrowser-tint-chrome"), true);
   assert.equal(root.style.getPropertyValue("--brandbrowser-accent"), "#7569e8");
   assert.equal(services.prefs.getStringPref("stratacat.lastAccent"), "#7569e8");
-  assert.equal(services.prefs.observerCount(), 1);
+  assert.equal(services.prefs.observerCount(), 2);
 
   assert.equal(controller.switchBrand("brand-b"), true);
   assert.equal(root.style.getPropertyValue("--brandbrowser-accent"), "#16877c");
@@ -4545,4 +4556,101 @@ test("Dark Mode saves a live edit on navigation and discards a live edit on rese
   assert.equal(notify, null);
   assert.equal(control.box.isConnected, false);
   assert.equal(control.panel.isConnected, false);
+});
+
+test("single-profile mode hides rail chrome, guards brand shortcuts, and syncs toolbar menus", async t => {
+  const brandingPath = path.join(CONTENT_DIR, "../../../branding/stratacat/pref/firefox-branding.js");
+  const defaults = new Map();
+  vm.runInNewContext(readFileSync(brandingPath, "utf8"), { pref: (name, value) => defaults.set(name, value) });
+  assert.equal(defaults.get("stratacat.singleProfileMode"), false);
+
+  const chromeCss = readFileSync(new URL("./brandbrowser.css", import.meta.url), "utf8");
+  assert.match(
+    chromeCss,
+    /@media -moz-pref\('stratacat\.singleProfileMode'\)\s*\{[\s\S]*#brandbrowser-rail,\s*#brandbrowser-drawer\s*\{\s*display:\s*none !important;[\s\S]*#userContext-icons:not\(\[data-vpn-unprotected="true"\]\)\s*\{\s*display:\s*none !important;/,
+  );
+  const prefsCss = readFileSync(new URL("./brand-preferences.css", import.meta.url), "utf8");
+  assert.match(
+    prefsCss,
+    /@media -moz-pref\('stratacat\.singleProfileMode'\)\s*\{[\s\S]*#brandbrowser-settings-brand-bar\s*\{\s*display:\s*none !important;/,
+  );
+
+  const { controller, window, services } = await setupController({
+    beforeAttach(doc) {
+      const popupHost = doc.getElementById("mainPopupSet") ?? doc.body;
+      const toolbarMenu = doc.createXULElement("menupopup");
+      toolbarMenu.id = "toolbar-context-menu";
+      const sep = doc.createXULElement("menuseparator");
+      sep.id = "viewToolbarsMenuSeparator";
+      toolbarMenu.append(sep);
+      popupHost.append(toolbarMenu);
+
+      const viewMenu = doc.createXULElement("menupopup");
+      viewMenu.id = "view-menu-popup";
+      viewMenu.append(doc.createXULElement("menuseparator"));
+      popupHost.append(viewMenu);
+    },
+  });
+  t.after(() => controller.destroy());
+  const { document } = window;
+  document.title = "Stratacat";
+  controller.updateTitle();
+  assert.equal(document.title, "[Alpha] - Stratacat");
+
+  const contextItem = document.getElementById("brandbrowser-toggle-rail-context");
+  const viewItem = document.getElementById("brandbrowser-toggle-rail-view");
+  assert.ok(contextItem, "toolbar context menu item mounted");
+  assert.ok(viewItem, "View -> Toolbars menu item mounted");
+  assert.equal(contextItem.getAttribute("checked"), "true");
+  assert.equal(viewItem.getAttribute("checked"), "true");
+
+  await controller.drawer.open();
+  assert.equal(controller.drawer.isOpen, true);
+
+  // Toggle into single-profile mode via toolbar context menu command.
+  contextItem.dispatchEvent(new TestEvent("command"));
+  assert.equal(services.prefs.getBoolPref("stratacat.singleProfileMode"), true);
+  assert.equal(controller.drawer.isOpen, false);
+  assert.equal(document.title, "Stratacat");
+  assert.equal(contextItem.getAttribute("checked"), "false");
+  assert.equal(viewItem.getAttribute("checked"), "false");
+
+  // Brand switcher shortcuts are suppressed while in single-profile mode.
+  const switcherKey = new TestEvent("keydown", {
+    key: "k", ctrlKey: true, altKey: true, getModifierState: () => false,
+  });
+  window.dispatchEvent(switcherKey);
+  assert.equal(switcherKey.defaultPrevented, false);
+  assert.equal(controller.dialogs.isOpen, false);
+
+  const brandIndexKey = new TestEvent("keydown", {
+    key: "2", altKey: true, getModifierState: () => false,
+  });
+  window.dispatchEvent(brandIndexKey);
+  assert.equal(brandIndexKey.defaultPrevented, false);
+  assert.equal(controller.active_brand_uuid, "brand-a");
+
+  // Toggle back to multi-profile mode via View -> Toolbars command.
+  viewItem.dispatchEvent(new TestEvent("command"));
+  assert.equal(services.prefs.getBoolPref("stratacat.singleProfileMode"), false);
+  assert.equal(document.title, "[Alpha] - Stratacat");
+  assert.equal(contextItem.getAttribute("checked"), "true");
+  assert.equal(viewItem.getAttribute("checked"), "true");
+
+  // Right-clicking empty rail space offers Hide Profile Sidebar.
+  const railContext = new TestEvent("contextmenu", {
+    target: controller.rail.list, screenX: 12, screenY: 200,
+  });
+  controller.rail.root.dispatchEvent(railContext);
+  await flushMicrotasks();
+  assert.equal(railContext.defaultPrevented, true);
+  const hideItem = controller.rail.menu.firstElementChild;
+  assert.equal(hideItem?.getAttribute("data-l10n-id"), "brandbrowser-hide-rail-menu");
+  hideItem.dispatchEvent(new TestEvent("command"));
+  assert.equal(services.prefs.getBoolPref("stratacat.singleProfileMode"), true);
+
+  controller.destroy();
+  assert.equal(document.getElementById("brandbrowser-toggle-rail-context"), null);
+  assert.equal(document.getElementById("brandbrowser-toggle-rail-view"), null);
+  assert.equal(services.prefs.observerCount(), 0);
 });

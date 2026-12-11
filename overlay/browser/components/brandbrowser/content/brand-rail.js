@@ -39,6 +39,13 @@ var BrandRail = class {
     this.menu.id = "brandbrowser-context-menu";
     (document.getElementById("mainPopupSet") ?? document.documentElement).append(this.menu);
     this.menu.addEventListener("popuphidden", () => this.menu.replaceChildren());
+    this.root.addEventListener("contextmenu", event => {
+      if (event.defaultPrevented || event.target?.closest?.(".brandbrowser-rail-brand")) {
+        return;
+      }
+      event.preventDefault();
+      this.openRailMenu(event);
+    });
   }
 
   render() {
@@ -270,6 +277,22 @@ var BrandRail = class {
       } else {
         this.menu.openPopup(button, "after_start", 0, 0, true, false, event);
       }
+    });
+  }
+
+  openRailMenu(event) {
+    const { controller } = this;
+    const item = controller.label(
+      controller.document.createXULElement("menuitem"),
+      "hide-rail-menu",
+    );
+    item.addEventListener("command", () => controller.setSingleProfileMode(true));
+    this.menu.replaceChildren(item);
+    controller.document.l10n.translateElements([item]).then(() => {
+      if (!this.root.isConnected || this.menu.firstElementChild !== item) {
+        return;
+      }
+      this.menu.openPopupAtScreen(event.screenX, event.screenY, true, event);
     });
   }
 

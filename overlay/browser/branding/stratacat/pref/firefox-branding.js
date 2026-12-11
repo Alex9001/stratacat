@@ -319,6 +319,7 @@ pref("extensions.activeThemeID", "stratacat@cyberfracture.com");
 pref("stratacat.guard_containers", true);
 pref("stratacat.lastAccent", "#7c5cff");
 pref("stratacat.tabsOnBottom", true);
+pref("stratacat.singleProfileMode", false);
 pref("stratacat.version", "1.1.0");
 
 // First window and background services start with the Airgap profile.

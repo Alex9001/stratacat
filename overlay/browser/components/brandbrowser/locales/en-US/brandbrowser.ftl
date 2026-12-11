@@ -15,6 +15,10 @@ brandbrowser-switch-action =
 brandbrowser-library-action =
     .aria-label = Profile library
     .title = Profile library
+brandbrowser-profile-sidebar-menu =
+    .label = Profile Sidebar
+brandbrowser-hide-rail-menu =
+    .label = Hide Profile Sidebar (Single-Profile Mode)
 
 brandbrowser-badge-audio =
     .aria-label = Playing audio

@@ -1465,6 +1465,17 @@ notification-message,
   }
 }
 
+@media -moz-pref('stratacat.singleProfileMode') {
+  #brandbrowser-rail,
+  #brandbrowser-drawer {
+    display: none !important;
+  }
+
+  :root[brandbrowser-active] #userContext-icons:not([data-vpn-unprotected="true"]) {
+    display: none !important;
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   #brandbrowser-rail,
   .brandbrowser-drawer,
