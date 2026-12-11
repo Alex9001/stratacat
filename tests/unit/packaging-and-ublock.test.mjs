@@ -313,7 +313,7 @@ test('packaging checks BuildIDs, installs both XPIs, and excludes the Gecko cach
       assert.ok(files.includes('stratacat/application.ini'));
       assert.ok(!files.includes('stratacat/browser/.purgecaches'));
       if (options.musl) {
-        const patched = Buffer.concat([nativeElf, Buffer.from('libscudo.so')]);
+        const patched = Buffer.concat([nativeElf, Buffer.from('libscudo.so|rpath=$ORIGIN')]);
         for (const binary of options.hasBin ? ['stratacat', 'stratacat-bin'] : ['stratacat']) {
           assert.deepEqual(execFileSync('tar', ['-xJOf', artifact, 'stratacat/' + binary]), patched);
         }
