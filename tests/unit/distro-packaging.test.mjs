@@ -126,8 +126,8 @@ for (const fallback of [true, false]) {
     const existingChecksums = join(output, 'SHA256SUMS');
     writeFileSync(existingChecksums, 'release checksums\n');
     const args = ['--tarball', tarball, '--output-dir', output];
-    if (!fallback) args.push('--version', '1.0.1~rc1');
-    const version = fallback ? '1.0.0' : '1.0.1~rc1';
+    if (!fallback) args.push('--version', '1.1.1~rc1');
+    const version = fallback ? '1.1.0' : '1.1.1~rc1';
     const deb = run(scripts[0], args, { env: fallback ? fallbackEnv(dir) : process.env }).trim();
     assert.equal(deb, join(output, `stratacat_${version}_${architecture}.deb`));
     assert.deepEqual(readdirSync(output).sort(), ['SHA256SUMS', `stratacat_${version}_${architecture}.deb`]);

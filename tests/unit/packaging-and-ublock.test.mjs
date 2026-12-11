@@ -313,7 +313,10 @@ for (const { name, prefix, content } of extensions) {
 test('fetch downloads both extensions when the Firefox archive is cached', () => fixture((dir, env) => {
   const downloads = join(dir, 'build', 'downloads');
   mkdirSync(downloads, { recursive: true });
-  const archive = join(downloads, 'firefox-153.8.0esr.source.tar.xz');
+  const lockText = readFileSync(join(root, 'upstream.lock'), 'utf8');
+  const tarballMatch = lockText.match(/^UPSTREAM_TARBALL="?([^"\r\n]+)"?$/m);
+  assert.ok(tarballMatch, 'UPSTREAM_TARBALL missing from upstream.lock');
+  const archive = join(downloads, tarballMatch[1]);
   writeFileSync(archive, 'valid archive');
   writeFileSync(join(downloads, expected.LOCALCDN_XPI), 'stale xpi');
   writeFileSync(join(dir, 'bin', 'curl'), `#!/bin/sh
@@ -391,10 +394,26 @@ test('policies allow Visual Search and address bar controls and lock Sidebar and
   assert.equal(Object.hasOwn(preferences, 'browser.urlbar.suggest.engines'), false);
   assert.equal(Object.hasOwn(preferences, 'browser.urlbar.suggest.quickactions'), false);
 
-  // Firefox Policies.sys.mjs allowedPrefixes used by this distribution.
-  const allowedPrefixes = ['browser.', 'datareporting.policy.', 'extensions.', 'media.', 'pdfjs.', 'sidebar.'];
+  // Firefox Policies.sys.mjs allowedPrefixes & allowedSecurityPrefs used by this distribution.
+  const allowedPrefixes = [
+    'browser.',
+    'datareporting.policy.',
+    'dom.',
+    'extensions.',
+    'layout.',
+    'media.',
+    'network.',
+    'pdfjs.',
+    'places.',
+    'privacy.userContext.enabled',
+    'privacy.userContext.ui.enabled',
+    'sidebar.',
+    'signon.',
+  ];
+  const allowedSecurityPrefs = new Set(['security.OCSP.enabled']);
   for (const key of Object.keys(preferences)) {
-    assert.ok(allowedPrefixes.some(prefix => key.startsWith(prefix)), `Disallowed preference ${key}`);
+    const allowed = allowedSecurityPrefs.has(key) || allowedPrefixes.some(prefix => key.startsWith(prefix));
+    assert.ok(allowed, `Disallowed preference ${key}`);
   }
 
   const lockedPreferences = {
