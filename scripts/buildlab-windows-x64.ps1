@@ -441,7 +441,7 @@ Write-Host "=== [2/6] Running native Windows x64 Go test suites ==="
 Invoke-Checked $GoExe @('test', '-C', (Join-Path $RepoDir 'tools\vpn-bridge'), '-count=1', './...')
 Invoke-Checked $GoExe @('test', '-C', (Join-Path $RepoDir 'tools\agent-mcp'), '-count=1', './...')
 
-Write-Host "=== [3/6] Fetching Firefox ESR 153 + XPIs, applying patches, building & mach package ==="
+Write-Host "=== [3/6] Fetching Firefox ESR 153 + XPIs, applying patches, building & stage-package ==="
 $RepoPosix = ($RepoDir -replace '\\', '/')
 $RunBuildSh = Join-Path $JobTools 'run-build.sh'
 $BuildLines = @(
@@ -454,7 +454,7 @@ $BuildLines = @(
     '('
     '  source ./scripts/common.sh'
     '  enter_source'
-    '  STRATACAT_DISABLE_TESTS=1 run_mach package'
+    '  STRATACAT_DISABLE_TESTS=1 run_mach build -C browser/installer stage-package'
     ')'
 )
 [IO.File]::WriteAllText($RunBuildSh, (($BuildLines -join "`n") + "`n"), [Text.UTF8Encoding]::new($false))
