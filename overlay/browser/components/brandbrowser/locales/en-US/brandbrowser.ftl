@@ -439,9 +439,12 @@ brand-settings-invalid-endpoint = Enter a valid service URL. Use HTTPS, WSS for 
 
 ## Built-in Dark Mode
 
-brandbrowser-darkmode-toggle =
-    .aria-label = Toggle Dark Mode for this site
-    .title = Toggle Dark Mode (Alt+Shift+D)
+brandbrowser-darkmode-toggle-off =
+    .aria-label = Dark Mode is off for this site — click to enable
+    .title = Dark Mode: Off — click to darken this site (Alt+Shift+D)
+brandbrowser-darkmode-toggle-on =
+    .aria-label = Dark Mode is on for this site — click to turn off
+    .title = Dark Mode: On — click to turn off for this site (Alt+Shift+D)
 brandbrowser-darkmode-menu =
     .aria-label = Dark Mode controls for this site
     .title = Dark Mode controls

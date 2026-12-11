@@ -4488,6 +4488,16 @@ test("Dark Mode saves a live edit on navigation and discards a live edit on rese
   loadUiFile("brand-darkmode-control.js", ui);
   const control = new ui.BrandDarkModeControl(controller, service, {}, actions, popupSet);
   control.panel.hidePopup = () => control.panel.dispatchEvent("popuphidden");
+  assert.deepEqual(
+    control.toggle.children.map(node => node.getAttribute("class")),
+    ["brand-darkmode-icon brand-darkmode-icon-sun", "brand-darkmode-icon brand-darkmode-icon-moon"],
+  );
+  assert.deepEqual(
+    control.menu.children.map(node => node.getAttribute("class")),
+    ["brand-darkmode-chevron"],
+  );
+  assert.equal(control.box.getAttribute("active"), "true");
+  assert.equal(control.toggle.getAttribute("data-l10n-id"), "brandbrowser-darkmode-toggle-on");
 
   control.openPanel();
   assert.equal(control.privacyStatus.hidden, true);

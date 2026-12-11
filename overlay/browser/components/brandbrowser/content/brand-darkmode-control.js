@@ -4,6 +4,28 @@
 
 "use strict";
 
+const SVG_NS = "http://www.w3.org/2000/svg";
+
+function darkModeSvg(parent, className, viewBox, size, shapes) {
+  const { ownerDocument: doc } = parent;
+  const svg = doc.createElementNS(SVG_NS, "svg");
+  svg.setAttribute("class", className);
+  svg.setAttribute("viewBox", viewBox);
+  svg.setAttribute("width", String(size));
+  svg.setAttribute("height", String(size));
+  svg.setAttribute("aria-hidden", "true");
+  svg.setAttribute("focusable", "false");
+  for (const [tag, attrs] of shapes) {
+    const child = doc.createElementNS(SVG_NS, tag);
+    for (const [key, value] of Object.entries(attrs)) {
+      child.setAttribute(key, String(value));
+    }
+    svg.append(child);
+  }
+  parent.append(svg);
+  return svg;
+}
+
 function darkModeNode(parent, tag, id) {
   const { ownerDocument: doc } = parent;
   const node = doc.createElementNS("http://www.w3.org/1999/xhtml", tag);
@@ -138,16 +160,45 @@ var BrandDarkModeControl = class {
       actions.prepend(this.box);
     }
 
-    this.toggle = darkModeButton(this.box, "toggle", () => controller.run(() => this.toggleSite()));
+    this.toggle = darkModeButton(this.box, "toggle-off", () => controller.run(() => this.toggleSite()));
     this.toggle.id = "brandbrowser-darkmode-toggle";
-    this.toggle.textContent = "☾";
     this.toggle.setAttribute("aria-keyshortcuts", "Alt+Shift+D");
+    darkModeSvg(this.toggle, "brand-darkmode-icon brand-darkmode-icon-sun", "0 0 16 16", 14, [
+      ["circle", { cx: 8, cy: 8, r: 2.9, fill: "currentColor" }],
+      ["path", {
+        d: "M8 1.5V3.1M8 12.9V14.5M1.5 8H3.1M12.9 8H14.5M3.4 3.4L4.55 4.55M11.45 11.45L12.6 12.6M12.6 3.4L11.45 4.55M4.55 11.45L3.4 12.6",
+        fill: "none",
+        stroke: "currentColor",
+        "stroke-width": 1.5,
+        "stroke-linecap": "round",
+      }],
+    ]);
+    darkModeSvg(this.toggle, "brand-darkmode-icon brand-darkmode-icon-moon", "0 0 16 16", 14, [
+      ["path", {
+        d: "M13.5 9.5A5.45 5.45 0 0 1 6.5 2.5a5.75 5.75 0 1 0 7 7Z",
+        fill: "currentColor",
+      }],
+      ["path", {
+        d: "M12 2.1l.42 1.28 1.28.42-1.28.42-.42 1.28-.42-1.28-1.28-.42 1.28-.42Z",
+        fill: "currentColor",
+      }],
+    ]);
 
     this.menu = darkModeButton(this.box, "menu", () => this.openPanel());
     this.menu.id = "brandbrowser-darkmode-menu-btn";
     this.menu.setAttribute("aria-haspopup", "dialog");
     this.menu.setAttribute("aria-controls", "brandbrowser-darkmode-panel");
     this.menu.setAttribute("aria-expanded", "false");
+    darkModeSvg(this.menu, "brand-darkmode-chevron", "0 0 10 10", 10, [
+      ["path", {
+        d: "M2 3.5L5 6.75L8 3.5",
+        fill: "none",
+        stroke: "currentColor",
+        "stroke-width": 1.5,
+        "stroke-linecap": "round",
+        "stroke-linejoin": "round",
+      }],
+    ]);
 
     this.panel = document.createXULElement("panel");
     this.panel.id = "brandbrowser-darkmode-panel";
@@ -220,8 +271,13 @@ var BrandDarkModeControl = class {
     const state = browser && this.service.getEffectiveConfigForBrowser(browser);
     const active = Boolean(state?.eligible && state.config.mode !== "off");
     browser?.toggleAttribute("stratacat-forcedark", active);
+    this.box.setAttribute("active", String(active));
     this.toggle.setAttribute("active", String(active));
     this.toggle.setAttribute("aria-pressed", String(active));
+    this.controller.document.l10n.setAttributes(
+      this.toggle,
+      active ? "brandbrowser-darkmode-toggle-on" : "brandbrowser-darkmode-toggle-off",
+    );
     this.toggle.disabled = this.menu.disabled = !state?.eligible;
 
     if (this.target && !this.matchesTarget(this.target, browser, state)) {
