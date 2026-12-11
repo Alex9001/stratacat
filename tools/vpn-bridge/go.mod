@@ -1,6 +1,6 @@
 module brandbrowser/tools/vpn-bridge
 
-go 1.27.5
+go 1.26.0
 
 require (
 	golang.org/x/net v0.65.0
