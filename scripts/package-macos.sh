@@ -129,12 +129,15 @@ stage_xpi "$LOCALCDN_XPI" "$LOCALCDN_URL" "$LOCALCDN_SHA256"
 base="stratacat-$stratacat_version-macos-$arch"
 artifacts=("$base.tar.gz")
 if (( macos )); then
+    # Re-sign nested bundles inside-out so ad-hoc linker-signed helpers like
+    # plugin-container.app get a valid _CodeSignature/CodeResources before
+    # sealing the outer Stratacat.app bundle.
+    while IFS= read -r -d '' sub; do
+        codesign --force --sign - "$sub"
+    done < <(find "$staged_app/Contents" -maxdepth 4 \( -name '*.app' -o -name '*.framework' \) -print0)
     # Changes to the bundle require a new signature over its resources.
-    sign_args=(--force --sign -)
-    if codesign --display "$staged_app" >/dev/null 2>&1; then
-        sign_args+=(--preserve-metadata=identifier,entitlements,flags)
-    fi
-    codesign "${sign_args[@]}" "$staged_app"
+    codesign --force --sign - "$staged_app"
+    codesign --verify --deep --strict "$staged_app"
     hdiutil create -volname Stratacat -srcfolder "$stage/image" -format UDZO "$stage/$base.dmg"
     artifacts+=("$base.dmg")
 fi
