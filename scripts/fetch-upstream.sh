@@ -7,7 +7,17 @@ if ! [[ -f "$archive" ]] || ! verify_archive "$archive"; then
     mkdir -p -- "$(dirname -- "$archive")"
     download=$(mktemp "$archive.part.XXXXXXXX")
     trap 'rm -f -- "$download"' EXIT
-    curl --http1.1 --fail --location --silent --show-error --retry 5 --retry-delay 3 --retry-all-errors --continue-at - --output "$download" "$UPSTREAM_URL"
+    fetched=0
+    for _attempt in $(seq 1 20); do
+        if curl --http1.1 --fail --location --silent --show-error \
+            --connect-timeout 20 --speed-time 30 --speed-limit 10240 \
+            --continue-at - --output "$download" "$UPSTREAM_URL"; then
+            fetched=1
+            break
+        fi
+        sleep 3
+    done
+    (( fetched == 1 )) || die "Failed to download $UPSTREAM_TARBALL"
     verify_archive "$download" || die "SHA-256 mismatch for $UPSTREAM_TARBALL"
     [[ ! -d "$archive" ]] || die "Expected a file at $archive"
     mv -f -- "$download" "$archive"

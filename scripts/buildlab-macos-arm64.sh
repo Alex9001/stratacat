@@ -3,6 +3,11 @@
 # disposable BuildLab job directory without modifying the host environment.
 set -euo pipefail
 
+if [[ -z "${STRATACAT_CAFFEINATED:-}" ]] && command -v caffeinate >/dev/null 2>&1; then
+  export STRATACAT_CAFFEINATED=1
+  exec caffeinate -ims -- "$0" "$@"
+fi
+
 REPO_DIR=$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
 JOB_TOOLS="$REPO_DIR/.job-tools"
 ARTIFACTS_DIR="${BUILDLAB_ARTIFACTS:-$REPO_DIR/dist}"
@@ -31,26 +36,26 @@ export XDG_CONFIG_HOME="$JOB_TOOLS/xdg-config"
 export XDG_DATA_HOME="$JOB_TOOLS/xdg-data"
 
 echo "=== [1/6] Staging job-scoped macOS ARM64 toolchain in $JOB_TOOLS ==="
-curl -4 -fsSL --retry 5 --retry-all-errors --connect-timeout 15 \
+curl --http1.1 -4 -fsSL --retry 5 --retry-all-errors --connect-timeout 15 --speed-time 30 --speed-limit 10240 \
   https://github.com/astral-sh/uv/releases/latest/download/uv-aarch64-apple-darwin.tar.gz \
   | tar -xz -C "$JOB_TOOLS/uv-stage"
 UV_BIN=$(find "$JOB_TOOLS/uv-stage" -maxdepth 3 -name uv -type f | head -n 1)
 [[ -n "$UV_BIN" ]] || { echo "Failed to locate extracted uv binary" >&2; exit 1; }
 install -m755 "$UV_BIN" "$JOB_TOOLS/bin/uv"
 
-curl -4 -fsSL --retry 5 --retry-all-errors --connect-timeout 15 \
+curl --http1.1 -4 -fsSL --retry 5 --retry-all-errors --connect-timeout 15 --speed-time 30 --speed-limit 10240 \
   https://dl.google.com/go/go1.27.5.darwin-arm64.tar.gz \
   | tar -xz -C "$JOB_TOOLS"
 
 export PATH="$JOB_TOOLS/go/bin:$JOB_TOOLS/cargo/bin:$JOB_TOOLS/bin:$PATH"
 
-curl -4 -fsSL --retry 5 --retry-all-errors --connect-timeout 15 \
+curl --http1.1 -4 -fsSL --retry 5 --retry-all-errors --connect-timeout 15 --speed-time 30 --speed-limit 10240 \
   -o "$JOB_TOOLS/bin/rustup-init" \
   https://static.rust-lang.org/rustup/dist/aarch64-apple-darwin/rustup-init
 chmod +x "$JOB_TOOLS/bin/rustup-init"
 RUSTUP_USE_CURL=1 "$JOB_TOOLS/bin/rustup-init" -y --no-modify-path --profile minimal --default-toolchain stable
 
-curl -4 -fsSL --retry 5 --retry-all-errors --connect-timeout 15 \
+curl --http1.1 -4 -fsSL --retry 5 --retry-all-errors --connect-timeout 15 --speed-time 30 --speed-limit 10240 \
   https://nodejs.org/dist/v22.21.1/node-v22.21.1-darwin-arm64.tar.xz \
   | tar -xJ -C "$JOB_TOOLS"
 NODE_DIR="$JOB_TOOLS/node-v22.21.1-darwin-arm64"
