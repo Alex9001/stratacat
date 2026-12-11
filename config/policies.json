@@ -120,6 +120,10 @@
         "Value": "standard",
         "Status": "default"
       },
+      "browser.tabs.insertRelatedAfterCurrent": {
+        "Value": false,
+        "Status": "default"
+      },
       "browser.preferences.experimental.hidden": {
         "Value": true,
         "Status": "locked"

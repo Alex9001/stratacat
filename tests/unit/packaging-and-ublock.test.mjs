@@ -393,6 +393,10 @@ test('policies allow Visual Search and address bar controls and lock Sidebar and
   assert.equal(Object.hasOwn(suggest, 'Locked'), false);
   assert.equal(Object.hasOwn(preferences, 'browser.urlbar.suggest.engines'), false);
   assert.equal(Object.hasOwn(preferences, 'browser.urlbar.suggest.quickactions'), false);
+  assert.deepEqual(preferences['browser.tabs.insertRelatedAfterCurrent'], {
+    Value: false,
+    Status: 'default',
+  });
 
   // Firefox Policies.sys.mjs allowedPrefixes & allowedSecurityPrefs used by this distribution.
   const allowedPrefixes = [
