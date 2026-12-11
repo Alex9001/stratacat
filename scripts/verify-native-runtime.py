@@ -35,7 +35,7 @@ class ProbeHandler(http.server.BaseHTTPRequestHandler):
 
 class Marionette:
     def __init__(self, port):
-        self.sock = socket.create_connection(("127.0.0.1", port), timeout=30)
+        self.sock = socket.create_connection(("127.0.0.1", port), timeout=60)
         self.buf = b""
         self.mid = 0
         self._recv()
@@ -276,25 +276,31 @@ user_pref("browser.aboutwelcome.enabled", false);
         env["MOZ_HEADLESS_HEIGHT"] = "800"
         env["MOZ_LEGACY_PROFILES"] = "1"
 
+        browser_log_path = tmp / "stratacat-browser.log"
+        browser_log_fh = open(browser_log_path, "wb")
         proc = subprocess.Popen(
             [str(browser_bin), "--headless", "--no-remote", "--marionette", "-remote-allow-system-access", "--profile", str(prof)],
             env=env,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
+            stdout=browser_log_fh,
+            stderr=subprocess.STDOUT,
         )
         mc = None
         try:
             deadline = time.time() + 45
             while time.time() < deadline:
                 if proc.poll() is not None:
-                    raise RuntimeError(f"Stratacat exited early rc={proc.returncode}: {proc.stderr.read().decode('utf-8','replace')[-1000:]}")
+                    browser_log_fh.flush()
+                    tail = browser_log_path.read_text(encoding="utf-8", errors="replace")[-4000:]
+                    raise RuntimeError(f"Stratacat exited early rc={proc.returncode}:\n{tail}")
                 try:
                     mc = Marionette(mport)
                     break
                 except OSError:
                     time.sleep(0.3)
             if mc is None:
-                raise RuntimeError("Timed out connecting to Marionette on packaged Stratacat")
+                browser_log_fh.flush()
+                tail = browser_log_path.read_text(encoding="utf-8", errors="replace")[-4000:]
+                raise RuntimeError(f"Timed out connecting to Marionette on packaged Stratacat:\n{tail}")
 
             mc.cmd("WebDriver:NewSession", {"capabilities": {}})
 
@@ -532,6 +538,14 @@ user_pref("browser.aboutwelcome.enabled", false);
             results["agent_e2e"] = {"discovered": discovered[0], "tab_id": tab_id, "extracted_ok": True}
             results["status"] = "PASS"
             print("=== ALL NATIVE OS RUNTIME CHECKS PASSED ===")
+        except Exception:
+            try:
+                browser_log_fh.flush()
+                tail = browser_log_path.read_text(encoding="utf-8", errors="replace")[-4000:]
+                print(f"=== Stratacat browser log tail (poll={proc.poll()}) ===\n{tail}", file=sys.stderr)
+            except Exception:
+                pass
+            raise
         finally:
             if mc:
                 try:
@@ -548,6 +562,7 @@ user_pref("browser.aboutwelcome.enabled", false);
                 except subprocess.TimeoutExpired:
                     proc.kill()
                     proc.wait(timeout=5)
+            browser_log_fh.close()
     finally:
         server.shutdown()
         if report_path:
