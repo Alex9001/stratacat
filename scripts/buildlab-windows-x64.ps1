@@ -382,13 +382,38 @@ foreach ($makeName in @('mozmake.exe', 'mingw32-make.exe', 'gmake.exe', 'make.ex
     }
 }
 if (-not $MakeExe) {
+    # MozillaBuild 4.1+ moved mozmake to Mozilla's win64-mozmake toolchain artifact.
+    $MozmakeTar = Join-Path $JobTools 'mozmake.tar.zst'
+    $MozmakeUrl = 'https://firefox-ci-tc.services.mozilla.com/api/queue/v1/task/AcVUT9lDSlefbRMf3XjOtA/artifacts/public/build/mozmake.tar.zst'
+    $MozmakeExpectedSha = '08f48833c1cc481391f438433d477a38c72f53e9c654982aed4f343c639a85a0'
+    Invoke-Checked 'curl.exe' @('-fsSL', '--retry', '3', '-o', $MozmakeTar, $MozmakeUrl)
+    $actualSha = (Get-FileHash -LiteralPath $MozmakeTar -Algorithm SHA256).Hash.ToLowerInvariant()
+    if ($actualSha -ne $MozmakeExpectedSha) {
+        throw "mozmake.tar.zst SHA-256 mismatch: got $actualSha, expected $MozmakeExpectedSha"
+    }
+    $tarOk = $false
+    try {
+        & "$env:SystemRoot\System32\tar.exe" -xf $MozmakeTar -C $JobTools
+        if ($LASTEXITCODE -eq 0) { $tarOk = $true }
+    } catch { }
+    if (-not $tarOk) {
+        $tarPosix = ($MozmakeTar -replace '\\', '/')
+        $destPosix = ($JobTools -replace '\\', '/')
+        Invoke-Checked $BashExe @('-c', "tar --zstd -xf '$tarPosix' -C '$destPosix'")
+    }
+    $cand = Join-Path $JobTools 'mozmake\mozmake.exe'
+    if (Test-Path -LiteralPath $cand -PathType Leaf) {
+        $MakeExe = $cand
+    }
+}
+if (-not $MakeExe) {
     $cmd = Get-Command mozmake, mingw32-make, gmake, make -ErrorAction SilentlyContinue | Select-Object -First 1
     if ($cmd) {
         $MakeExe = $cmd.Source
     }
 }
 if (-not $MakeExe) {
-    throw "Could not locate mozmake.exe / gmake.exe under $MozillaBuildDir or host PATH"
+    throw "Could not locate mozmake.exe / gmake.exe under $MozillaBuildDir, Taskcluster win64-mozmake, or host PATH"
 }
 $env:PATH = ((Split-Path -Parent $MakeExe) + ';' + $env:PATH)
 $env:GMAKE = ($MakeExe -replace '\\', '/')
