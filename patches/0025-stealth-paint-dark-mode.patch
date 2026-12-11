@@ -1,0 +1,767 @@
+diff --git a/docshell/base/BrowsingContext.cpp b/docshell/base/BrowsingContext.cpp
+--- a/docshell/base/BrowsingContext.cpp
++++ b/docshell/base/BrowsingContext.cpp
+@@ -3206,9 +3206,10 @@
+   });
+ }
+ 
+-void BrowsingContext::PresContextAffectingFieldChanged() {
++void BrowsingContext::PresContextAffectingFieldChanged(
++    bool aStealthDarkConfigChanged) {
+   WalkPresContexts([&](nsPresContext* aPc) {
+-    aPc->RecomputeBrowsingContextDependentData();
++    aPc->RecomputeBrowsingContextDependentData(aStealthDarkConfigChanged);
+   });
+ }
+ 
+@@ -3510,6 +3511,14 @@
+   PresContextAffectingFieldChanged();
+ }
+ 
++void BrowsingContext::DidSet(FieldIndex<IDX_StealthDarkConfig>,
++                             nsCString&& aOldValue) {
++  MOZ_ASSERT(IsTop());
++  if (GetStealthDarkConfig() != aOldValue) {
++    PresContextAffectingFieldChanged(/* aStealthDarkConfigChanged = */ true);
++  }
++}
++
+ void BrowsingContext::DidSet(FieldIndex<IDX_PrefersColorSchemeOverride>,
+                              dom::PrefersColorSchemeOverride aOldValue) {
+   MOZ_ASSERT(IsTop());
+@@ -3517,6 +3526,11 @@
+     return;
+   }
+   PresContextAffectingFieldChanged();
++  WalkPresContexts([](nsPresContext* aPc) {
++    aPc->MediaFeatureValuesChanged(
++        MediaFeatureChange::ForPreferredColorSchemeOrForcedColorsChange(),
++        MediaFeatureChangePropagation::JustThisDocument);
++  });
+ }
+ 
+ void BrowsingContext::DidSet(FieldIndex<IDX_ForcedColorsOverride>,
+diff --git a/docshell/base/BrowsingContext.h b/docshell/base/BrowsingContext.h
+--- a/docshell/base/BrowsingContext.h
++++ b/docshell/base/BrowsingContext.h
+@@ -286,6 +286,8 @@
+   /* DevTools override for prefers-color-scheme */                             \
+   FIELD(PrefersColorSchemeOverride, dom::PrefersColorSchemeOverride,           \
+         {.mTopOnly = true, .mCanSet = CanSet::Unrestricted})                   \
++  FIELD(StealthDarkConfig, nsCString,                                          \
++        {.mTopOnly = true, .mCanSet = CanSet::ParentOnly})                     \
+   FIELD(LanguageOverride, nsCString,                                           \
+         {.mTopOnly = true, .mCanSet = CanSet::Unrestricted})                   \
+   FIELD(TimezoneOverride, nsString,                                            \
+@@ -1154,6 +1156,10 @@
+     aOverride = GetMediumOverride();
+   }
+ 
++  void GetStealthDarkConfig(nsACString& aConfig) const {
++    aConfig = GetStealthDarkConfig();
++  }
++
+   void GetLanguageOverride(nsACString& aLanguageOverride) const {
+     aLanguageOverride = GetLanguageOverride();
+   }
+@@ -1381,6 +1387,8 @@
+   void DidSet(FieldIndex<IDX_EmbedderColorSchemes>,
+               EmbedderColorSchemes&& aOldValue);
+ 
++  void DidSet(FieldIndex<IDX_StealthDarkConfig>, nsCString&& aOldValue);
++
+   void DidSet(FieldIndex<IDX_PrefersColorSchemeOverride>,
+               dom::PrefersColorSchemeOverride aOldValue);
+ 
+@@ -1395,7 +1403,7 @@
+ 
+   template <typename Callback>
+   void WalkPresContexts(Callback&&);
+-  void PresContextAffectingFieldChanged();
++  void PresContextAffectingFieldChanged(bool aStealthDarkConfigChanged = false);
+ 
+   void DidSet(FieldIndex<IDX_LanguageOverride>, nsCString&& aOldValue);
+ 
+diff --git a/docshell/base/CanonicalBrowsingContext.cpp b/docshell/base/CanonicalBrowsingContext.cpp
+--- a/docshell/base/CanonicalBrowsingContext.cpp
++++ b/docshell/base/CanonicalBrowsingContext.cpp
+@@ -313,6 +313,7 @@
+   txn.SetHistoryID(GetHistoryID());
+   txn.SetExplicitActive(GetExplicitActive());
+   txn.SetEmbedderColorSchemes(GetEmbedderColorSchemes());
++  txn.SetStealthDarkConfig(GetStealthDarkConfig());
+   txn.SetHasRestoreData(GetHasRestoreData());
+   txn.SetShouldDelayMediaFromStart(GetShouldDelayMediaFromStart());
+   txn.SetForceOffline(GetForceOffline());
+diff --git a/dom/chrome-webidl/BrowsingContext.webidl b/dom/chrome-webidl/BrowsingContext.webidl
+--- a/dom/chrome-webidl/BrowsingContext.webidl
++++ b/dom/chrome-webidl/BrowsingContext.webidl
+@@ -249,6 +249,8 @@
+   // Color-scheme simulation, for DevTools.
+   [SetterThrows] attribute PrefersColorSchemeOverride prefersColorSchemeOverride;
+ 
++  [SetterThrows] attribute UTF8String stealthDarkConfig;
++
+   // Reduced-motion simulation, for DevTools.
+   [SetterThrows] attribute PrefersReducedMotionOverride prefersReducedMotionOverride;
+ 
+diff --git a/gfx/layers/wr/WebRenderCommandBuilder.cpp b/gfx/layers/wr/WebRenderCommandBuilder.cpp
+--- a/gfx/layers/wr/WebRenderCommandBuilder.cpp
++++ b/gfx/layers/wr/WebRenderCommandBuilder.cpp
+@@ -15,6 +15,7 @@
+ #include "mozilla/UniquePtr.h"
+ #include "mozilla/gfx/2D.h"
+ #include "mozilla/gfx/Logging.h"
++#include "mozilla/gfx/StealthDarkFilter.h"
+ #include "mozilla/gfx/Types.h"
+ #include "mozilla/image/WebRenderImageProvider.h"
+ #include "mozilla/layers/AnimationHelper.h"
+@@ -33,6 +34,7 @@
+ #include "MediaInfo.h"
+ #include "nsDisplayListInvalidation.h"
+ #include "nsLayoutUtils.h"
++#include "nsPresContext.h"
+ #include "nsTHashSet.h"
+ #include "WebRenderCanvasRenderer.h"
+ 
+@@ -835,6 +837,8 @@
+         MOZ_RELEASE_ASSERT(!data->mInvalid);
+       }
+ 
++      gfx::AutoStealthDarkScope darkScope(
++          item->Frame()->PresContext()->GetActiveStealthDarkFilter());
+       nsDisplayList* children = item->GetChildren();
+       if (children) {
+         // If we aren't dirty, we still need to iterate over the children to
+@@ -1429,6 +1433,8 @@
+         sIndent++;
+         // Note: this call to CreateWebRenderCommands can recurse back into
+         // this function.
++        gfx::AutoStealthDarkScope darkScope(
++            item->Frame()->PresContext()->GetActiveStealthDarkFilter());
+         bool createdWRCommands = item->CreateWebRenderCommands(
+             aBuilder, aResources, aSc, manager, mDisplayListBuilder);
+         MOZ_RELEASE_ASSERT(
+@@ -1859,6 +1865,8 @@
+ 
+   // Note: this call to CreateWebRenderCommands can recurse back into
+   // this function if the |item| is a wrapper for a sublist.
++  gfx::AutoStealthDarkScope darkScope(
++      item->Frame()->PresContext()->GetActiveStealthDarkFilter());
+   const bool createdWRCommands = aItem->CreateWebRenderCommands(
+       aBuilder, aResources, aSc, manager, aDisplayListBuilder);
+ 
+diff --git a/gfx/thebes/moz.build b/gfx/thebes/moz.build
+--- a/gfx/thebes/moz.build
++++ b/gfx/thebes/moz.build
+@@ -75,6 +75,7 @@
+     "PrintPromise.h",
+     "PrintTarget.h",
+     "PrintTargetThebes.h",
++    "StealthDarkFilter.h",
+     "ThebesRLBox.h",
+ ]
+ 
+@@ -231,6 +232,7 @@
+     "gfxUtils.cpp",
+     "SharedFontList.cpp",
+     "SoftwareVsyncSource.cpp",
++    "StealthDarkFilter.cpp",
+     "VsyncSource.cpp",
+ ]
+ 
+diff --git a/layout/base/PresShell.cpp b/layout/base/PresShell.cpp
+--- a/layout/base/PresShell.cpp
++++ b/layout/base/PresShell.cpp
+@@ -124,6 +124,7 @@
+ #include "mozilla/dom/TouchEvent.h"
+ #include "mozilla/dom/UserActivation.h"
+ #include "mozilla/gfx/2D.h"
++#include "mozilla/gfx/StealthDarkFilter.h"
+ #include "mozilla/gfx/Types.h"
+ #include "mozilla/glean/GfxMetrics.h"
+ #include "mozilla/glean/LayoutMetrics.h"
+@@ -5652,6 +5653,9 @@
+   if (!mPresContext) {
+     return NS_RGB(255, 255, 255);
+   }
++  if (const auto* stealth = mPresContext->GetActiveStealthDarkFilter()) {
++    return stealth->BaseBgColor();
++  }
+   return mPresContext->DefaultBackgroundColor();
+ }
+ 
+@@ -5686,6 +5690,9 @@
+   // cache of that color.
+   nsIFrame* canvas = GetCanvasFrame();
+   if (!canvas) {
++    if (mPresContext) {
++      mPresContext->UpdateStealthDarkAutoSkip(NS_RGBA(0, 0, 0, 0), false);
++    }
+     nscolor color = GetDefaultBackgroundColorToDraw();
+     // If the root element of the document (ie html) has style 'display: none'
+     // then the document's background color does not get drawn; return the color
+@@ -5693,10 +5700,28 @@
+     return {{color, false}, {color, false}};
+   }
+ 
+-  auto viewportBg = ComputeSingleCanvasBackground(canvas);
++  auto viewportBg = [&] {
++    gfx::AutoStealthDarkScope suppress(nullptr);
++    return ComputeSingleCanvasBackground(canvas);
++  }();
+   if (!IsTransparentContainerElement()) {
+-    viewportBg.mColor =
+-        NS_ComposeColors(GetDefaultBackgroundColorToDraw(), viewportBg.mColor);
++    const nscolor raw = NS_ComposeColors(mPresContext->DefaultBackgroundColor(),
++                                         viewportBg.mColor);
++    mPresContext->UpdateStealthDarkAutoSkip(raw, viewportBg.mCSSSpecified);
++    viewportBg.mColor = raw;
++    if (const auto* stealth = mPresContext->GetActiveStealthDarkFilter()) {
++      viewportBg.mColor = viewportBg.mCSSSpecified
++                              ? stealth->MapColor(gfx::DarkRole::Background, raw)
++                              : stealth->BaseBgColor();
++    }
++  } else {
++    mPresContext->UpdateStealthDarkAutoSkip(viewportBg.mColor,
++                                            viewportBg.mCSSSpecified);
++    if (const auto* stealth = mPresContext->GetActiveStealthDarkFilter();
++        stealth && viewportBg.mCSSSpecified) {
++      viewportBg.mColor =
++          stealth->MapColor(gfx::DarkRole::Background, viewportBg.mColor);
++    }
+   }
+   auto pageBg = viewportBg;
+   nsCanvasFrame* docElementCb =
+@@ -5706,6 +5731,7 @@
+     // canvas background. Compute the doc element containing block background
+     // too.
+     MOZ_ASSERT(mPresContext->IsRootPaginatedDocument());
++    gfx::AutoStealthDarkScope suppress(nullptr);
+     pageBg = ComputeSingleCanvasBackground(docElementCb);
+   }
+   return {viewportBg, pageBg};
+diff --git a/layout/base/nsPresContext.cpp b/layout/base/nsPresContext.cpp
+--- a/layout/base/nsPresContext.cpp
++++ b/layout/base/nsPresContext.cpp
+@@ -64,6 +64,7 @@
+ #include "mozilla/dom/PerformanceMainThread.h"
+ #include "mozilla/dom/PerformancePaintTiming.h"
+ #include "mozilla/dom/PerformanceTiming.h"
++#include "mozilla/gfx/StealthDarkFilter.h"
+ #include "mozilla/glean/LayoutMetrics.h"
+ #include "mozilla/layers/APZThreadUtils.h"
+ #include "nsAnimationManager.h"
+@@ -873,11 +874,13 @@
+ 
+ void nsPresContext::SetColorSchemeOverride(
+     PrefersColorSchemeOverride aOverride) {
++  auto oldOverride = mOverriddenOrEmbedderColorScheme;
+   auto oldScheme = mDocument->PreferredColorScheme();
+ 
+   mOverriddenOrEmbedderColorScheme = aOverride;
+ 
+-  if (mDocument->PreferredColorScheme() != oldScheme) {
++  if (mDocument->PreferredColorScheme() != oldScheme ||
++      mOverriddenOrEmbedderColorScheme != oldOverride) {
+     MediaFeatureValuesChanged(
+         MediaFeatureChange::ForPreferredColorSchemeOrForcedColorsChange(),
+         MediaFeatureChangePropagation::JustThisDocument);
+@@ -904,7 +907,36 @@
+   mDocument->Timeline()->PostUpdateForAllAnimations();
+ }
+ 
+-void nsPresContext::RecomputeBrowsingContextDependentData() {
++const gfx::StealthDarkFilter* nsPresContext::GetActiveStealthDarkFilter() const {
++  if (!mStealthDarkFilter || !mStealthDarkFilter->IsActive() ||
++      IsPrintingOrPrintPreview() || !IsDynamic() || !mDocument || IsChrome() ||
++      ForcedColors() != StyleForcedColors::None || mDocument->IsResourceDoc() ||
++      mDocument->IsBeingUsedAsImage()) {
++    return nullptr;
++  }
++  return mStealthDarkFilter.get();
++}
++
++void nsPresContext::UpdateStealthDarkAutoSkip(nscolor aRawCanvasBg,
++                                              bool aCssSpecified) {
++  if (!mStealthDarkFilter || !mStealthDarkFilter->IsConfigured()) {
++    return;
++  }
++  const bool skip = mStealthDarkFilter->AutoSkipDark() && aCssSpecified &&
++                    gfx::StealthDarkFilter::IsAlreadyDark(aRawCanvasBg);
++  if (skip != mStealthDarkFilter->IsAutoSkipped()) {
++    mStealthDarkFilter->SetAutoSkipped(skip);
++    if (mPresShell) {
++      InvalidatePaintedLayers();
++      if (nsIFrame* rootFrame = mPresShell->GetRootFrame()) {
++        rootFrame->SchedulePaint();
++      }
++    }
++  }
++}
++
++void nsPresContext::RecomputeBrowsingContextDependentData(
++    bool aStealthDarkConfigChanged) {
+   MOZ_ASSERT(mDocument);
+   dom::Document* doc = mDocument;
+   // Resource documents inherit all this state from their display document.
+@@ -941,6 +973,39 @@
+ 
+   UpdateForcedColors();
+ 
++  const nsCString& wire = top->GetStealthDarkConfig();
++  if (!wire.IsEmpty() || mStealthDarkFilter) {
++    gfx::StealthDarkFilter next;
++    const bool ok = !wire.IsEmpty() &&
++                    next.ParseWire(wire.BeginReading(), wire.Length());
++    const auto* current = mStealthDarkFilter.get();
++    const bool configured = current && current->IsConfigured();
++    if (ok != configured ||
++        (ok && (aStealthDarkConfigChanged ||
++                next.Revision() != current->Revision() ||
++                next.Mode() != current->Mode() ||
++                next.AutoSkipDark() != current->AutoSkipDark() ||
++                next.BaseBgColor() != current->BaseBgColor() ||
++                next.ImageBrightness() != current->ImageBrightness()))) {
++      // Display-list scopes may still hold this address.
++      if (!mStealthDarkFilter) {
++        mStealthDarkFilter = MakeUnique<gfx::StealthDarkFilter>();
++      }
++      if (ok) {
++        *mStealthDarkFilter = std::move(next);
++      } else {
++        mStealthDarkFilter->Reset();
++      }
++      if (mPresShell) {
++        mPresShell->UpdateCanvasBackground();
++        InvalidatePaintedLayers();
++        if (nsIFrame* rootFrame = mPresShell->GetRootFrame()) {
++          rootFrame->SchedulePaint();
++        }
++      }
++    }
++  }
++
+   SetInRDMPane(top->GetInRDMPane());
+ 
+   if (doc == mDocument) {
+@@ -957,9 +1022,10 @@
+   UpdateAnimationsPlayBackRateMultiplier(
+       top->AnimationsPlayBackRateMultiplier());
+ 
+-  mDocument->EnumerateExternalResources([](dom::Document& aSubResource) {
++  mDocument->EnumerateExternalResources([&](dom::Document& aSubResource) {
+     if (nsPresContext* subResourcePc = aSubResource.GetPresContext()) {
+-      subResourcePc->RecomputeBrowsingContextDependentData();
++      subResourcePc->RecomputeBrowsingContextDependentData(
++          aStealthDarkConfigChanged);
+     }
+     return CallState::Continue;
+   });
+diff --git a/layout/base/nsPresContext.h b/layout/base/nsPresContext.h
+--- a/layout/base/nsPresContext.h
++++ b/layout/base/nsPresContext.h
+@@ -97,6 +97,7 @@
+ }  // namespace dom
+ namespace gfx {
+ class FontPaletteValueSet;
++class StealthDarkFilter;
+ }  // namespace gfx
+ }  // namespace mozilla
+ 
+@@ -586,7 +587,11 @@
+    * Recomputes the data dependent on the browsing context, like zoom and text
+    * zoom.
+    */
+-  void RecomputeBrowsingContextDependentData();
++  void RecomputeBrowsingContextDependentData(
++      bool aStealthDarkConfigChanged = false);
++
++  const mozilla::gfx::StealthDarkFilter* GetActiveStealthDarkFilter() const;
++  void UpdateStealthDarkAutoSkip(nscolor aRawCanvasBg, bool aCssSpecified);
+ 
+   /**
+    * Sets the effective color scheme override, and invalidate stuff as needed.
+@@ -1253,6 +1258,7 @@
+   mozilla::UniquePtr<gfxTextPerfMetrics> mTextPerf;
+ 
+   mozilla::UniquePtr<gfxMissingFontRecorder> mMissingFonts;
++  mozilla::UniquePtr<mozilla::gfx::StealthDarkFilter> mStealthDarkFilter;
+ 
+   nsRect mVisibleArea;
+   // This value is used to resolve viewport units.
+diff --git a/layout/generic/nsImageFrame.cpp b/layout/generic/nsImageFrame.cpp
+--- a/layout/generic/nsImageFrame.cpp
++++ b/layout/generic/nsImageFrame.cpp
+@@ -37,6 +37,7 @@
+ #include "mozilla/gfx/2D.h"
+ #include "mozilla/gfx/Helpers.h"
+ #include "mozilla/gfx/PathHelpers.h"
++#include "mozilla/gfx/StealthDarkFilter.h"
+ #include "mozilla/image/WebRenderImageProvider.h"
+ #include "mozilla/intl/BidiEmbeddingLevel.h"
+ #include "mozilla/layers/RenderRootStateManager.h"
+@@ -2536,6 +2537,7 @@
+           // avoid redrawing.
+           drawResult = ImgDrawResult::WRONG_SIZE;
+           provider = std::move(prevProvider);
++          image = prevImage;
+           flags = prevFlags;
+           break;
+         }
+@@ -2558,11 +2560,18 @@
+     frame->mPrevImage = frame->mImage;
+   }
+ 
+-  // If the image provider is null, we don't want to fallback. Any other
+-  // failure will be due to resource constraints and fallback is unlikely to
+-  // help us. Hence we can ignore the return value from PushImage.
+-  aManager->CommandBuilder().PushImageProvider(
++  // Only dim an image that was emitted. A missing provider or resource
++  // allocation failure still doesn't warrant fallback.
++  const bool pushed = aManager->CommandBuilder().PushImageProvider(
+       this, provider, drawResult, aBuilder, aResources, destRect, destRect);
++  if (const auto* stealth = mFrame->PresContext()->GetActiveStealthDarkFilter();
++      pushed && stealth && stealth->ImageBrightness() < 100 &&
++      image->WillDrawOpaqueNow()) {
++    const auto wrDest = wr::ToLayoutRect(destRect);
++    aBuilder.PushRect(wrDest, wrDest, !BackfaceIsHidden(), false, false,
++                      wr::ColorF{0.0f, 0.0f, 0.0f,
++                                 (100 - stealth->ImageBrightness()) / 100.0f});
++  }
+   return true;
+ }
+ 
+diff --git a/layout/painting/nsCSSRendering.cpp b/layout/painting/nsCSSRendering.cpp
+--- a/layout/painting/nsCSSRendering.cpp
++++ b/layout/painting/nsCSSRendering.cpp
+@@ -34,6 +34,7 @@
+ #include "mozilla/gfx/Helpers.h"
+ #include "mozilla/gfx/Logging.h"
+ #include "mozilla/gfx/PathHelpers.h"
++#include "mozilla/gfx/StealthDarkFilter.h"
+ #include "nsBlockFrame.h"
+ #include "nsCSSColorUtils.h"
+ #include "nsCSSFrameConstructor.h"
+@@ -606,7 +607,7 @@
+   // Don't check RelevantLinkVisited here, since we want to take the
+   // same amount of time whether or not it's true.
+   const ComputedStyle* styleIfVisited = aStyle.GetStyleIfVisited();
+-  if (MOZ_LIKELY(!styleIfVisited)) {
++  if (MOZ_LIKELY(!styleIfVisited && !gfx::StealthDarkFilter::Current())) {
+     return result;
+   }
+ 
+@@ -1358,6 +1359,14 @@
+                                               float aOpacity) {
+   // Get the shadow color; if not specified, use the foreground color
+-  nscolor shadowColor = aShadow.color.CalcColor(aFrame);
++  const auto* stealth = gfx::StealthDarkFilter::Current();
++  nscolor shadowColor;
++  {
++    gfx::AutoStealthDarkScope suppress(nullptr);
++    shadowColor = aShadow.color.CalcColor(aFrame);
++  }
++  if (stealth) {
++    shadowColor = stealth->MapColor(gfx::DarkRole::Shadow, shadowColor);
++  }
+   sRGBColor color = sRGBColor::FromABGR(shadowColor);
+   color.a *= aOpacity;
+   return color;
+diff --git a/layout/painting/nsCSSRenderingGradients.cpp b/layout/painting/nsCSSRenderingGradients.cpp
+--- a/layout/painting/nsCSSRenderingGradients.cpp
++++ b/layout/painting/nsCSSRenderingGradients.cpp
+@@ -19,6 +19,7 @@
+ #include "mozilla/StaticPrefs_layout.h"
+ #include "mozilla/gfx/2D.h"
+ #include "mozilla/gfx/Helpers.h"
++#include "mozilla/gfx/StealthDarkFilter.h"
+ #include "mozilla/layers/StackingContextHelper.h"
+ #include "mozilla/layers/WebRenderLayerManager.h"
+ #include "mozilla/webrender/WebRenderAPI.h"
+@@ -700,6 +701,14 @@
+   nsTArray<ColorStop> stops =
+       ComputeColorStops(aComputedStyle, aGradient, lineLength);
+ 
++  if (const auto* stealth = gfx::StealthDarkFilter::Current()) {
++    for (auto& stop : stops) {
++      if (!stop.mIsMidpoint) {
++        stop.mColor = StyleAbsoluteColor::FromColor(
++            stealth->MapColor(gfx::DarkRole::Background, stop.mColor.ToColor()));
++      }
++    }
++  }
+   ResolveMidpoints(stops);
+ 
+   nsCSSGradientRenderer renderer;
+diff --git a/layout/painting/nsDisplayList.cpp b/layout/painting/nsDisplayList.cpp
+--- a/layout/painting/nsDisplayList.cpp
++++ b/layout/painting/nsDisplayList.cpp
+@@ -71,6 +71,7 @@
+ #include "mozilla/gfx/2D.h"
+ #include "mozilla/gfx/Logging.h"
+ #include "mozilla/gfx/PathHelpers.h"
++#include "mozilla/gfx/StealthDarkFilter.h"
+ #include "mozilla/gfx/gfxVars.h"
+ #include "mozilla/glean/GfxMetrics.h"
+ #include "mozilla/layers/AnimationHelper.h"
+@@ -1126,6 +1127,10 @@
+                "All OOF data should have been removed");
+   NS_ASSERTION(mPresShellStates.Length() == 0,
+                "All presshells should have been exited");
++  if (!mPresShellStates.IsEmpty()) {
++    gfx::StealthDarkFilter::SwapCurrent(
++        mPresShellStates[0].mPrevStealthDarkFilter);
++  }
+ 
+   DisplayItemClipChain* c = mFirstClipChainToDestroy;
+   while (c) {
+@@ -1225,6 +1230,8 @@
+   if (!IsForEventDelivery()) {
+     state->mPresShell->UpdateCanvasBackground();
+   }
++  state->mPrevStealthDarkFilter = gfx::StealthDarkFilter::SwapCurrent(
++      aReferenceFrame->PresContext()->GetActiveStealthDarkFilter());
+ 
+   bool buildCaret = mBuildCaret;
+   if (mIgnoreSuppression || !state->mPresShell->IsPaintingSuppressed()) {
+@@ -1384,6 +1391,8 @@
+   }
+ 
+   ResetMarkedFramesForDisplayList(aReferenceFrame);
++  gfx::StealthDarkFilter::SwapCurrent(
++      CurrentPresShellState()->mPrevStealthDarkFilter);
+   mPresShellStates.RemoveLastElement();
+ 
+   if (!mPresShellStates.IsEmpty()) {
+@@ -2221,6 +2230,8 @@
+     }
+     aCtx->NewPath();
+ 
++    gfx::AutoStealthDarkScope darkScope(
++        item->Frame()->PresContext()->GetActiveStealthDarkFilter());
+     item->Paint(aBuilder, aCtx);
+ 
+     if (currentClip.HasClip()) {
+@@ -4536,6 +4547,23 @@
+   return !nsCSSRendering::HasBoxShadowNativeTheme(mFrame, hasBorderRadius);
+ }
+ 
++static gfx::sRGBColor WebRenderBoxShadowColor(const StyleBoxShadow& aShadow,
++                                              nsIFrame* aFrame, float aOpacity) {
++  const auto* stealth = gfx::StealthDarkFilter::Current();
++  const nscoord spread = aShadow.spread.ToAppUnits();
++  if (stealth && aShadow.base.blur.ToAppUnits() == 0 && spread > 0 &&
++      spread <= AppUnitsPerCSSPixel() * 4) {
++    // Treat narrow, unblurred rings as borders and apply opacity only once.
++    gfx::AutoStealthDarkScope suppress(nullptr);
++    const nscolor raw = aShadow.base.color.CalcColor(aFrame);
++    auto color = gfx::sRGBColor::FromABGR(
++        stealth->MapColor(gfx::DarkRole::Border, raw));
++    color.a *= aOpacity;
++    return color;
++  }
++  return nsCSSRendering::GetShadowColor(aShadow.base, aFrame, aOpacity);
++}
++
+ bool nsDisplayBoxShadowOuter::CreateWebRenderCommands(
+     wr::DisplayListBuilder& aBuilder, wr::IpcResourceUpdateQueue& aResources,
+     const StackingContextHelper& aSc, RenderRootStateManager* aManager,
+@@ -4611,8 +4639,8 @@
+ 
+     float blurRadius =
+         float(shadow.base.blur.ToAppUnits()) / float(appUnitsPerDevPixel);
+-    gfx::sRGBColor shadowColor = nsCSSRendering::GetShadowColor(
+-        shadow.base, mFrame, aBuilder.GetInheritedOpacity());
++    gfx::sRGBColor shadowColor = WebRenderBoxShadowColor(
++        shadow, mFrame, aBuilder.GetInheritedOpacity());
+ 
+     // We don't move the shadow rect here since WR does it for us
+     // Now translate everything to device pixels.
+@@ -4737,8 +4765,7 @@
+     LayoutDeviceRect deviceBoxRect =
+         LayoutDeviceRect::FromAppUnits(shadowRect, appUnitsPerDevPixel);
+     wr::LayoutRect deviceClipRect = wr::ToLayoutRect(clipRect);
+-    sRGBColor shadowColor =
+-        nsCSSRendering::GetShadowColor(shadow.base, aFrame, 1.0);
++    sRGBColor shadowColor = WebRenderBoxShadowColor(shadow, aFrame, 1.0);
+ 
+     LayoutDevicePoint shadowOffset = LayoutDevicePoint::FromAppUnits(
+         nsPoint(shadow.base.horizontal.ToAppUnits(),
+diff --git a/layout/painting/nsDisplayList.h b/layout/painting/nsDisplayList.h
+--- a/layout/painting/nsDisplayList.h
++++ b/layout/painting/nsDisplayList.h
+@@ -74,6 +74,10 @@
+ class PresShell;
+ class ScrollContainerFrame;
+ class StickyScrollContainer;
++
++namespace gfx {
++class StealthDarkFilter;
++}  // namespace gfx
+ 
+ namespace layers {
+ struct FrameMetrics;
+@@ -1777,6 +1781,7 @@
+ 
+   struct PresShellState {
+     PresShell* mPresShell;
++    const mozilla::gfx::StealthDarkFilter* mPrevStealthDarkFilter = nullptr;
+ #ifdef DEBUG
+     Maybe<nsAutoLayoutPhase> mAutoLayoutPhase;
+ #endif
+diff --git a/layout/style/ComputedStyle.cpp b/layout/style/ComputedStyle.cpp
+--- a/layout/style/ComputedStyle.cpp
++++ b/layout/style/ComputedStyle.cpp
+@@ -12,6 +12,7 @@
+ #include "mozilla/Maybe.h"
+ #include "mozilla/ProfilerLabels.h"
+ #include "mozilla/ToString.h"
++#include "mozilla/gfx/StealthDarkFilter.h"
+ #include "nsCOMPtr.h"
+ #include "nsCSSVisitedDependentPropList.h"
+ #include "nsCoord.h"
+@@ -311,6 +312,38 @@
+              : NS_RGBA(0, 0, 0, 0);
+ }
+ 
++static constexpr gfx::DarkRole StealthDarkRoleFor(const nsStyleBackground*) {
++  return gfx::DarkRole::Background;
++}
++
++static constexpr gfx::DarkRole StealthDarkRoleFor(const nsStyleBorder*) {
++  return gfx::DarkRole::Border;
++}
++
++static constexpr gfx::DarkRole StealthDarkRoleFor(const nsStyleOutline*) {
++  return gfx::DarkRole::Border;
++}
++
++static constexpr gfx::DarkRole StealthDarkRoleFor(const nsStyleColumn*) {
++  return gfx::DarkRole::Border;
++}
++
++static constexpr gfx::DarkRole StealthDarkRoleFor(const nsStyleText*) {
++  return gfx::DarkRole::Text;
++}
++
++static constexpr gfx::DarkRole StealthDarkRoleFor(const nsStyleTextReset*) {
++  return gfx::DarkRole::Text;
++}
++
++static constexpr gfx::DarkRole StealthDarkRoleFor(const nsStyleUI*) {
++  return gfx::DarkRole::Text;
++}
++
++static constexpr gfx::DarkRole StealthDarkRoleFor(const nsStyleSVG*) {
++  return gfx::DarkRole::Svg;
++}
++
+ #define STYLE_FIELD(struct_, field_) aField == &struct_::field_ ||
+ #define GENERATE_VISITED_COLOR_TEMPLATE(name_, fields_)                        \
+   template <>                                                                  \
+@@ -320,10 +353,14 @@
+     MOZ_ASSERT(MOZ_FOR_EACH(STYLE_FIELD, (nsStyle##name_, ), fields_) false,   \
+                "Getting visited-dependent color for a field in nsStyle" #name_ \
+                " which is not listed in nsCSSVisitedDependentPropList.h");     \
+-    return GetVisitedDependentColorInternal(                                   \
++    nscolor color = GetVisitedDependentColorInternal(                          \
+         *this, [aField](const ComputedStyle& aStyle) {                         \
+           return ExtractColor(aStyle, aStyle.Style##name_()->*aField);         \
+         });                                                                    \
++    if (const auto* stealth = gfx::StealthDarkFilter::Current()) {             \
++      return stealth->MapColor(StealthDarkRoleFor(Style##name_()), color);     \
++    }                                                                          \
++    return color;                                                              \
+   }
+ FOR_EACH_VISITED_DEPENDENT_STYLE_STRUCT(GENERATE_VISITED_COLOR_TEMPLATE)
+ #undef GENERATE_VISITED_COLOR_TEMPLATE
+diff --git a/layout/svg/SVGIntegrationUtils.cpp b/layout/svg/SVGIntegrationUtils.cpp
+--- a/layout/svg/SVGIntegrationUtils.cpp
++++ b/layout/svg/SVGIntegrationUtils.cpp
+@@ -18,6 +18,7 @@
+ #include "mozilla/StaticPrefs_layers.h"
+ #include "mozilla/dom/SVGElement.h"
+ #include "mozilla/gfx/Point.h"
++#include "mozilla/gfx/StealthDarkFilter.h"
+ #include "nsCSSRendering.h"
+ #include "nsDisplayList.h"
+ #include "nsLayoutUtils.h"
+@@ -613,6 +614,7 @@
+ 
+ bool SVGIntegrationUtils::PaintMask(const PaintFramesParams& aParams,
+                                     bool& aOutIsMaskComplete) {
++  gfx::AutoStealthDarkScope suppressMask(nullptr);
+   aOutIsMaskComplete = true;
+ 
+   SVGUtils::MaskUsage maskUsage =
+@@ -770,6 +772,7 @@
+   /* Check if we need to do additional operations on this child's
+    * rendering, which necessitates rendering into another surface. */
+   if (maskUsage.ShouldGenerateMask()) {
++    gfx::AutoStealthDarkScope suppressMask(nullptr);
+     gfxContextMatrixAutoSaveRestore matSR;
+ 
+     RefPtr<SourceSurface> maskSurface;
+diff --git a/layout/svg/SVGUtils.cpp b/layout/svg/SVGUtils.cpp
+--- a/layout/svg/SVGUtils.cpp
++++ b/layout/svg/SVGUtils.cpp
+@@ -42,6 +42,7 @@
+ #include "mozilla/dom/SVGViewportElement.h"
+ #include "mozilla/gfx/2D.h"
+ #include "mozilla/gfx/PatternHelpers.h"
++#include "mozilla/gfx/StealthDarkFilter.h"
+ #include "nsCSSFrameConstructor.h"
+ #include "nsDisplayList.h"
+ #include "nsFrameList.h"
+@@ -1275,8 +1276,12 @@
+   // On failure, use the fallback colour in case we have an
+   // objectBoundingBox where the width or height of the object is zero.
+   // See http://www.w3.org/TR/SVG11/coords.html#ObjectBoundingBox
+-  sRGBColor color(sRGBColor::FromABGR(GetFallbackOrPaintColor(
+-      *aFrame->Style(), &nsStyleSVG::mFill, NS_RGB(0, 0, 0))));
++  nscolor raw = GetFallbackOrPaintColor(
++      *aFrame->Style(), &nsStyleSVG::mFill, NS_RGB(0, 0, 0));
++  if (const auto* stealth = gfx::StealthDarkFilter::Current()) {
++    raw = stealth->MapColor(gfx::DarkRole::Svg, raw);
++  }
++  sRGBColor color = sRGBColor::FromABGR(raw);
+   color.a *= fillOpacity;
+   aOutPattern->InitColorPattern(ToDeviceColor(color));
+ }
+@@ -1342,8 +1347,12 @@
+   // On failure, use the fallback colour in case we have an
+   // objectBoundingBox where the width or height of the object is zero.
+   // See http://www.w3.org/TR/SVG11/coords.html#ObjectBoundingBox
+-  sRGBColor color(sRGBColor::FromABGR(GetFallbackOrPaintColor(
+-      *aFrame->Style(), &nsStyleSVG::mStroke, NS_RGBA(0, 0, 0, 0))));
++  nscolor raw = GetFallbackOrPaintColor(
++      *aFrame->Style(), &nsStyleSVG::mStroke, NS_RGBA(0, 0, 0, 0));
++  if (const auto* stealth = gfx::StealthDarkFilter::Current()) {
++    raw = stealth->MapColor(gfx::DarkRole::Svg, raw);
++  }
++  sRGBColor color = sRGBColor::FromABGR(raw);
+   color.a *= strokeOpacity;
+   aOutPattern->InitColorPattern(ToDeviceColor(color));
+ }
+diff --git a/widget/ThemeColors.cpp b/widget/ThemeColors.cpp
+--- a/widget/ThemeColors.cpp
++++ b/widget/ThemeColors.cpp
+@@ -9,6 +9,7 @@
+ #include "mozilla/StaticPrefs_widget.h"
+ #include "ThemeDrawing.h"
+ #include "nsNativeTheme.h"
++#include "nsPresContext.h"
+ 
+ using namespace mozilla::gfx;
+ 
+@@ -197,6 +198,9 @@
+   if (aInfo.mMustUseLightSystemColors) {
+     return ColorScheme::Light;
+   }
++  if (aFrame && aFrame->PresContext()->GetActiveStealthDarkFilter()) {
++    return ColorScheme::Dark;
++  }
+   if (!nsNativeTheme::IsWidgetScrollbarPart(aAppearance)) {
+     return LookAndFeel::ColorSchemeForFrame(aFrame);
+   }

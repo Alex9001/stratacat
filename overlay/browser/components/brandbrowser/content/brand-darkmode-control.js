@@ -163,6 +163,9 @@ var BrandDarkModeControl = class {
     this.hostname.id = "brandbrowser-darkmode-host";
     this.brand = darkModeNode(header, "span");
     this.brand.className = "brand-darkmode-pill";
+    this.privacyStatus = darkModeNode(body, "p");
+    this.privacyStatus.id = "brandbrowser-darkmode-privacy-status";
+    this.privacyStatus.setAttribute("role", "status");
     const enabledLabel = darkModeNode(body, "label");
     this.enabled = darkModeNode(enabledLabel, "input");
     this.enabled.type = "checkbox";
@@ -230,11 +233,20 @@ var BrandDarkModeControl = class {
       this.brand.hidden = !brand;
       this.brand.textContent = brand?.name ?? "";
       const config = this.draft?.target === this.target ? this.draft.config : state.config;
+      this.renderPrivacyStatus(state.rfpActive, config.mode);
       this.enabled.checked = config.mode !== "off";
       this.reset.disabled = !state.hasSiteRule && this.draft?.target !== this.target;
       this.renderFields(config);
     }
     return state;
+  }
+
+  renderPrivacyStatus(rfpActive, mode) {
+    this.privacyStatus.hidden = !rfpActive;
+    if (rfpActive) {
+      const status = mode === "native" ? "native" : mode === "off" ? "off" : "stealth";
+      this.controller.document.l10n.setAttributes(this.privacyStatus, "brandbrowser-darkmode-status-" + status);
+    }
   }
 
   matchesTarget(target, browser, state) {
@@ -296,6 +308,7 @@ var BrandDarkModeControl = class {
     const base = this.draft?.target === target ? this.draft.config : state.config;
     const config = { ...base, ...patch };
     this.draft = this.pending = { target, config };
+    this.renderPrivacyStatus(state.rfpActive, config.mode);
     this.enabled.checked = config.mode !== "off";
     this.reset.disabled = false;
     this.renderFields(config);

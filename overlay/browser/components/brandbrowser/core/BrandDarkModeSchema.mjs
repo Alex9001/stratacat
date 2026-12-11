@@ -1,3 +1,5 @@
+export const STEALTH_UNDER_RFP_PREF = "stratacat.darkMode.stealthUnderRfp";
+
 export const DARK_MODES = Object.freeze(["off", "native", "dynamic", "filter"]);
 
 export const DARK_SURFACE_PRESETS = Object.freeze({
@@ -72,6 +74,19 @@ export function normalizeDarkConfig(raw, fallback = DEFAULT_DARK_CONFIG) {
   config.autoSkipDark = typeof raw?.autoSkipDark === "boolean" ? raw.autoSkipDark
     : typeof fallback?.autoSkipDark === "boolean" ? fallback.autoSkipDark : DEFAULT_DARK_CONFIG.autoSkipDark;
   return config;
+}
+
+export function serializeStealthDarkConfig(config, revision = 1) {
+  if (config?.mode !== "dynamic" && config?.mode !== "filter") {
+    return "";
+  }
+  const normalized = normalizeDarkConfig(config);
+  return "v1:" + [
+    normalized.mode === "dynamic" ? 1 : 2, Number(normalized.autoSkipDark),
+    normalized.bgHex.slice(1), normalized.fgHex.slice(1),
+    normalized.brightness, normalized.contrast, normalized.sepia, normalized.grayscale,
+    normalized.imageBrightness, revision >>> 0,
+  ].join(",");
 }
 
 export function canonicalizeSiteKey(input) {

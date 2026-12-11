@@ -38,6 +38,7 @@ function darkModeFixture() {
     response.write(`
       :root { --color-primary-white: #fff; }
       body { background-color: var(--color-primary-white); color: #25252a; }
+      #external { position: fixed; left: 8px; top: 8px; width: 32px; height: 24px; margin: 0; overflow: hidden; text-indent: 50px; }
       #read { background-color: #171923; color: var(--color-primary-white); }
       #native { background-color: white; }
       @media (prefers-color-scheme: dark) { #native { background-color: #202020; } }
@@ -91,6 +92,20 @@ function readDarkModePage(browser) {
   });
 }
 
+async function darkModePixels(browser) {
+  const bitmap = await browser.browsingContext.currentWindowGlobal.drawSnapshot(
+    new DOMRect(0, 0, 48, 32), 1, "white",
+  );
+  try {
+    const ctx = new OffscreenCanvas(48, 32).getContext("2d");
+    ctx.drawImage(bitmap, 0, 0);
+    const pixel = (x, y) => Math.max(...ctx.getImageData(x, y, 1, 1).data.slice(0, 3));
+    return { body: pixel(2, 2), external: pixel(10, 10) };
+  } finally {
+    bitmap.close();
+  }
+}
+
 async function openDarkModePanel() {
   const panel = document.getElementById("brandbrowser-darkmode-panel");
   const shown = BrowserTestUtils.waitForEvent(panel, "popupshown");
@@ -107,6 +122,7 @@ async function closeDarkModePanel(panel) {
 
 add_task(async function test_dark_mode_urlbar_and_settings() {
   await SpecialPowers.pushPrefEnv({ set: [
+    ["layout.css.prefers-color-scheme.content-override", 1],
     ["stratacat.darkMode.defaultConfig", JSON.stringify(DEFAULT_DARK_CONFIG)],
   ] });
   const { page, otherPage } = darkModeFixture();
@@ -131,6 +147,7 @@ add_task(async function test_dark_mode_urlbar_and_settings() {
   ok(!initial.scriptRan, "Strict CSP blocks inline scripts");
   ok(!initial.prefersDark, "RFP masks Website appearance on the unforced site");
 
+  Assert.deepEqual(await darkModePixels(browser), { body: 255, external: 238 }, "Fixture paints light");
   const box = document.getElementById("brandbrowser-darkmode-box");
   const toggle = document.getElementById("brandbrowser-darkmode-toggle");
   const pageActions = document.getElementById("page-action-buttons");
@@ -144,18 +161,20 @@ add_task(async function test_dark_mode_urlbar_and_settings() {
   EventUtils.synthesizeMouseAtCenter(toggle, {});
   const isDark = channels => Math.max(...channels) < 100;
   await BrowserTestUtils.waitForCondition(async () => {
-    const current = await readDarkModePage(browser);
-    return isDark(current.background) && isDark(current.externalBackground);
+    const pixels = await darkModePixels(browser);
+    return pixels.body < 100 && pixels.external < 100;
   }, "One click darkens both the reused CSS background token and the cross-origin sheet");
   const dark = await readDarkModePage(browser);
   is(toggle.getAttribute("active"), "true", "The split control shows Dark Mode as active");
   ok(browser.hasAttribute("stratacat-forcedark"), "The active browser is marked as forced");
-  ok(dark.prefersDark, "The forced site reports a dark color scheme with RFP still enabled");
+  ok(!dark.prefersDark, "Dynamic mode retains RFP's light preference");
+  is(dark.filter, "none", "Dynamic mode leaves the root filter alone");
+  Assert.deepEqual(dark.background, initial.background);
+  Assert.deepEqual(dark.externalBackground, initial.externalBackground);
   ok(isDark(dark.buttonBackground) && Math.min(...dark.buttonText) >= 200,
     "The shared white token remains legible white text on the dark button");
   Assert.deepEqual(dark.photo, initial.photo, "Dark Mode preserves the decoded photo and its source");
-  ok(dark.photoFilter === "none" || /^brightness\([^)]+\)$/.test(dark.photoFilter),
-    "Dynamic mode can dim the photo without inverting its colors");
+  is(dark.photoFilter, "none", "Photo dimming is invisible to CSSOM");
   ok(!dark.scriptRan, "Applying the dark style leaves CSP in force");
 
   const reload = async () => {
@@ -165,7 +184,7 @@ add_task(async function test_dark_mode_urlbar_and_settings() {
   };
   await reload();
   await BrowserTestUtils.waitForCondition(async () =>
-    isDark((await readDarkModePage(browser)).background), "Dark Mode is remembered after reload");
+    (await darkModePixels(browser)).body < 100, "Dark Mode is remembered after reload");
 
   let panel = await openDarkModePanel();
   is(panel.getAttribute("type"), "arrow", "The chevron opens an arrow panel");
@@ -180,15 +199,14 @@ add_task(async function test_dark_mode_urlbar_and_settings() {
   ok(!panel.querySelector('[name="autoSkipDark"]').checked, "One-click forcing bypasses auto-skip");
 
   const beforeEdit = await readDarkModePage(browser);
+  const beforePixels = await darkModePixels(browser);
   const brightness = panel.querySelector('[name="brightness"]');
   brightness.value = 65;
   brightness.dispatchEvent(new Event("input", { bubbles: true }));
   is(document.l10n.getAttributes(brightness.closest(".brand-darkmode-slider").lastElementChild).args.value,
     0.65, "The numeric slider readout updates on input");
-  await BrowserTestUtils.waitForCondition(async () => {
-    const current = await readDarkModePage(browser);
-    return String(current.background) !== String(beforeEdit.background);
-  }, "Dragging the slider updates the live rendered background");
+  await BrowserTestUtils.waitForCondition(async () =>
+    (await darkModePixels(browser)).body < beforePixels.body, "Dragging the slider updates the live rendered background");
   is((await readDarkModePage(browser)).timeOrigin, beforeEdit.timeOrigin, "Live tuning leaves the same document loaded");
   const remembered = async () => (await service.listBrandSites(a.uuid)).find(site => site.siteKey === "localhost");
   await BrowserTestUtils.waitForCondition(async () => (await remembered())?.config.brightness === 65,
@@ -204,9 +222,13 @@ add_task(async function test_dark_mode_urlbar_and_settings() {
 
   panel.querySelector('button[data-mode="filter"]').click();
   await BrowserTestUtils.waitForCondition(async () =>
-    (await readDarkModePage(browser)).filter.includes("invert("), "Filter mode inverts the page");
+    browser.browsingContext.stealthDarkConfig.startsWith("v1:2,") &&
+    (await darkModePixels(browser)).body === 0, "Filter mode paints white as black");
   const filtered = await readDarkModePage(browser);
-  ok(filtered.photoFilter.includes("invert("), "Filter mode counter-inverts the photo");
+  is(filtered.filter, "none", "Filter mode leaves the root CSS filter alone");
+  is(filtered.photoFilter, "none", "Filter mode leaves the photo CSS filter alone");
+  Assert.deepEqual(filtered.background, initial.background);
+  ok(!filtered.prefersDark, "Filter mode retains RFP's light preference");
 
   panel.querySelector('button[data-mode="native"]').click();
   await BrowserTestUtils.waitForCondition(async () => {
@@ -229,7 +251,7 @@ add_task(async function test_dark_mode_urlbar_and_settings() {
     !(await readDarkModePage(browser)).prefersDark, "Reset restores the inherited light appearance");
   await closeDarkModePanel(panel);
   EventUtils.synthesizeKey("D", { altKey: true, shiftKey: true });
-  await BrowserTestUtils.waitForCondition(async () => (await readDarkModePage(browser)).prefersDark,
+  await BrowserTestUtils.waitForCondition(async () => (await darkModePixels(browser)).body < 100,
     "Alt+Shift+D forces Dark Mode through the same site toggle");
 
   const unforcedTab = brandTab(a);
@@ -240,7 +262,8 @@ add_task(async function test_dark_mode_urlbar_and_settings() {
   gBrowser.selectedTab = tab;
   await loadDarkModePage(browser, otherPage);
   await BrowserTestUtils.waitForCondition(async () =>
-    !(await readDarkModePage(browser)).prefersDark && !browser.hasAttribute("stratacat-forcedark"),
+    !browser.browsingContext.stealthDarkConfig && !(await readDarkModePage(browser)).prefersDark &&
+    !browser.hasAttribute("stratacat-forcedark"),
   "Navigating away from a forced site clears the color scheme override and browser state");
   await loadDarkModePage(browser, page);
 
@@ -250,6 +273,7 @@ add_task(async function test_dark_mode_urlbar_and_settings() {
   await loadDarkModePage(tabB.linkedBrowser, page);
   Assert.deepEqual((await readDarkModePage(tabB.linkedBrowser)).background, initial.background,
     "Brand A's remembered site stays light in Brand B");
+  is((await darkModePixels(tabB.linkedBrowser)).body, 255, "The page paints light in Brand B");
   is(toggle.getAttribute("active"), "false", "Brand B does not inherit Brand A's remembered rule");
   await switchToBrand(a);
   gBrowser.selectedTab = tab;

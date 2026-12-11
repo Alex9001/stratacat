@@ -10,6 +10,7 @@ import {
   normalizeDarkConfig,
   canonicalizeSiteKey,
   resolveEffectiveDarkConfig,
+  serializeStealthDarkConfig,
   isDarkModeActive,
 } from "../../overlay/browser/components/brandbrowser/core/BrandDarkModeSchema.mjs";
 import {
@@ -82,6 +83,18 @@ test("dark config defaults, presets and persisted values normalize to the schema
   ), { ...DEFAULT_DARK_CONFIG, ...DARK_SURFACE_PRESETS.warm, mode: "native", surface: "warm",
     brightness: 61, contrast: 122, grayscale: 100, imageBrightness: 50, autoSkipDark: false });
   assert.deepEqual(normalizeDarkConfig(null, null), DEFAULT_DARK_CONFIG);
+});
+
+test("stealth configs serialize normalized paint parameters in wire order", () => {
+  for (const mode of ["off", "native", "unknown", undefined]) {
+    assert.equal(serializeStealthDarkConfig({ mode }), "");
+  }
+  assert.equal(serializeStealthDarkConfig({ mode: "dynamic", autoSkipDark: false }),
+    "v1:1,0,14171f,e8edf5,100,100,0,0,92,1");
+  assert.equal(serializeStealthDarkConfig({
+    mode: "filter", bgHex: "#ABC", fgHex: "#0F0", brightness: 160, contrast: 40,
+    sepia: 10.7, grayscale: -1, imageBrightness: 48,
+  }, 0xffffffff), "v1:2,1,aabbcc,00ff00,150,50,11,0,50,4294967295");
 });
 
 test("site keys use canonical HTTP(S) hostnames and discard other schemes", () => {

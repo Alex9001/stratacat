@@ -11,6 +11,7 @@ import { fileURLToPath } from "node:url";
 import { IMMUTABLE_LOCKS as locks } from "../core/BrandInvariantLocks.mjs";
 import { PRESET_IDS, PRIVACY_PRESETS } from "../core/BrandPrivacyPresets.mjs";
 import { ENDPOINT_KEYS, normalizeRefererOrigin } from "../core/BrandEndpointPolicy.mjs";
+import { STEALTH_UNDER_RFP_PREF } from "../core/BrandDarkModeSchema.mjs";
 import * as BrandSchema from "../core/BrandSchema.mjs";
 
 const CONTENT_DIR = path.dirname(fileURLToPath(import.meta.url));
@@ -4340,8 +4341,14 @@ test("Dark Mode settings expose RFP, inherit the latest profile default, and man
     ]],
     ["b", [{ siteKey: "news.example", config: darkModeConfig }]],
   ]);
+  const prefValues = new Map();
   let profileDefault = { ...darkModeConfig, mode: "off" };
   const { darkModeCard } = loadPreferencesCards({
+    STEALTH_UNDER_RFP_PREF,
+    Services: { prefs: {
+      getBoolPref: (name, fallback) => prefValues.get(name) ?? fallback,
+      setBoolPref: (name, value) => prefValues.set(name, value),
+    } },
     BrandCatalog: {
       getCachedBrandByContextId: id => id === brand.userContextId ? brand : null,
       setBrandPrivacy(uuid, patch) {
@@ -4373,6 +4380,13 @@ test("Dark Mode settings expose RFP, inherit the latest profile default, and man
   brand.privacy.resistFingerprinting = true;
   refresh();
   assert.equal(notice.hidden, false);
+  const stealth = doc.getElementById("brandbrowser-darkmode-stealth-under-rfp");
+  assert.equal(stealth.checked, true);
+  stealth.checked = false;
+  stealth.dispatchEvent("change");
+  assert.equal(prefValues.get(STEALTH_UNDER_RFP_PREF), false);
+  refresh();
+  assert.equal(stealth.checked, false);
   doc.getElementById("brandbrowser-darkmode-allow-dynamic-theme").click();
   await flushMicrotasks();
   assert.deepEqual(privacyWrites, [{ uuid: brand.uuid, patch: { allowDynamicTheme: true } }]);
@@ -4476,6 +4490,14 @@ test("Dark Mode saves a live edit on navigation and discards a live edit on rese
   control.panel.hidePopup = () => control.panel.dispatchEvent("popuphidden");
 
   control.openPanel();
+  assert.equal(control.privacyStatus.hidden, true);
+  state.rfpActive = true;
+  for (const [mode, status] of [["native", "native"], ["off", "off"], ["filter", "stealth"], ["dynamic", "stealth"]]) {
+    state.config = { ...darkModeConfig, mode };
+    notify();
+    assert.equal(control.privacyStatus.hidden, false);
+    assert.equal(control.privacyStatus.getAttribute("data-l10n-id"), "brandbrowser-darkmode-status-" + status);
+  }
   const slider = findElement(control.panel, node => node.name === "brightness");
   slider.valueAsNumber = 66;
   slider.dispatchEvent("input");

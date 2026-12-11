@@ -8,12 +8,20 @@ import {
   isDarkModeActive,
   normalizeDarkConfig,
   resolveEffectiveDarkConfig,
+  serializeStealthDarkConfig,
+  STEALTH_UNDER_RFP_PREF,
 } from "resource:///modules/brandbrowser/core/BrandDarkModeSchema.mjs";
 
 const PROFILE_PREF = "stratacat.darkMode.defaultConfig";
+const APPEARANCE_PREF = "layout.css.prefers-color-scheme.content-override";
+const OBSERVED_PREFS = [
+  PROFILE_PREF, STEALTH_UNDER_RFP_PREF, APPEARANCE_PREF,
+  "privacy.resistFingerprinting", "privacy.resistFingerprinting.pbmode",
+];
 const SHARED_DATA_KEY = "Stratacat:DarkMode";
 const OBSERVER_TOPICS = [
   DARK_RULES_CHANGED,
+  "brandbrowser-privacy-changed",
   "last-pb-context-exited",
   "browsing-context-discarded",
   "http-on-opening-request",
@@ -66,8 +74,11 @@ export const BrandDarkModeService = {
     if (!this._session) {
       this._session = {
         salt: hex(crypto.getRandomValues(new Uint8Array(16))),
+        rulesLoaded: false,
       };
-      Services.prefs.addObserver(PROFILE_PREF, this);
+      for (const pref of OBSERVED_PREFS) {
+        Services.prefs.addObserver(pref, this);
+      }
       for (const topic of OBSERVER_TOPICS) {
         Services.obs.addObserver(this, topic);
       }
@@ -84,12 +95,17 @@ export const BrandDarkModeService = {
     if (!this._session) {
       return;
     }
-    Services.prefs.removeObserver(PROFILE_PREF, this);
+    for (const pref of OBSERVED_PREFS) {
+      Services.prefs.removeObserver(pref, this);
+    }
     for (const topic of OBSERVER_TOPICS) {
       Services.obs.removeObserver(this, topic);
     }
     for (const window of this._windows) {
       this.detachWindow(window);
+    }
+    for (const id of this._activeTabs.keys()) {
+      this._setStealthDarkConfig(BrowsingContext.get(id), "");
     }
     for (const id of this._ownedOverrides) {
       const bc = BrowsingContext.get(id);
@@ -127,6 +143,7 @@ export const BrandDarkModeService = {
         const { brandDefaults, siteRules } = await BrandCatalog.getAllDarkRulesForSync();
         // A catalog notification can invalidate an in-flight snapshot.
         if (this._session === session && !this._refreshNeeded) {
+          session.rulesLoaded = true;
           this._catalogDefaults = brandDefaults;
           this._catalogSites = siteRules;
           this._hashSiteRules();
@@ -179,26 +196,34 @@ export const BrandDarkModeService = {
     if (BrandCatalog.isContextIdRetiredCached(userContextId)) {
       return resolveEffectiveDarkConfig({ profileDefault: DEFAULT_DARK_CONFIG });
     }
-    return resolveEffectiveDarkConfig({
+    const privacy = BrandCatalog.getCachedBrandByContextId(userContextId)?.privacy;
+    const rfpActive = privacy
+      ? privacy.resistFingerprinting && !privacy.allowDynamicTheme
+      : Services.prefs.getBoolPref("privacy.resistFingerprinting", false) ||
+        (isPrivate && Services.prefs.getBoolPref("privacy.resistFingerprinting.pbmode", false));
+    const resolved = resolveEffectiveDarkConfig({
       profileDefault: this.getProfileDefault(),
       brandDefault: this._catalogDefaults.get(userContextId),
       siteRule: (isPrivate ? this._privateSites : this._catalogSites)
         .get(userContextId)?.get(siteKey),
     });
+    const stealthAutoActive = Boolean(rfpActive && resolved.config.mode === "off" &&
+      !resolved.hasSiteRule && Services.prefs.getIntPref(APPEARANCE_PREF, -1) === 0 &&
+      Services.prefs.getBoolPref(STEALTH_UNDER_RFP_PREF, true));
+    if (stealthAutoActive) {
+      resolved.config = { ...resolved.config, mode: "dynamic", autoSkipDark: true };
+      resolved.source = "rfp-stealth";
+    }
+    return { ...resolved, rfpActive, stealthAutoActive };
   },
 
   getEffectiveConfigForBrowser(browser) {
     const bc = browser?.browsingContext;
     const uri = bc?.currentWindowGlobal?.documentURI ?? browser?.currentURI;
     const state = this._resolveForURI(bc, uri);
-    const privacy = BrandCatalog.getCachedBrand(state.brandUuid)?.privacy;
-    const rfpEnabled = privacy
-      ? privacy.resistFingerprinting && !privacy.allowDynamicTheme
-      : Services.prefs.getBoolPref("privacy.resistFingerprinting", false) ||
-        (state.isPrivate && Services.prefs.getBoolPref("privacy.resistFingerprinting.pbmode", false));
     return {
       ...state,
-      rfpMasksColorScheme: Boolean(rfpEnabled && bc?.prefersColorSchemeOverride === "none"),
+      rfpMasksColorScheme: Boolean(state.rfpActive && bc?.prefersColorSchemeOverride === "none"),
     };
   },
 
@@ -287,7 +312,6 @@ export const BrandDarkModeService = {
       return;
     }
     const normalized = normalizeDarkConfig(config, target.config);
-    const tabs = [];
     for (const other of this._browsers()) {
       const bc = other.browsingContext;
       if (!bc || this._navigations.has(bc.id)) {
@@ -297,13 +321,9 @@ export const BrandDarkModeService = {
       if (this._matchesSite(state, target)) {
         this._previews.set(bc.id, { ...target, config: normalized });
         this._updateTab(bc, state, normalized);
-        tabs.push(bc);
       }
     }
     this._publish();
-    for (const bc of tabs) {
-      this._sendToFrames(bc, "Preview", normalized);
-    }
     return normalized;
   },
 
@@ -366,6 +386,7 @@ export const BrandDarkModeService = {
 
   observe(subject, topic, data) {
     switch (topic) {
+      case "brandbrowser-privacy-changed":
       case "nsPref:changed":
         this._applyToOpenTabs();
         break;
@@ -402,7 +423,9 @@ export const BrandDarkModeService = {
     const brand = BrandCatalog.getCachedBrandByContextId(userContextId);
     const siteKey = canonicalizeSiteKey(uri?.spec);
     const retired = BrandCatalog.isContextIdRetiredCached(userContextId);
-    const applies = !retired && (siteKey || isFileURI(uri));
+    // An inherited native preference must not escape before the first catalog
+    // snapshot supplies this Brand's privacy settings and site exclusions.
+    const applies = this._session?.rulesLoaded && !retired && (siteKey || isFileURI(uri));
     return {
       siteKey,
       userContextId,
@@ -475,6 +498,7 @@ export const BrandDarkModeService = {
       if (tab.userContextId === userContextId) {
         this._activeTabs.delete(id);
         const bc = BrowsingContext.get(id);
+        this._setStealthDarkConfig(bc, "");
         if (bc) {
           this._setColorScheme(bc, false);
         }
@@ -526,7 +550,6 @@ export const BrandDarkModeService = {
   },
 
   _applyToOpenTabs() {
-    const updates = [];
     for (const browser of this._browsers()) {
       const bc = browser.browsingContext;
       if (!bc || bc.isDiscarded || bc.isInBFCache) {
@@ -539,14 +562,8 @@ export const BrandDarkModeService = {
       const preview = this._previews.get(bc.id);
       const config = preview?.config ?? state.config;
       this._updateTab(bc, state, config);
-      if (!pending && (state.siteKey || isFileURI(uri))) {
-        updates.push({ bc, config, preview });
-      }
     }
     this._publish();
-    for (const { bc, config, preview } of updates) {
-      this._sendToFrames(bc, preview ? "Preview" : isDarkModeActive(config) ? "Apply" : "Clear", config);
-    }
     for (const fn of this._listeners) {
       try {
         fn();
@@ -556,34 +573,21 @@ export const BrandDarkModeService = {
     }
   },
 
-  _sendToFrames(bc, action, config) {
-    const global = bc.currentWindowGlobal;
-    if (global) {
-      try {
-        global.getActor("BrandDarkMode").sendAsyncMessage(`BrandDarkMode:${action}`, {
-          revision: this._revision,
-          config,
-        });
-      } catch {
-        // A frame may be closing or have a URI outside the actor's matches.
-      }
-    }
-    for (const child of bc.children) {
-      this._sendToFrames(child, action, config);
-    }
-  },
-
   _updateTab(bc, state, config = state.config) {
     const active = isDarkModeActive(config);
-    this._setColorScheme(bc, active);
+    this._setColorScheme(bc, config.mode === "native" ||
+      (!state.rfpActive && config.mode === "dynamic" && config.autoSkipDark));
+    const previous = this._activeTabs.get(bc.id);
+    const unchanged = previous && Object.keys(config).every(key => previous.config[key] === config[key]);
+    const revision = unchanged ? previous.revision : this._revision + 1;
+    this._setStealthDarkConfig(bc, serializeStealthDarkConfig(config, revision));
     if (active || state.hasSiteRule || this._previews.has(bc.id) ||
         (state.isPrivate && state.siteKey && !BrandCatalog.isContextIdRetiredCached(state.userContextId))) {
-      const previous = this._activeTabs.get(bc.id)?.config;
-      if (previous && Object.keys(config).every(key => previous[key] === config[key])) {
+      if (unchanged) {
         return false;
       }
       this._activeTabs.set(bc.id, {
-        revision: this._revision + 1,
+        revision,
         userContextId: state.userContextId,
         isPrivate: state.isPrivate,
         config,
@@ -591,6 +595,15 @@ export const BrandDarkModeService = {
       return true;
     }
     return this._activeTabs.delete(bc.id);
+  },
+
+  _setStealthDarkConfig(bc, wire) {
+    if (!bc || bc.isDiscarded) {
+      return;
+    }
+    if (bc.stealthDarkConfig !== wire) {
+      bc.stealthDarkConfig = wire;
+    }
   },
 
   _setColorScheme(bc, active) {
@@ -613,6 +626,7 @@ export const BrandDarkModeService = {
   _startNavigation(bc, request) {
     this._navigations.set(bc.id, { request, responseURI: null });
     this._previews.delete(bc.id);
+    this._setStealthDarkConfig(bc, "");
     this._setColorScheme(bc, false);
     if (this._activeTabs.delete(bc.id)) {
       this._publish();

@@ -111,27 +111,6 @@ export const BrandBrowserGlue = {
     } catch (error) {
       console.error("BrandBrowserGlue: BrandNetError registration failed", error);
     }
-    try {
-      ChromeUtils.registerWindowActor("BrandDarkMode", {
-        parent: {
-          esModuleURI: "resource:///modules/brandbrowser/actors/BrandDarkModeParent.sys.mjs",
-        },
-        child: {
-          esModuleURI: "resource:///modules/brandbrowser/actors/BrandDarkModeChild.sys.mjs",
-          events: {
-            DOMDocElementInserted: { capture: true },
-            DOMContentLoaded: {},
-            pageshow: {},
-          },
-        },
-        matches: ["http://*/*", "https://*/*", "file://*/*"],
-        allFrames: true,
-        includeChrome: false,
-      });
-      this._darkModeRegistered = true;
-    } catch (error) {
-      console.error("BrandBrowserGlue: BrandDarkMode registration failed", error);
-    }
     BrandCatalog.primeRetiredContexts();
     BrandFileGuard.init();
     Services.obs.addObserver(this, beforeShowTopic);
@@ -472,14 +451,6 @@ export const BrandBrowserGlue = {
   },
   async _shutdown() {
     BrandDarkModeService.uninit();
-    if (this._darkModeRegistered) {
-      try {
-        ChromeUtils.unregisterWindowActor("BrandDarkMode");
-      } catch (error) {
-        console.error("BrandBrowserGlue: BrandDarkMode unregistration failed", error);
-      }
-      this._darkModeRegistered = false;
-    }
     if (this._netErrorRegistered) {
       try {
         ChromeUtils.unregisterWindowActor("BrandNetError");

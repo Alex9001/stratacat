@@ -302,36 +302,27 @@ add_task(function colorSchemeOverridesPreserveDevToolsRDM() {
   }
 });
 
-add_task(async function previewAppliesToMatchingFramesAndUnmasksColorScheme() {
+add_task(async function previewAndPrivacyChangesUpdatePaintAndScheme() {
   const catalog = brandModule("BrandCatalog");
   const service = brandModule("BrandDarkModeService");
   const { uuid, userContextId } = await catalog.createBrand({ name: "Preview dark sites" });
   await catalog.setBrandPrivacy(uuid, { resistFingerprinting: true, allowDynamicTheme: false });
   await catalog.setBrandDarkDefault(uuid, { mode: "off" });
   const siteKey = "preview.example";
-  const messages = [];
-  const makeWindowGlobal = frame => ({
-    getActor(actor) {
-      Assert.equal(actor, "BrandDarkMode");
-      return {
-        sendAsyncMessage(name, payload) {
-          messages.push({ frame, name, ...payload });
-        },
-      };
-    },
-  });
   const bc = {
     id: 101,
     originAttributes: { userContextId },
     prefersColorSchemeOverride: "none",
-    currentWindowGlobal: makeWindowGlobal("top"),
-    children: [{ currentWindowGlobal: makeWindowGlobal("subframe"), children: [] }],
+    stealthDarkConfig: "",
   };
   const browser = { browsingContext: bc, currentURI: Services.io.newURI("https://" + siteKey) };
   const otherBrowser = {
-    browsingContext: { ...bc, id: 102, currentWindowGlobal: makeWindowGlobal("other"), children: [] },
+    browsingContext: { ...bc, id: 102 },
     currentURI: Services.io.newURI("https://other.example"),
   };
+  const appearance = "layout.css.prefers-color-scheme.content-override";
+  const originalAppearance = Services.prefs.prefHasUserValue(appearance) ? Services.prefs.getIntPref(appearance) : null;
+  Services.prefs.setIntPref(appearance, 1);
   const browsers = service._browsers;
   try {
     await service.init();
@@ -342,20 +333,31 @@ add_task(async function previewAppliesToMatchingFramesAndUnmasksColorScheme() {
     const shared = Services.cpmm.sharedData.get(DARK_MODE_DATA);
     Assert.deepEqual(shared.activeTabs[bc.id].config, config);
     Assert.equal(config.brightness, 80);
-    Assert.deepEqual(messages, ["top", "subframe"].map(frame => ({
-      frame, name: "BrandDarkMode:Preview", revision: shared.revision, config,
-    })));
-    Assert.equal(bc.prefersColorSchemeOverride, "dark");
-    Assert.equal(otherBrowser.browsingContext.prefersColorSchemeOverride, "none");
-    Assert.ok(!service.getEffectiveConfigForBrowser(browser).rfpMasksColorScheme);
+    Assert.equal(bc.stealthDarkConfig, "v1:1,1,14171f,e8edf5,80,100,0,0,92," + shared.revision);
+    Assert.equal(bc.prefersColorSchemeOverride, "none");
+    Assert.equal(otherBrowser.browsingContext.stealthDarkConfig, "");
+    Assert.ok(service.getEffectiveConfigForBrowser(browser).rfpMasksColorScheme);
     Assert.equal(await catalog.getBrandDarkSite(uuid, siteKey), null);
 
-    await service.resetSiteConfig({ userContextId, siteKey });
-    Assert.equal(bc.prefersColorSchemeOverride, "none");
-    Assert.ok(service.getEffectiveConfigForBrowser(browser).rfpMasksColorScheme);
     await catalog.setBrandPrivacy(uuid, { allowDynamicTheme: true });
-    Assert.ok(!service.getEffectiveConfigForBrowser(browser).rfpMasksColorScheme);
+    Assert.equal(bc.prefersColorSchemeOverride, "dark", "Dynamic preview can request native colors outside RFP");
+    await catalog.setBrandPrivacy(uuid, { allowDynamicTheme: false });
+    Assert.equal(bc.prefersColorSchemeOverride, "none", "Re-enabling masking releases the override");
+    service.previewSiteConfig({ browser, siteKey, config: { mode: "native" } });
+    Assert.equal(bc.prefersColorSchemeOverride, "dark");
+    Assert.equal(bc.stealthDarkConfig, "");
+    service.previewSiteConfig({ browser, siteKey, config: { mode: "filter" } });
+    Assert.equal(bc.prefersColorSchemeOverride, "none");
+    Assert.ok(bc.stealthDarkConfig.startsWith("v1:2,"));
+    await service.resetSiteConfig({ userContextId, siteKey });
+    Assert.equal(bc.stealthDarkConfig, "");
+    Assert.ok(service.getEffectiveConfigForBrowser(browser).rfpMasksColorScheme);
   } finally {
+    if (originalAppearance === null) {
+      Services.prefs.clearUserPref(appearance);
+    } else {
+      Services.prefs.setIntPref(appearance, originalAppearance);
+    }
     service._browsers = browsers;
     service._setColorScheme(bc, false);
     service.uninit();

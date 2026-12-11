@@ -17,3 +17,4 @@ support-files = [
 ["browser_vpn_killswitch_and_leaks.js"]
 ["browser_privacy_presets_and_referer.js"]
 ["browser_brand_dark_mode.js"]
+["browser_brand_dark_mode_stealth_rfp.js"]

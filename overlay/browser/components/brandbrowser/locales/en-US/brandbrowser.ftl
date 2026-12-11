@@ -445,6 +445,9 @@ brandbrowser-darkmode-toggle =
 brandbrowser-darkmode-menu =
     .aria-label = Dark Mode controls for this site
     .title = Dark Mode controls
+brandbrowser-darkmode-status-stealth = Stealth mode — this site sees Light.
+brandbrowser-darkmode-status-native = Native mode tells this site you prefer Dark.
+brandbrowser-darkmode-status-off = Fingerprinting protection tells this site you prefer Light.
 brandbrowser-darkmode-enable-site = Enable Dark Mode for this site
 brandbrowser-darkmode-mode = Mode
 brandbrowser-darkmode-mode-dynamic = Dynamic
@@ -473,7 +476,8 @@ brandbrowser-darkmode-settings = Settings…
 
 brand-settings-darkmode-heading = Built-in Dark Mode
 brand-settings-darkmode-description = Website appearance tells sites which color scheme you prefer. Built-in Dark Mode lets you choose how pages look and remember settings for individual sites.
-brand-settings-darkmode-rfp-notice = Fingerprinting protection makes websites see a light color scheme by default for this Profile. Built-in Dark Mode can still set a dark color scheme on the sites you enable. Allow dynamic theme to let other sites follow your Website appearance preference.
+brand-settings-darkmode-rfp-notice = Fingerprinting protection tells websites you prefer Light. Native mode tells a site you prefer Dark. Allow dynamic theme to share your Website appearance preference with sites in this Profile.
+brand-settings-darkmode-stealth-under-rfp = Automatically darken websites privately when Website appearance is Dark
 brand-settings-darkmode-allow-dynamic-theme = Allow dynamic theme
 brand-settings-darkmode-profile-default = Global Default
 # $brand is the user-assigned Brand name.

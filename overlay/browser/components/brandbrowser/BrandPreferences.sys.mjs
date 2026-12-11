@@ -4,7 +4,7 @@
 
 import { BrandCatalog } from "resource:///modules/brandbrowser/BrandCatalog.sys.mjs";
 import { BrandDarkModeService } from "resource:///modules/brandbrowser/BrandDarkModeService.sys.mjs";
-import { DARK_MODES, DARK_SURFACE_PRESETS } from "resource:///modules/brandbrowser/core/BrandDarkModeSchema.mjs";
+import { DARK_MODES, DARK_SURFACE_PRESETS, STEALTH_UNDER_RFP_PREF } from "resource:///modules/brandbrowser/core/BrandDarkModeSchema.mjs";
 import { BrandRouter } from "resource:///modules/brandbrowser/BrandRouter.sys.mjs";
 import {
   REFERER_MODES,
@@ -723,6 +723,14 @@ function darkModeCard(host, win, createFields) {
   notice.hidden = true;
   const explanation = append(notice, "p", "darkmode-rfp-notice");
   explanation.id = "brandbrowser-darkmode-rfp-explanation";
+  const stealthLabel = append(notice, "label");
+  const stealth = append(stealthLabel, "input");
+  stealth.type = "checkbox";
+  stealth.id = "brandbrowser-darkmode-stealth-under-rfp";
+  append(stealthLabel, "span", "darkmode-stealth-under-rfp");
+  stealth.addEventListener("change", () => {
+    Services.prefs.setBoolPref(STEALTH_UNDER_RFP_PREF, stealth.checked);
+  });
   const allow = append(notice, "button", "darkmode-allow-dynamic-theme");
   allow.id = "brandbrowser-darkmode-allow-dynamic-theme";
   allow.type = "button";
@@ -855,6 +863,7 @@ function darkModeCard(host, win, createFields) {
       host.style.removeProperty("--darkmode-accent");
     }
     const privacy = brand?.privacy;
+    stealth.checked = Services.prefs.getBoolPref(STEALTH_UNDER_RFP_PREF, true);
     notice.hidden = !privacy?.resistFingerprinting || Boolean(privacy.allowDynamicTheme);
     brandSection.hidden = sitesSection.hidden = !brand;
     const profileConfig = service.getProfileDefault();
