@@ -66,11 +66,11 @@ export NODEJS="$NODE_DIR/bin/node"
 STRATACAT_PYTHON=$("$JOB_TOOLS/bin/uv" python find --managed-python 3.12)
 export STRATACAT_PYTHON
 
-# Stage Mozilla's pinned macOS ARM64 clang-21 + ld64.lld + libclang toolchain
-# (Apple CLT omits lld and Xcode 21's ld_prime breaks ESR 153's ld64 probe).
+# Stage Mozilla's pinned macOS ARM64 clang-23 + ld64.lld + libclang toolchain
+# (built against MacOSX27.2.sdk with full arm64e.x1 TAPI support; Apple CLT omits lld).
 CLANG_TAR="$JOB_TOOLS/clang.tar.zst"
-CLANG_URL="https://firefox-ci-tc.services.mozilla.com/api/queue/v1/task/KoZC94zsRnyGFnUOqI7EJQ/artifacts/public/build/clang.tar.zst"
-CLANG_SHA256="debe5376a64f39d4d07f11b0a79962f53ba410a1ed86a099bc56e950c969a691"
+CLANG_URL="https://firefox-ci-tc.services.mozilla.com/api/queue/v1/task/B7EVYsFKR1S6z2mTbSCRHQ/artifacts/public/build/clang.tar.zst"
+CLANG_SHA256="fca085c1929abfd98c30ee4a35a90325e25b12c9226a5cc7901af053a6df0ba6"
 clang_fetched=0
 for _attempt in $(seq 1 20); do
   if curl --http1.1 -4 --fail --location --silent --show-error \
