@@ -7,6 +7,7 @@
 <p align="center"><img src="docs/stratacat-preview.png" alt="Stratacat preview banner"></p>
 
 <p align="center">
+  <a href="docs/stratacat-promo.mp4"><img src="https://img.shields.io/badge/Promo_Video-Watch_28s_Demo-7c3aed?logo=vlcmediaplayer&amp;logoColor=white" alt="Watch 28s Stratacat Promo Video"></a>
   <a href="https://deepwiki.com/Alex9001/stratacat"><img src="https://img.shields.io/badge/DeepWiki-Ask%20DeepWiki-2563eb?logo=bookstack&amp;logoColor=white" alt="Ask DeepWiki"></a>
   <a href="https://github.com/Alex9001/stratacat/actions/workflows/ci.yml?query=branch%3Amain"><img src="https://img.shields.io/github/actions/workflow/status/Alex9001/stratacat/ci.yml?branch=main&amp;label=CI" alt="CI status on main"></a>
   <a href="https://github.com/Alex9001/stratacat/releases/latest"><img src="https://img.shields.io/github/v/release/Alex9001/stratacat?label=Latest%20Release" alt="Latest release"></a>
@@ -17,6 +18,7 @@
 </p>
 
 <p align="center">
+  <a href="docs/stratacat-promo.mp4">Promo Video</a> ·
   <a href="https://cyberfracture.com">Website</a> ·
   <a href="https://deepwiki.com/Alex9001/stratacat">DeepWiki</a> ·
   <a href="https://github.com/Alex9001/stratacat/releases">Releases</a> ·
